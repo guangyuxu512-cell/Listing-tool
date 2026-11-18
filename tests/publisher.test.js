@@ -1,0 +1,167 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {PublisherRunner,validatePayload} from '../src/publisher.js';
+import {carrierKey} from '../src/pending.js';
+import {recoverPrevious} from '../src/recovery.js';
+
+function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false}={}){
+  const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
+  const snapshot={version:'version1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
+    skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
+  const detail={product:{product_id:'manual:123456789',source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
+    images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'})),
+    sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]};
+  const cloud={detail:async()=>structuredClone(detail),edit:async()=>structuredClone(snapshot)};
+  let writes=0,submits=0,updated=false;const sentModes=[];
+  const api={findSource:async()=>{if(missingSource)throw Object.assign(new Error('未找到货源'),{code:'SOURCE_NOT_FOUND'});return {spu:'source-spu',co:'123'};},store:async(_carrier,shopId)=>({shopId,shopName:'店'+shopId,supplierId:'888',sessionStatus:2}),
+    platform:async(carrier)=>({id:'321',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}),
+    detail:async()=>({itemSkuList:missingSku?[]:[{itemCode:'货号一',supplyPrice:'3.12',dealPriceNinetyMax:null}]}),
+    brand:async()=>({brandId:'5',brandName:'无品牌'}),forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
+    upsert:async payload=>{writes++;updated=true;sentModes.push(['update',payload.saleType]);},
+    submit:async payload=>{submits++;sentModes.push(['submit',payload.saleType,payload.upsertDouYinData.saleType]);if(uncertain){const e=new Error('结果待确认');e.uncertain=true;throw e;}return {progressId:'p1'};},
+    progress:async()=>progressResponses?.shift()||({progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]})};
+  const fetcher=async url=>({ok:true,json:async()=>url.includes('queryFreightTemplateList')?
+    {success:true,data:{defaultExpressId:'77',expressTemplateDetailVOS:[{id:'77',templateName:'模板',calculateType:2}]}}:
+    {success:true,data:[{property_id:'0',property_name:'品牌',required:true}]} });
+  const template={coId:'456',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]};
+  const engine=async input=>({coId:input.carrier.co,categoryData:['11'],saleType:wrongSale?(input.saleType===1?0:1):input.saleType,mainVideo:wrongVideo?'https://example.test/old.mp4':'',product:{id:'321'},
+    shopShelvesParams:[{shopId:wrongShop?'999':input.store.shopId,costTemplateId:input.freight.id,itemParam:[{itemSpuId:input.carrier.spu}]}],
+    shopReleaseInfo:{shopId:input.store.shopId,itemSpuId:input.carrier.spu,shopIds:[input.store.shopId]},
+    upsertDouYinData:{id:'321',saleType:input.saleType,mainVideo:'',newProductFormat:{},shopShelvesFreights:[{shopId:input.store.shopId,data:{id:input.freight.id}}],
+      skuInfo:{goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true}}]}}});
+  const progress=[];
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
+  const runner=new PublisherRunner({cloud,api,auth:{token:'x',gwfp:'y'},template,engine,directory,fetcher,
+    onProgress:p=>progress.push(p),sleep:async()=>{},now:()=>100000});
+  const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:['manual:123456789']});
+  const report={id:'manual:123456789',title:'测试商品',version:'version1',category,issues:[]};
+  const prepared={saleType:0,plan:[target('1'),target('2')],results:[{shopId:'1',reports:[report]},{shopId:'2',reports:[report]}]};
+  return {runner,prepared,progress,stats:()=>({writes,submits,updated}),sentModes,directory};
+}
+
+test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
+  const f=fixture();const job=await f.runner.run(f.prepared);
+  assert.deepEqual(f.stats(),{writes:2,submits:2,updated:true});
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.equal(f.progress.filter(p=>p.completed===1).length,2);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
+});
+
+test('多件上架保持五秒提交间隔',async()=>{
+  const f=fixture(),waits=[];f.runner.sleep=async ms=>{waits.push(ms);};
+  await f.runner.run(f.prepared);
+  assert.ok(waits.includes(5000));
+});
+
+test('三种发布方式贯穿资料更新和最终提交',async()=>{
+  for(const saleType of [0,1,2]){
+    const f=fixture();f.prepared.saleType=saleType;
+    f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+    const job=await f.runner.run(f.prepared);
+    assert.equal(job.tasks[0].status,'success');assert.equal(job.saleType,saleType);
+    assert.deepEqual(f.sentModes,[['update',saleType],['submit',saleType,saleType]]);
+  }
+});
+
+test('没有明确选择发布方式时不调用平台',async()=>{
+  const f=fixture();delete f.prepared.saleType;
+  await assert.rejects(f.runner.run(f.prepared),/请选择上架方式/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('发布结果不明确时保留原记录，暂缓使用相同资料的后续商品',async()=>{
+  const f=fixture({uncertain:true});const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'finished');assert.deepEqual(job.tasks.map(x=>x.status),['uncertain','deferred']);
+  assert.equal(f.stats().submits,1);assert.equal(f.stats().writes,1);
+});
+
+test('旧任务待确认时，使用独立资料的商品仍可上架且保留旧任务',async()=>{
+  const f=fixture();f.prepared.pendingTasks=[{shopId:'1',productId:'old',status:'uncertain',progressId:'old-progress'}];
+  f.prepared.pendingLocks={unknown:false,keys:[carrierKey({spu:'fallback',co:'456'})]};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.equal(job.pendingTasks[0].progressId,'old-progress');assert.equal(f.stats().submits,2);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).pendingTasks[0].productId,'old');
+  const recovered=await recoverPrevious({directory:f.directory,accountKey:'',api:{progress:async()=>({progressInfo:[
+    {isEnd:true,successInfo:{productId:'old-online'}}]})}});
+  assert.equal(recovered.pendingTasks[0].status,'success');assert.equal(recovered.pendingTasks[0].result.productId,'old-online');
+});
+
+test('使用待确认任务相同资料的商品不写入平台',async()=>{
+  const f=fixture();f.prepared.pendingLocks={unknown:false,keys:[carrierKey({spu:'source-spu',co:'123'})]};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['deferred','deferred']);assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('商品来自其他聚水潭账号，找不到原货源时仍转换商品库数据',async()=>{
+  const f=fixture({missingSource:true});const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.equal(f.stats().submits,2);
+});
+
+test('原货源 SKU 不匹配时也使用商品库数据转换',async()=>{
+  const f=fixture({missingSku:true});const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);assert.equal(f.stats().submits,2);
+});
+
+test('平台返回异常但 isEnd 为 false 时，立即展示失败原因并继续后续商品',async()=>{
+  const f=fixture({progressResponses:[{progressInfo:[{exceptionStatus:true,isEnd:false,errorMsg:'图片宽度不足'}]}]});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'finished');
+  assert.deepEqual(job.tasks.map(x=>x.status),['failed','success']);
+  assert.match(job.tasks[0].message,/图片宽度不足/);
+  assert.equal(f.stats().submits,2);
+});
+
+test('进度一直处理中但日志已失败时，尽早显示原因',async()=>{
+  const f=fixture();let clock=100000,logs=0;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};
+  f.runner.api.progress=async()=>({progressInfo:[{isEnd:false,picMsg:'正在发布'}]});
+  f.runner.api.batchResult=async()=>{logs++;return {state:'failed',message:'上架失败：缺少尺码模板'};};
+  const result=await f.runner.run(f.prepared);
+  assert.equal(result.tasks[0].status,'failed');assert.match(result.tasks[0].message,/尺码模板/);
+  assert.equal(logs,1);assert.ok(clock<145000);
+});
+
+test('平台返回安全验证时展示原因并暂停，避免反复提交',async()=>{
+  const f=fixture({progressResponses:[{progressInfo:[{exceptionStatus:true,isEnd:false,errorMsg:'需要安全验证'}]}]});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');
+  assert.deepEqual(job.tasks.map(x=>x.status),['failed','queued']);
+  assert.equal(f.stats().submits,1);
+});
+
+test('验证等待时停止不会写入商品或继续下一家店',async()=>{
+  const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('已停止'),{code:'STOPPED'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(x=>x.status),['queued','queued']);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('提交后查询进度遇到验证时保留待确认并暂停后续商品',async()=>{
+  const f=fixture();
+  f.runner.api.progress=async()=>{throw Object.assign(new Error('聚水潭要求安全验证'),{code:'10209998'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');
+  assert.deepEqual(job.tasks.map(item=>item.status),['uncertain','queued']);
+  assert.match(job.tasks[0].message,/安全验证/);
+  assert.equal(f.stats().submits,1);
+});
+
+test('构建数据出现其他店铺时，在任何写入之前拦截',async()=>{
+  const f=fixture({wrongShop:true});const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['failed','failed']);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('上架方式不一致或旧商品视频在写入之前被拦截',async()=>{
+  for(const option of [{wrongSale:true},{wrongVideo:true}]){
+    const f=fixture(option);const job=await f.runner.run(f.prepared);
+    assert.deepEqual(job.tasks.map(x=>x.status),['failed','failed']);
+    assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+  }
+});

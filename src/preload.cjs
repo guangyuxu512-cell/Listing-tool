@@ -1,0 +1,13 @@
+const {contextBridge,ipcRenderer} = require('electron');
+const call = (name,input) => ipcRenderer.invoke('publisher:' + name,input);
+contextBridge.exposeInMainWorld('publisher',Object.freeze({
+  config:()=>call('config'),windows:()=>call('windows'),bit:input=>call('bit',input),
+  openProfile:input=>call('open-profile',input),feishu:input=>call('feishu',input),
+  vendorConnect:input=>call('vendor-connect',input),shops:()=>call('shops'),previous:()=>call('previous'),freight:input=>call('freight',input),
+  cloudConnect:input=>call('cloud-connect',input),groups:()=>call('groups'),
+  products:input=>call('products',input),select:input=>call('select',input),shopSettings:input=>call('shop-settings',input),
+  preflight:input=>call('preflight',input),start:input=>call('start',input),stop:()=>call('stop'),
+  onProgress:handler=>ipcRenderer.on('publisher:progress',(_event,data)=>handler(data)),
+  onVerification:handler=>ipcRenderer.on('publisher:verification',(_event,data)=>handler(data)),
+  onFinished:handler=>ipcRenderer.on('publisher:finished',(_event,data)=>handler(data))
+}));

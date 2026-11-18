@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {checkProduct,resolveCategory,inspectProduct} from '../src/preflight.js';
+
+const groupId='12345678-1234-1234-1234-123456789012';
+const sample=()=>({product:{product_id:'manual:123456789',group_id:groupId,title:'测试商品',category_path:'箱包 → 功能箱包 → 功能包'},
+  sourceCategoryId:'1003',targetCategory:[],sourceAttributes:[{id:'1479',name:'产品名称',values:['收纳包']}],
+  images:Array.from({length:3},()=>({image_type:'main',source_url:'https://example.test/1.jpg'}))});
+const snapshot=()=>({specGroups:[{index:0,name:'颜色',values:[{id:'red',name:'红色'}]}],
+  skus:[{specIds:['red'],price:'10.62',stock:0,enabled:true}]});
+const branches={
+  '0':[{id:'1001',name:'箱包',isLeaf:false,enabled:true}],
+  '1001':[{id:'1002',name:'功能箱包',isLeaf:false,enabled:true}],
+  '1002':[{id:'1003',name:'功能包',isLeaf:true,enabled:true}]
+};
+const cloud={detail:async()=>sample(),edit:async()=>snapshot(),
+  categoryTree:async id=>({shopId:'connected-shop',items:branches[id]})};
+
+test('原样检查商品的 SKU 和库存，未把零库存当成缺失',()=>{
+  assert.deepEqual(checkProduct(sample(),snapshot(),groupId).issues,[]);
+  const bad=snapshot();bad.skus[0].stock=null;bad.skus[0].specIds=['different'];
+  assert.deepEqual(checkProduct(sample(),bad,groupId).issues,['SKU 规格组合不完整','存在无效的 SKU 库存']);
+});
+
+test('规格分隔符按旧工具转换并提示，转换后重复则拦截',()=>{
+  const data=snapshot();data.specGroups[0].values[0].name='保暖|亲肤';
+  let report=checkProduct(sample(),data,groupId);
+  assert.deepEqual(report.issues,[]);assert.match(report.warnings[0],/转成/);
+  data.specGroups[0].values.push({id:'v2',name:'保暖/亲肤'});
+  report=checkProduct(sample(),data,groupId);assert.match(report.issues.join(''),/重复/);
+});
+
+test('类目名称、父子关系和叶子 ID 必须一致',async()=>{
+  assert.deepEqual(await resolveCategory(cloud,sample()),[
+    {id:'1001',name:'箱包'},{id:'1002',name:'功能箱包'},{id:'1003',name:'功能包'}]);
+  const bad=sample();bad.sourceCategoryId='9000';
+  await assert.rejects(resolveCategory(cloud,bad),/ID 与名称不一致/);
+});
+
+test('使用选中店铺的真实类目属性报告缺失项',async()=>{
+  let selectedShop='';
+  const report=await inspectProduct({cloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+    fetcher:async url=>{const parsed=new URL(url);selectedShop=parsed.searchParams.get('shopId');
+      if(parsed.pathname.endsWith('/getCategory')){const parent=parsed.searchParams.get('cid');return {ok:true,json:async()=>({success:true,
+        data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:x.enabled}))})};}
+      return {ok:true,json:async()=>({success:true,data:[{property_id:0,property_name:'品牌',required:true},
+        {property_id:1479,property_name:'产品名称',required:true},{property_id:1493,property_name:'型号',required:true}]})};}});
+  assert.equal(selectedShop,'123');assert.deepEqual(report.issues,['缺少必填属性：型号']);
+  assert.match(report.warnings.join(''),/本次上架使用无品牌/);
+});
+
+test('可选属性无法转换时提示留空，不阻止商品上架',async()=>{
+  const detail=sample();detail.sourceAttributes.push({id:'20',name:'商品尺寸',values:['长25cm×宽19cm']});
+  const localCloud={...cloud,detail:async()=>detail};
+  const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+    fetcher:async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+      return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+      return {ok:true,json:async()=>({success:true,data:[{property_id:'20',property_name:'商品尺寸',required:false,type:'measure'}]})};}});
+  assert.deepEqual(report.issues,[]);assert.match(report.warnings.join(''),/可选属性.*商品尺寸/);
+});
+
+test('商品库未保存类目属性时，使用聚水潭原商品的真实资料',async()=>{
+  const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='资料一';
+  detail.product.category_path='';detail.sourceCategoryId='';detail.sourceAttributes=[];
+  const localCloud={...cloud,detail:async()=>detail};
+  const vendor={findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1001','1002','1003'],brandName:'无品牌',
+    newProductFormat:{1479:{property_id:'1479',property_name:'产品名称',type:'text',value:'收纳包'}}}),platform:async()=>null};
+  const report=await inspectProduct({cloud:localCloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+    fetcher:async url=>{const parsed=new URL(url);if(parsed.pathname.endsWith('/getCategory')){const parent=parsed.searchParams.get('cid');
+      return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+      return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true},
+        {property_id:'1479',property_name:'产品名称',required:true,type:'text'}]})};}});
+  assert.deepEqual(report.issues,[]);assert.deepEqual(report.category.map(x=>x.id),['1001','1002','1003']);
+  assert.ok(report.supplierAttributes.some(attr=>attr.name==='品牌'&&attr.values[0]==='无品牌'));
+});
+
+test('店铺类目树缺失原类目时，预测只能说明名称，不能代替类目权限',async()=>{
+  const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='资料一';
+  detail.product.category_path='';detail.sourceCategoryId='';detail.sourceAttributes=[];
+  const localCloud={...cloud,detail:async()=>detail};
+  const vendor={findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1001','1002','1003']}),
+    platform:async()=>null,detail:async()=>({brandName:'无品牌'}),
+    forecastOptions:async()=>[{forecastCategory:[{categoryId:'1001',categoryName:'箱包',isLeaf:false},
+      {categoryId:'1002',categoryName:'功能箱包',isLeaf:false},{categoryId:'1003',categoryName:'功能包',isLeaf:true}]}]};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:(parent==='1002'?[]:branches[parent]).map(x=>({id:x.id,name:x.name,
+      parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+    return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
+  const input={cloud:localCloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher};
+  let report=await inspectProduct(input);
+  assert.match(report.issues.join(''),/店铺类目列表不包含“功能包”/);assert.equal(report.category,undefined);
+  vendor.forecastOptions=async()=>[{forecastCategory:[{categoryId:'99',categoryName:'其他类目',isLeaf:true}]}];
+  report=await inspectProduct(input);
+  assert.match(report.issues.join(''),/原商品类目在店铺中不可用/);
+});
+
+test('品牌缺失只对本次上架补无品牌，不改商品库读取结果',async()=>{
+  const detail=sample(),original=JSON.stringify(detail);
+  const localCloud={...cloud,detail:async()=>detail};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+    return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
+  const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
+  assert.deepEqual(report.issues,[]);assert.equal(JSON.stringify(detail),original);
+  assert.ok(report.supplierAttributes.some(x=>x.name==='品牌'&&x.values[0]==='无品牌'));
+});

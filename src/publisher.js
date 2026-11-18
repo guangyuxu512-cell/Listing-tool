@@ -1,0 +1,248 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {categoryProperties,listFreight} from './shops.js';
+import {checkProduct} from './preflight.js';
+import {safeId} from './vendor-api.js';
+import {readProgress} from './progress.js';
+import {carrierKey} from './pending.js';
+import {mergePlatformAttributes} from './source-data.js';
+import {validSaleType} from './sale-mode.js';
+import {isVendorFatal} from './vendor-fatal.js';
+import {JOB_FILENAME} from './account-journal.js';
+
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const clone=value=>JSON.parse(JSON.stringify(value));
+const text=value=>String(value??'').trim();
+function uncertain(message,cause){
+  const paused=isVendorFatal(cause);
+  const error=new Error(paused?message+'。'+cause.message:message);
+  error.uncertain=true;
+  if(paused)error.code=cause.code;
+  return error;
+}
+
+export function supplierSkuMap(detail){
+  const invalid=message=>Object.assign(new Error(message),{code:'SOURCE_SKU_INVALID'});
+  if(!Array.isArray(detail?.itemSkuList)||!detail.itemSkuList.length)throw invalid('聚水潭货源没有 SKU');
+  const out=Object.create(null);
+  for(const sku of detail.itemSkuList){
+    let code;try{code=safeId(sku.itemCode,'货源 SKU 编码');}catch{throw invalid('聚水潭货源 SKU 编码无效');}
+    if(Object.hasOwn(out,code))throw invalid('聚水潭货源 SKU 编码重复');
+    if(sku.supplyPrice===null||sku.supplyPrice===undefined||!Number.isFinite(Number(sku.supplyPrice))||Number(sku.supplyPrice)<=0)
+      throw invalid('聚水潭货源缺少 SKU 供货价');
+    out[code]={supplyPrice:String(sku.supplyPrice),dealPriceNinetyMax:sku.dealPriceNinetyMax??null};
+  }
+  return out;
+}
+
+function getBrandName(detail){
+  const attrs=detail.targetAttributes?.length?detail.targetAttributes:(detail.sourceAttributes||[]);
+  const brand=attrs.find(x=>text(x.name)==='品牌');
+  const values=(brand?.values||[]).map(text).filter(Boolean);
+  if(!values.length && Array.isArray(brand?.valueItems))values.push(...brand.valueItems.map(x=>text(x.name)).filter(Boolean));
+  if(new Set(values).size!==1)throw new Error('商品品牌未填写或不唯一');
+  return values[0];
+}
+
+export function validatePayload(payload,{shopId,freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType}){
+  const param=payload?.shopShelvesParams?.[0],item=param?.itemParam?.[0],u=payload?.upsertDouYinData;
+  if(!validSaleType(saleType)||payload?.saleType!==saleType||u?.saleType!==saleType)throw new Error('商品上架方式检查未通过');
+  if(payload?.mainVideo || u?.mainVideo)throw new Error('商品包含未核实的视频素材');
+  if(String(param?.shopId)!==shopId||String(param?.costTemplateId)!==freightId||
+      String(item?.itemSpuId)!==carrier.spu||String(payload?.coId)!==carrier.co ||
+      String(payload?.shopReleaseInfo?.shopId)!==shopId || String(payload?.shopReleaseInfo?.itemSpuId)!==carrier.spu ||
+      String(u?.shopShelvesFreights?.[0]?.shopId)!==shopId || String(u?.shopShelvesFreights?.[0]?.data?.id)!==freightId)
+    throw new Error('店铺、运费模板或货源绑定检查未通过');
+  if(JSON.stringify((payload.categoryData||[]).map(String))!==JSON.stringify(category.map(x=>String(x.id))))throw new Error('商品类目检查未通过');
+  const seen=[];
+  const walk=value=>{
+    if(!value||typeof value!=='object')return;
+    if(Array.isArray(value)){for(const item of value)walk(item);return;}
+    for(const [key,item] of Object.entries(value)){
+      if(key==='shopId'&&item!==null&&item!==undefined&&String(item)!=='')seen.push(String(item));
+      if(key==='shopIds'&&Array.isArray(item))seen.push(...item.map(String));
+      walk(item);
+    }
+  };
+  walk(payload);
+  if(seen.some(value=>value!==shopId))throw new Error('发布数据中包含其他店铺');
+  const rows=u?.skuInfo?.goodsSkuDetail;
+  if(!Array.isArray(rows)||rows.length!==snapshot.skus.length)throw new Error('SKU 数量检查未通过');
+  for(const [index,source] of snapshot.skus.entries()){
+    const sku=rows[index],code=text(source.merchantCode);
+    if(Number(sku.price)!==Number(source.price)||Number(sku.quantity)!==Number(source.stock)||
+       (code && text(sku.itemNo)!==code)||Boolean(sku.douYinSkuDetailExtra?.skuStatus)!==(source.enabled!==false))
+      throw new Error('SKU 售价、库存或编码检查未通过');
+    if(requiresSupplier && (!supplierSkus[code] || Number(sku.supplyPrice)!==Number(supplierSkus[code].supplyPrice)))
+      throw new Error('SKU 供货价检查未通过');
+  }
+  return true;
+}
+
+export class PublisherRunner {
+  constructor({cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now}){
+    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now});
+    this.stopRequested=false;this.lastSubmission=0;this.job=null;
+    this.stopSignal=new AbortController();
+    fs.mkdirSync(directory,{recursive:true});
+    this.journalPath=path.join(directory,JOB_FILENAME);
+  }
+  save(){
+    const tmp=this.journalPath+'.tmp';fs.writeFileSync(tmp,JSON.stringify(this.job,null,2),{encoding:'utf8',mode:0o600});
+    fs.renameSync(tmp,this.journalPath);
+  }
+  stop(){this.stopRequested=true;this.stopSignal.abort();}
+  update(target){
+    const tasks=this.job.tasks.filter(x=>x.shopId===target.shop.id),done=tasks.filter(x=>['success','failed','uncertain','deferred'].includes(x.status));
+    const current=tasks.find(x=>x.status==='watching');
+    this.onProgress?.({phase:'publish',shopId:target.shop.id,shopName:target.shop.name,completed:done.length,total:tasks.length,
+      success:done.filter(x=>x.status==='success').length,failed:done.filter(x=>x.status==='failed').length,
+      uncertain:done.filter(x=>x.status==='uncertain').length,deferred:done.filter(x=>x.status==='deferred').length,current:current?.progressMessage||''});
+  }
+  async one(target,report,record,saleType,lease){
+    let [detail,snapshot]=await Promise.all([this.cloud.detail(report.id),this.cloud.edit(report.id)]);
+    if(report.supplierAttributes?.length)detail=mergePlatformAttributes(detail,report.supplierAttributes);
+    if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
+    const baseCheck=checkProduct(detail,snapshot,target.groupId);
+    if(baseCheck.issues.length)throw new Error(baseCheck.issues.join('；'));
+    let requiresSupplier=detail.product.source_platform==='jushuitan' && !!text(detail.product.source_product_id),carrier,supplierSkus={};
+    if(requiresSupplier){
+      try{carrier=await this.api.findSource(detail.product.source_product_id);}
+      catch(error){if(error?.code!=='SOURCE_NOT_FOUND')throw error;requiresSupplier=false;}
+    }
+    if(requiresSupplier){
+      const supplierDetail=await this.api.detail(carrier);
+      try{
+        supplierSkus=supplierSkuMap(supplierDetail);
+        if(snapshot.skus.some(row=>!text(row.merchantCode)||!supplierSkus[text(row.merchantCode)]))
+          throw Object.assign(new Error('商品库 SKU 与原货源不一致'),{code:'SOURCE_SKU_INVALID'});
+      }catch(error){if(error?.code!=='SOURCE_SKU_INVALID')throw error;requiresSupplier=false;supplierSkus={};}
+    }
+    if(!requiresSupplier)carrier={spu:safeId(this.template.shopShelvesParams?.[0]?.itemParam?.[0]?.itemSpuId,'原上架资料'),
+      co:safeId(this.template.coId,'原上架供应商')};
+    if(this.pendingLocks?.unknown || this.pendingLocks?.keys?.includes(carrierKey(carrier))){
+      const error=new Error('这件商品使用的资料仍有上次任务待确认');error.code='CARRIER_WAITING';throw error;
+    }
+    lease.release=await this.acquireCarrier?.(carrierKey(carrier),this.stopSignal.signal);
+    if (this.stopRequested) throw Object.assign(new Error('已停止'),{code:'STOPPED'});
+    return this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier});
+  }
+
+  async publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier}){
+    record.carrier={spu:carrier.spu,co:carrier.co};this.save();
+    const [store,freightData,channel]=await Promise.all([this.api.store(carrier,target.shop.id),
+      listFreight(this.auth,target.shop.id,this.fetcher),this.api.platform(carrier)]);
+    const freight=freightData.items.find(x=>x.id===target.freightId);
+    if(!freight)throw new Error('运费模板已不可用');
+    let sourceBase=channel;
+    if(!sourceBase && requiresSupplier){sourceBase=await this.api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;}}
+    if(!sourceBase || typeof sourceBase!=='object')throw new Error('聚水潭商品资料不可用');
+    carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
+    const category=report.category;
+    if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
+    const firstImage=(detail.images||[]).filter(x=>x.image_type==='main'&&x.source_url).sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
+    if(!firstImage)throw new Error('商品主图缺失');
+    const leaf=category.at(-1).id,brandName=getBrandName(detail);
+    const [properties,brand,forecast]=await Promise.all([
+      categoryProperties(this.auth,target.shop.id,leaf,this.fetcher),
+      this.api.brand(target.shop.id,leaf,brandName),this.api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
+    ]);
+    const payload=await this.engine({template:this.template,detail,snapshot,category,properties,store,freight,brand,carrier,
+      forecast,supplierSkus,requiresSupplier,saleType});
+    validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
+    const original=clone(sourceBase);
+    const backupDir=path.join(this.directory,'backups');fs.mkdirSync(backupDir,{recursive:true});
+    fs.writeFileSync(path.join(backupDir,randomUUID()+'.json'),JSON.stringify({carrier,source:original},null,2),{encoding:'utf8',mode:0o600,flag:'wx'});
+    const update={...clone(sourceBase),...clone(payload.upsertDouYinData),itemSpuId:carrier.spu,itemCoId:carrier.co,
+      shopId:target.shop.id,shelvesType:'DISTRIBUTION',originator:'CHANNEL',brandId:String(brand.brandId),
+      brandName:brand.brandName,categoryData:category.map(x=>x.id),leafCategoryId:leaf};
+    update.categoryPropStr=JSON.stringify(update.newProductFormat||{});
+    if(!carrier.id)update.id=null;
+    record.status='upserting';this.save();
+    await this.api.upsert(update);
+    let refreshed;
+    try {refreshed=await this.api.platform(carrier);}catch(error){throw uncertain('商品资料已提交，复核失败，请检查聚水潭',error);}
+    if(!refreshed?.id || String(refreshed.itemSpuId)!==carrier.spu || String(refreshed.itemCoId)!==carrier.co ||
+        JSON.stringify((refreshed.categoryData||[]).map(String))!==JSON.stringify(category.map(x=>String(x.id))))
+      throw uncertain('商品资料已提交，但复核不一致，请检查聚水潭');
+    payload.product.id=safeId(refreshed.id,'商品资料 ID');payload.upsertDouYinData.id=payload.product.id;
+    record.status='submitting';this.save();
+    const response=await this.api.submit(payload),progressId=text(response?.progressId);
+    if(!progressId)throw uncertain('上架请求已提交，但未返回进度编号，请检查店铺');
+    record.status='watching';record.progressId=progressId;this.save();this.lastSubmission=this.now();
+    // Other products with independent source records may continue while this
+    // submission finishes; the exact carrier stays reserved until confirmed.
+    const deadline=this.now()+45000;
+    let nextLogCheck=this.now()+6000;
+    while(this.now()<deadline){
+      let current;
+      try{current=await this.api.progress(progressId,target.shop.id);}catch(error){throw uncertain('上架已提交，进度读取失败，请检查店铺',error);}
+      const result=readProgress(current);
+      if(result.state==='failed'){
+        const error=new Error(result.message);
+        if(/操作过于频繁|风控|安全验证|安全认证|登录失效|授权失效/.test(result.message))error.code='VENDOR_PAUSE';
+        throw error;
+      }
+      if(result.state==='success')return result.result;
+      if(typeof this.api.batchResult==='function' && (result.state==='unresolved'||this.now()>=nextLogCheck)){
+        nextLogCheck=this.now()+10000;
+        let log=null;
+        try{log=await this.api.batchResult(progressId,target.shop.id);}
+        catch(error){if(isVendorFatal(error))throw uncertain('上架已提交，结果待确认',error);}
+        if(log?.state==='success')return log.result;
+        if(log?.state==='failed'){
+          const error=new Error(log.message);
+          if(/操作过于频繁|风控|安全验证|安全认证|登录失效|授权失效/.test(log.message))error.code='VENDOR_PAUSE';
+          throw error;
+        }
+      }
+      if(result.state==='unresolved')throw uncertain('上架已结束，但未返回商品结果，请检查店铺');
+      const progressMessage=result.message;
+      if(progressMessage!==record.progressMessage){record.progressMessage=progressMessage;this.save();this.update(target);}
+      await this.sleep(3000);
+    }
+    throw uncertain('上架仍在处理，请到店铺确认结果');
+  }
+  async run(prepared){
+    const {plan,results,saleType}=prepared;
+    if(!validSaleType(saleType))throw new Error('请选择上架方式');
+    this.pendingLocks=prepared.pendingLocks||{unknown:false,keys:[]};
+    this.job={version:1,id:randomUUID(),accountKey:this.auth.accountKey||'',saleType,status:'running',createdAt:new Date().toISOString(),
+      pendingTasks:prepared.pendingTasks||[],tasks:[]};
+    for(const target of plan){
+      const reports=results.find(x=>x.shopId===target.shop.id)?.reports||[];
+      for(const report of reports)this.job.tasks.push({shopId:target.shop.id,shopName:target.shop.name,productId:report.id,
+        title:report.title,status:'queued',message:''});
+    }
+    this.save();for(const target of plan)this.update(target);
+    const max=Math.max(...plan.map(x=>x.productIds.length));
+    outer:for(let index=0;index<max;index++)for(const target of plan){
+      if(this.stopRequested)break outer;
+      const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];if(!report)continue;
+      const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
+      if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);continue;}
+      const remaining=5000-(this.now()-this.lastSubmission);
+      if(this.lastSubmission && remaining>0)await this.sleep(remaining);
+      if(this.stopRequested)break outer;
+      record.status='preparing';this.save();
+      const lease={};
+      try{
+        const result=await this.one(target,report,record,saleType,lease);record.status='success';record.result=result;
+      }catch(error){
+        record.status=error?.uncertain?'uncertain':error?.code==='STOPPED'?'queued':error?.code==='CARRIER_WAITING'?'deferred':'failed';record.message=String(error?.message||'上架失败').slice(0,240);
+        if(error?.uncertain && record.carrier){
+          const key=carrierKey(record.carrier);
+          if(!this.pendingLocks.keys.includes(key))this.pendingLocks.keys.push(key);
+        }
+        if((error?.uncertain&&!record.carrier) || isVendorFatal(error) || error?.code==='VENDOR_PAUSE')this.stopRequested=true;
+      } finally {
+        // Make the prior outcome visible before another window can use this carrier.
+        try { this.save(); } finally { lease.release?.(); }
+      }
+      this.update(target);
+    }
+    this.job.status=this.stopRequested?'stopped':'finished';this.job.finishedAt=new Date().toISOString();this.save();
+    return this.job;
+  }
+}

@@ -1,0 +1,80 @@
+import unittest
+from unittest.mock import MagicMock, patch
+
+from rpa_aliyun_slider import slider
+
+
+def sample():
+    return {'origin':'https://gyl.scm121.com','background':'https://example.test/bg','piece':'https://example.test/piece',
+            'dpr':1,'handle':{'x':100,'y':200,'width':40},'track':{'x':80,'width':120},'viewport':{'width':1200,'height':800},
+            'geometry':{'bgWidth':300,'bgHeight':150,'pieceWidth':40,'pieceHeight':40,
+                        'pieceTopWithinBg':30,'pieceLeftWithinBg':0}}
+
+
+class AliyunSliderTests(unittest.TestCase):
+    def test_pointer_fit_tracks_measured_piece_distances(self):
+        for pointer,piece in [(51.3,13.15),(102.6,44.78),(152.55,93.71),(200.68,157.39),(250.81,242.98)]:
+            self.assertAlmostEqual(slider._pointer_distance_for_piece(piece,260),pointer,delta=1.5)
+
+    @patch.dict('os.environ',{'JST_BEFORE_RELEASE_SCREENSHOT':''})
+    @patch('rpa.douyin.slider_automation._check')
+    @patch('rpa.douyin.slider_automation._pause')
+    @patch.object(slider,'_bezier_approach')
+    @patch.object(slider,'_value',return_value={'left':30})
+    def test_original_drag_replays_recorded_points_without_interpolation(self,_value,_approach,_pause,_check):
+        events=[]
+        driver=MagicMock()
+        driver.call_method.side_effect=lambda method,_timeout=2,**params: events.append((method,params)) or {}
+        points=[(0,0,0),(5,2,50),(20,1,100),(30,0,200)]
+        result=slider._original_drag_to_piece(driver,(100,200),points,30,0,{'width':600,'height':600},lambda:False,9999999999)
+        moved=[(p['x'],p['y']) for method,p in events if method=='Input.dispatchMouseEvent' and p['type']=='mouseMoved' and p['buttons']==1]
+        self.assertEqual(moved,[(105,202),(120,201),(130,200)])
+        self.assertTrue(result['reached'])
+
+    def test_bezier_segment_preserves_recorded_waypoints(self):
+        curve=[(0,0,0),(10,2,100),(20,2,200),(30,-2,300)]
+        points=slider._bezier_segment(curve,2,4)
+        self.assertEqual(points[0],curve[1][:2])
+        self.assertEqual(points[-1],curve[2][:2])
+        self.assertNotEqual(points[2][1],2)
+
+    @patch.object(slider,'_drag_to_piece',return_value={'reached':True})
+    @patch.object(slider,'generate_trajectory',return_value=[(20,0,10),(50,1,20),(80,0,30)])
+    @patch.object(slider,'estimate_drag',return_value=80)
+    @patch.object(slider,'trim_piece',side_effect=lambda piece,geometry:(piece,geometry))
+    @patch.object(slider,'_image',return_value=b'x'*200)
+    @patch.object(slider,'_call',side_effect=[{}, {'frameTree':{'frame':{'id':'frame'}}}])
+    @patch.object(slider,'_value',side_effect=[sample(),sample()])
+    def test_reuses_rpa_matcher_and_makes_one_attempt(self,_value,_call,_image,_trim,match,_trajectory,drag):
+        result=slider.try_slider(MagicMock())
+        self.assertTrue(result['attempted'])
+        match.assert_called_once()
+        drag.assert_called_once()
+
+    @patch.object(slider,'_drag_to_piece')
+    @patch.object(slider,'_call',return_value={})
+    @patch.object(slider,'_value',return_value=None)
+    def test_does_not_drag_without_a_matching_visible_window(self,_value,_call,drag):
+        self.assertFalse(slider.try_slider(MagicMock())['attempted'])
+        drag.assert_not_called()
+
+    @patch.object(slider,'_pause')
+    def test_follows_piece_position_on_non_linear_track(self,_pause):
+        driver=MagicMock()
+        position={'x':100}
+        def call(_driver,method,**kwargs):
+            if method=='Input.dispatchMouseEvent':position['x']=kwargs['x']
+            return {}
+        def value(_driver,_expression):
+            dx=max(0,position['x']-100)
+            return {'left':dx*dx/100,'cssLeft':dx*dx/100}
+        curve=[(0,0,0),(25,0,100),(50,0,200),(75,0,300),(100,0,400)]
+        with patch.object(slider,'_call',side_effect=call),patch.object(slider,'_value',side_effect=value),patch.object(slider,'_check'):
+            result=slider._drag_to_piece(driver,(100,200),curve,36,0,lambda:False,9999999999)
+        self.assertTrue(result['reached'])
+        self.assertAlmostEqual(result['pieceMoved'],36,delta=2)
+        self.assertAlmostEqual(result['pointerMoved'],60,delta=2)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,874 @@
+{
+ "product": {
+  "showRegulatePrice": true,
+  "id": "E13F30F3B37645209BB54E13F70EB62C",
+  "aiFullField": {
+   "aiFullCatPropId": [],
+   "aiFullImagesList": [],
+   "aiFullImageFieldIdList": [],
+   "aiFullSpecNameIdList": [],
+   "aiFullSpecValueIdList": []
+  },
+  "templateFullField": {
+   "aiFullItemId": [
+    "SALE_TYPE",
+    "SIZE_SETTING",
+    "shopShelvesFreights_0_data"
+   ]
+  },
+  "syncUpdate": true,
+  "specMapped": false,
+  "name": "对开双滤网弹跳芯洗脸盆漏水塞按压式过滤下水器防虫防臭防堵洗脸",
+  "payType": "1",
+  "reduceType": "2",
+  "limitPerBuyer": null,
+  "maxPerOrder": null,
+  "minPerOrder": null,
+  "deliveryDelayDay": 2,
+  "mobile": "",
+  "remark": null,
+  "whiteGroundImage": "https://images.sursung.com/prod/item/12144986/20260902/0FB3B3AFCDE04067B5429CF085F0A2D6_s76065_h1500_w1500.jpg",
+  "longImageThreeFour": "https://images.sursung.com/prod/item/12144986/20260812/450D4CE4DFB44E18A6B8D581CE19D9FB_s1280543_h1300_w975.png",
+  "afterSaleService": {
+   "supply_day_return_selector": "7-1"
+  },
+  "newProductFormat": {
+   "1479": {
+    "diy_type": 0,
+    "important_type": 1,
+    "type": "text",
+    "property_id": "1479",
+    "required": false,
+    "property_name": "产品名称",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 1,
+    "feature_type_list": [
+     46,
+     49
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 5,
+    "options": [],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "产品名称",
+    "value": ""
+   },
+   "1493": {
+    "diy_type": 0,
+    "important_type": 0,
+    "type": "text",
+    "property_id": "1493",
+    "required": false,
+    "property_name": "型号",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 2,
+    "feature_type_list": [
+     103
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 5,
+    "options": [],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "型号",
+    "value": ""
+   },
+   "2325": {
+    "diy_type": 1,
+    "important_type": 0,
+    "type": "select",
+    "property_id": "2325",
+    "required": false,
+    "property_name": "类别",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 0,
+    "feature_type_list": [
+     1,
+     15,
+     33,
+     46,
+     49,
+     103
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 5,
+    "options": [],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "类别"
+   },
+   "3127": {
+    "diy_type": 0,
+    "important_type": 1,
+    "type": "select",
+    "property_id": "3127",
+    "required": true,
+    "property_name": "材质",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 0,
+    "feature_type_list": [
+     2,
+     46,
+     101,
+     1,
+     14,
+     103,
+     113
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 10,
+    "options": [
+     {
+      "sequence": 903,
+      "name": "不锈钢",
+      "value_id": 37898,
+      "isInvalid": null,
+      "value": "37898",
+      "measureInfo": null
+     }
+    ],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "材质",
+    "value": [
+     "37898"
+    ]
+   }
+  },
+  "presellType": "0",
+  "weight": null,
+  "pic": "https://images.sursung.com/prod/item/12144986/20261104/525D3060D84B49C29C5E84C48CB014B0_s1983321_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20261104/ED342F040CEA48DFACE242872CA5510C_s2076768_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260812/3FBA9BCC442447E48EE9C88C4514F60F_s420844_h1300_w1300.jpg|https://images.sursung.com/prod/item/12144986/20261104/7E21A890EFB74804B345BC5E913F3602_s2292900_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260812/D59815B571F24D2BBFB675053482034D_s380850_h1300_w1300.jpg",
+  "itemSpareImage": [],
+  "description": "https://images.sursung.com/prod/item/12144986/20260818/4B32CE3CD5C3423094D20318A4F5F5A1_s2458575_h1223_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/F5E918634EAF4AF8B1E5E0AC623681B6_s2535627_h1201_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/1C7B692E8C02442F8D198879DDAC2F99_s2612155_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/C5BCEAE35C72427A81DCC5A80DE4FD35_s2566593_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/62382EA45F4A455EB8FB697CD90682D2_s2507826_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/AF2B30B62C5C4335B455772A1B694651_s3001033_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/7343FC60F7024090B414197ECD6F23C7_s2452666_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/6816EE2416DD47D2890F8453A7A52FC0_s2487045_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/4C69DB25198F4BB0B05E495AD1974F0E_s2575765_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/8F3B3E5F68C544298B80D21A2983B414_s2323440_h1300_w1300.png",
+  "shortProductName": "",
+  "itemNamePrefix": "",
+  "itemNameSuffix": ""
+ },
+ "sizeTemplateImage": "",
+ "goldPriceInfo": null,
+ "categoryRecommendId": "2026111500345606786F4CECFAA3B0AF51_19b4c220bd1549e",
+ "saleType": 1,
+ "quality": [
+  {
+   "qualityKey": "6945746852176363820",
+   "qualityName": "赠品资质",
+   "qualityAttachments": []
+  },
+  {
+   "qualityKey": "6946075234516599076",
+   "qualityName": "老字号认证证书",
+   "qualityAttachments": []
+  },
+  {
+   "qualityKey": "3457058945162709852",
+   "qualityName": "质检报告",
+   "qualityAttachments": []
+  },
+  {
+   "qualityKey": "3457058919409648559",
+   "qualityName": "报关单",
+   "qualityAttachments": []
+  },
+  {
+   "qualityKey": "6966228537426575660",
+   "qualityName": "包装标签图",
+   "qualityAttachments": []
+  }
+ ],
+ "categoryData": [
+  "1000004788",
+  "1000004790",
+  "1000004826"
+ ],
+ "mainImageThreeFour": [
+  "https://images.sursung.com/prod/item/12144986/20260812/450D4CE4DFB44E18A6B8D581CE19D9FB_s1280543_h1300_w975.png",
+  "https://images.sursung.com/prod/item/12144986/20261104/1746BA21BB6F46AC81D3E23213AE1A5F_s1195870_h1300_w975.png",
+  "https://images.sursung.com/prod/item/12144986/20260812/1699C71C541F471F81790E5FCCAFB894_s1266631_h1300_w975.png",
+  "https://images.sursung.com/prod/item/12144986/20260812/D6EECC62EA674A6F98276C939AEDA6D2_s1307949_h1300_w975.png",
+  "https://images.sursung.com/prod/item/12144986/20261104/E63403D930CC48FCBB410F673D4193AE_s688531_h1300_w975.png"
+ ],
+ "mainVideo": "https://images.sursung.com/prod/pt/video/12144986/20260812/05BCC62BDC5F45AEA8FA586F0427C7EC_s58619193_h1440_w1080_d37.mp4",
+ "shopShelvesParams": [
+  {
+   "itemParam": [
+    {
+     "itemSpuId": "E8EE22F27DF3493B8D582215A4EB2C71",
+     "brandId": "596120136",
+     "brandName": "无品牌",
+     "brandHaveAuthorized": false,
+     "itemNamePrefix": "",
+     "itemNameSuffix": "",
+     "platformCategoryForecast": {
+      "forecastCategory": [
+       {
+        "categoryId": "1000004788",
+        "categoryName": "家装建材",
+        "isLeaf": false,
+        "source": "PLATFORM",
+        "categoryRecommendId": "2026111500345606786F4CECFAA3B0AF51_19b4c220bd1549e"
+       },
+       {
+        "categoryId": "1000004790",
+        "categoryName": "卫浴五金",
+        "isLeaf": false,
+        "source": "PLATFORM",
+        "categoryRecommendId": "2026111500345606786F4CECFAA3B0AF51_19b4c220bd1549e"
+       },
+       {
+        "categoryId": "1000004826",
+        "categoryName": "下水器/移位器",
+        "isLeaf": true,
+        "source": "PLATFORM",
+        "categoryRecommendId": "2026111500345606786F4CECFAA3B0AF51_19b4c220bd1549e"
+       }
+      ],
+      "nameSplicing": "家装建材>>卫浴五金>>下水器/移位器"
+     },
+     "homeInstallServiceOption": {}
+    }
+   ],
+   "brandId": "596120136",
+   "brandName": "无品牌",
+   "chineseName": null,
+   "englishName": null,
+   "haveAuthorized": false,
+   "label": "无品牌",
+   "value": "596120136",
+   "shopId": "21632889",
+   "costTemplateId": "4725463458",
+   "calculateType": 2
+  }
+ ],
+ "brandId": "",
+ "brandName": "",
+ "newProductFormat": {
+  "1479": {
+   "diy_type": 0,
+   "important_type": 1,
+   "type": "text",
+   "property_id": "1479",
+   "required": false,
+   "property_name": "产品名称",
+   "relation_id": 0,
+   "has_sub_property": false,
+   "sequence": 1,
+   "feature_type_list": [
+    46,
+    49
+   ],
+   "category_id": 1000004826,
+   "catePropSpecialRule": null,
+   "property_pic_rule": {
+    "available": false,
+    "required": false
+   },
+   "multi_select_max": 5,
+   "options": [],
+   "property_type": 0,
+   "pics": [],
+   "cid": 1000004826,
+   "status": 0,
+   "name": "产品名称",
+   "value": ""
+  },
+  "1493": {
+   "diy_type": 0,
+   "important_type": 0,
+   "type": "text",
+   "property_id": "1493",
+   "required": false,
+   "property_name": "型号",
+   "relation_id": 0,
+   "has_sub_property": false,
+   "sequence": 2,
+   "feature_type_list": [
+    103
+   ],
+   "category_id": 1000004826,
+   "catePropSpecialRule": null,
+   "property_pic_rule": {
+    "available": false,
+    "required": false
+   },
+   "multi_select_max": 5,
+   "options": [],
+   "property_type": 0,
+   "pics": [],
+   "cid": 1000004826,
+   "status": 0,
+   "name": "型号",
+   "value": ""
+  },
+  "2325": {
+   "diy_type": 1,
+   "important_type": 0,
+   "type": "select",
+   "property_id": "2325",
+   "required": false,
+   "property_name": "类别",
+   "relation_id": 0,
+   "has_sub_property": false,
+   "sequence": 0,
+   "feature_type_list": [
+    1,
+    15,
+    33,
+    46,
+    49,
+    103
+   ],
+   "category_id": 1000004826,
+   "catePropSpecialRule": null,
+   "property_pic_rule": {
+    "available": false,
+    "required": false
+   },
+   "multi_select_max": 5,
+   "options": [],
+   "property_type": 0,
+   "pics": [],
+   "cid": 1000004826,
+   "status": 0,
+   "name": "类别"
+  },
+  "3127": {
+   "diy_type": 0,
+   "important_type": 1,
+   "type": "select",
+   "property_id": "3127",
+   "required": true,
+   "property_name": "材质",
+   "relation_id": 0,
+   "has_sub_property": false,
+   "sequence": 0,
+   "feature_type_list": [
+    2,
+    46,
+    101,
+    1,
+    14,
+    103,
+    113
+   ],
+   "category_id": 1000004826,
+   "catePropSpecialRule": null,
+   "property_pic_rule": {
+    "available": false,
+    "required": false
+   },
+   "multi_select_max": 10,
+   "options": [
+    {
+     "sequence": 903,
+     "name": "不锈钢",
+     "value_id": 37898,
+     "isInvalid": null,
+     "value": "37898",
+     "measureInfo": null
+    }
+   ],
+   "property_type": 0,
+   "pics": [],
+   "cid": 1000004826,
+   "status": 0,
+   "name": "材质",
+   "value": [
+    "37898"
+   ]
+  }
+ },
+ "upsertDouYinData": {
+  "showRegulatePrice": true,
+  "id": "E13F30F3B37645209BB54E13F70EB62C",
+  "aiFullField": {
+   "aiFullCatPropId": [],
+   "aiFullImagesList": [],
+   "aiFullImageFieldIdList": [],
+   "aiFullSpecNameIdList": [],
+   "aiFullSpecValueIdList": []
+  },
+  "templateFullField": {
+   "aiFullItemId": [
+    "SALE_TYPE",
+    "SIZE_SETTING",
+    "shopShelvesFreights_0_data"
+   ]
+  },
+  "brandId": "",
+  "payType": "1",
+  "reduceType": "2",
+  "limitPerBuyer": null,
+  "maxPerOrder": null,
+  "minPerOrder": null,
+  "deliveryDelayDay": 2,
+  "saleType": 1,
+  "mobile": "",
+  "remark": null,
+  "shopShelvesFreights": [
+   {
+    "shopId": "21632889",
+    "data": {
+     "templateName": "山东不要",
+     "calculateType": 2,
+     "id": "4725463458",
+     "label": "山东不要",
+     "value": "4725463458"
+    },
+    "shopName": "MyCookLab"
+   }
+  ],
+  "syncUpdate": true,
+  "specMapped": false,
+  "itemName": "对开双滤网弹跳芯洗脸盆漏水塞按压式过滤下水器防虫防臭防堵洗脸",
+  "itemNamePrefix": "",
+  "itemNameSuffix": "",
+  "brandName": "",
+  "brandList": [
+   {
+    "shopId": "21632889",
+    "data": {
+     "brandId": "596120136",
+     "brandName": "无品牌",
+     "chineseName": null,
+     "englishName": null,
+     "haveAuthorized": false,
+     "label": "无品牌",
+     "value": "596120136"
+    },
+    "shopName": "MyCookLab"
+   }
+  ],
+  "specPic": "洗脸盆对开式滤网【塑料芯-1个】|https://images.sursung.com/prod/item/12144986/20261110/A4067D99E23E453493E53FD4B7AF13E9_s1983321_h1300_w1300.png^洗脸盆对开式滤网【塑料芯-2个】|https://images.sursung.com/prod/item/12144986/20261110/D4E02FEBC683444EAAEC48C3299037A7_s1983321_h1300_w1300.png^洗脸盆对开式滤网【塑料芯-3个】|https://images.sursung.com/prod/item/12144986/20261110/37F35C3B47254EE391DA1DEB753C3BA7_s1983321_h1300_w1300.png",
+  "whiteGroundImage": "https://images.sursung.com/prod/item/12144986/20260902/0FB3B3AFCDE04067B5429CF085F0A2D6_s76065_h1500_w1500.jpg",
+  "longImageThreeFour": "https://images.sursung.com/prod/item/12144986/20260812/450D4CE4DFB44E18A6B8D581CE19D9FB_s1280543_h1300_w975.png",
+  "afterSaleService": {
+   "supply_day_return_selector": "7-1"
+  },
+  "newProductFormat": {
+   "1479": {
+    "diy_type": 0,
+    "important_type": 1,
+    "type": "text",
+    "property_id": "1479",
+    "required": false,
+    "property_name": "产品名称",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 1,
+    "feature_type_list": [
+     46,
+     49
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 5,
+    "options": [],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "产品名称",
+    "value": ""
+   },
+   "1493": {
+    "diy_type": 0,
+    "important_type": 0,
+    "type": "text",
+    "property_id": "1493",
+    "required": false,
+    "property_name": "型号",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 2,
+    "feature_type_list": [
+     103
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 5,
+    "options": [],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "型号",
+    "value": ""
+   },
+   "2325": {
+    "diy_type": 1,
+    "important_type": 0,
+    "type": "select",
+    "property_id": "2325",
+    "required": false,
+    "property_name": "类别",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 0,
+    "feature_type_list": [
+     1,
+     15,
+     33,
+     46,
+     49,
+     103
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 5,
+    "options": [],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "类别"
+   },
+   "3127": {
+    "diy_type": 0,
+    "important_type": 1,
+    "type": "select",
+    "property_id": "3127",
+    "required": true,
+    "property_name": "材质",
+    "relation_id": 0,
+    "has_sub_property": false,
+    "sequence": 0,
+    "feature_type_list": [
+     2,
+     46,
+     101,
+     1,
+     14,
+     103,
+     113
+    ],
+    "category_id": 1000004826,
+    "catePropSpecialRule": null,
+    "property_pic_rule": {
+     "available": false,
+     "required": false
+    },
+    "multi_select_max": 10,
+    "options": [
+     {
+      "sequence": 903,
+      "name": "不锈钢",
+      "value_id": 37898,
+      "isInvalid": null,
+      "value": "37898",
+      "measureInfo": null
+     }
+    ],
+    "property_type": 0,
+    "pics": [],
+    "cid": 1000004826,
+    "status": 0,
+    "name": "材质",
+    "value": [
+     "37898"
+    ]
+   }
+  },
+  "presellType": "0",
+  "weight": null,
+  "itemMainImage": "https://images.sursung.com/prod/item/12144986/20261104/525D3060D84B49C29C5E84C48CB014B0_s1983321_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20261104/ED342F040CEA48DFACE242872CA5510C_s2076768_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260812/3FBA9BCC442447E48EE9C88C4514F60F_s420844_h1300_w1300.jpg|https://images.sursung.com/prod/item/12144986/20261104/7E21A890EFB74804B345BC5E913F3602_s2292900_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260812/D59815B571F24D2BBFB675053482034D_s380850_h1300_w1300.jpg",
+  "itemSpareImage": [],
+  "description": "https://images.sursung.com/prod/item/12144986/20260818/4B32CE3CD5C3423094D20318A4F5F5A1_s2458575_h1223_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/F5E918634EAF4AF8B1E5E0AC623681B6_s2535627_h1201_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/1C7B692E8C02442F8D198879DDAC2F99_s2612155_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/C5BCEAE35C72427A81DCC5A80DE4FD35_s2566593_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/62382EA45F4A455EB8FB697CD90682D2_s2507826_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/AF2B30B62C5C4335B455772A1B694651_s3001033_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/7343FC60F7024090B414197ECD6F23C7_s2452666_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/6816EE2416DD47D2890F8453A7A52FC0_s2487045_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/4C69DB25198F4BB0B05E495AD1974F0E_s2575765_h1300_w1300.png|https://images.sursung.com/prod/item/12144986/20260818/8F3B3E5F68C544298B80D21A2983B414_s2323440_h1300_w1300.png",
+  "quality": [
+   {
+    "qualityKey": "6945746852176363820",
+    "qualityName": "赠品资质",
+    "qualityAttachments": []
+   },
+   {
+    "qualityKey": "6946075234516599076",
+    "qualityName": "老字号认证证书",
+    "qualityAttachments": []
+   },
+   {
+    "qualityKey": "3457058945162709852",
+    "qualityName": "质检报告",
+    "qualityAttachments": []
+   },
+   {
+    "qualityKey": "3457058919409648559",
+    "qualityName": "报关单",
+    "qualityAttachments": []
+   },
+   {
+    "qualityKey": "6966228537426575660",
+    "qualityName": "包装标签图",
+    "qualityAttachments": []
+   }
+  ],
+  "code": "LW-XLPKFSLW-01|LW-XLPKFSLW-001|LW-XLPKFSLW-003",
+  "price": "252|349|463",
+  "specDetailIds": "颜色|洗脸盆对开式滤网【塑料芯-1个】,洗脸盆对开式滤网【塑料芯-2个】,洗脸盆对开式滤网【塑料芯-3个】",
+  "stockNum": "1987|993|662",
+  "categoryData": [
+   "1000004788",
+   "1000004790",
+   "1000004826"
+  ],
+  "shortProductName": "",
+  "mainImageThreeFour": [
+   "https://images.sursung.com/prod/item/12144986/20260812/450D4CE4DFB44E18A6B8D581CE19D9FB_s1280543_h1300_w975.png",
+   "https://images.sursung.com/prod/item/12144986/20261104/1746BA21BB6F46AC81D3E23213AE1A5F_s1195870_h1300_w975.png",
+   "https://images.sursung.com/prod/item/12144986/20260812/1699C71C541F471F81790E5FCCAFB894_s1266631_h1300_w975.png",
+   "https://images.sursung.com/prod/item/12144986/20260812/D6EECC62EA674A6F98276C939AEDA6D2_s1307949_h1300_w975.png",
+   "https://images.sursung.com/prod/item/12144986/20261104/E63403D930CC48FCBB410F673D4193AE_s688531_h1300_w975.png"
+  ],
+  "mainVideo": "https://images.sursung.com/prod/pt/video/12144986/20260812/05BCC62BDC5F45AEA8FA586F0427C7EC_s58619193_h1440_w1080_d37.mp4",
+  "skuInfo": {
+   "goodsSku": [
+    {
+     "name": 1001,
+     "label": "颜色",
+     "realLabel": "颜色",
+     "value": [
+      {
+       "value": 1012,
+       "label": "洗脸盆对开式滤网【塑料芯-1个】",
+       "checked": true,
+       "pic": {
+        "uid": "D86D33ACF64E4FBB83EB3C3757679B45",
+        "status": "done",
+        "url": "https://images.sursung.com/prod/item/12144986/20261110/A4067D99E23E453493E53FD4B7AF13E9_s1983321_h1300_w1300.png"
+       }
+      },
+      {
+       "value": 1014,
+       "label": "洗脸盆对开式滤网【塑料芯-2个】",
+       "checked": true,
+       "pic": {
+        "uid": "7EEE3E62B2154AECA7ECFA36EE5A1BA6",
+        "status": "done",
+        "url": "https://images.sursung.com/prod/item/12144986/20261110/D4E02FEBC683444EAAEC48C3299037A7_s1983321_h1300_w1300.png"
+       }
+      },
+      {
+       "value": 1016,
+       "label": "洗脸盆对开式滤网【塑料芯-3个】",
+       "checked": true,
+       "pic": {
+        "uid": "FB46E65BE1CD40CA93DC7E24BFF475A8",
+        "status": "done",
+        "url": "https://images.sursung.com/prod/item/12144986/20261110/37F35C3B47254EE391DA1DEB753C3BA7_s1983321_h1300_w1300.png"
+       }
+      }
+     ],
+     "enableImage": true
+    }
+   ],
+   "goodsSkuDetail": [
+    {
+     "douYinSkuDetailExtra": {
+      "skuStatus": true
+     },
+     "quantity": 1987,
+     "skus": [
+      {
+       "kid": 1001,
+       "k": "颜色",
+       "vid": 1012,
+       "v": "洗脸盆对开式滤网【塑料芯-1个】"
+      }
+     ],
+     "supplyPrice": 2.4,
+     "erpSkuStatus": 1,
+     "taoBaoSkuParam": {},
+     "tmallSkuParam": {
+      "sku_MarketTime": "2026-11-10"
+     },
+     "baseSkuId": "D86D33ACF64E4FBB83EB3C3757679B45",
+     "coId": "15341818",
+     "itemNo": "LW-XLPKFSLW-01",
+     "dealPriceNinetyMax": 19.9,
+     "price": 2.52,
+     "tikTokSkuDetailExtra": {},
+     "multiPrice": 0,
+     "id": "1001-1012",
+     "realItemNo": "LW-XLPKFSLW-01",
+     "manuallyAdd": false
+    },
+    {
+     "douYinSkuDetailExtra": {
+      "skuStatus": true
+     },
+     "quantity": 993,
+     "skus": [
+      {
+       "kid": 1001,
+       "k": "颜色",
+       "vid": 1014,
+       "v": "洗脸盆对开式滤网【塑料芯-2个】"
+      }
+     ],
+     "supplyPrice": 4.18,
+     "erpSkuStatus": 1,
+     "taoBaoSkuParam": {},
+     "tmallSkuParam": {
+      "sku_MarketTime": "2026-11-10"
+     },
+     "baseSkuId": "7EEE3E62B2154AECA7ECFA36EE5A1BA6",
+     "coId": "15341818",
+     "itemNo": "LW-XLPKFSLW-001",
+     "dealPriceNinetyMax": 18.2,
+     "price": 3.49,
+     "tikTokSkuDetailExtra": {},
+     "multiPrice": 0,
+     "id": "1001-1014",
+     "realItemNo": "LW-XLPKFSLW-001",
+     "manuallyAdd": false
+    },
+    {
+     "douYinSkuDetailExtra": {
+      "skuStatus": true
+     },
+     "quantity": 662,
+     "skus": [
+      {
+       "kid": 1001,
+       "k": "颜色",
+       "vid": 1016,
+       "v": "洗脸盆对开式滤网【塑料芯-3个】"
+      }
+     ],
+     "supplyPrice": 6.25,
+     "erpSkuStatus": 1,
+     "taoBaoSkuParam": {},
+     "tmallSkuParam": {
+      "sku_MarketTime": "2026-11-10"
+     },
+     "baseSkuId": "FB46E65BE1CD40CA93DC7E24BFF475A8",
+     "coId": "15341818",
+     "itemNo": "LW-XLPKFSLW-003",
+     "dealPriceNinetyMax": 39.9,
+     "price": 4.63,
+     "tikTokSkuDetailExtra": {},
+     "multiPrice": 0,
+     "id": "1001-1016",
+     "realItemNo": "LW-XLPKFSLW-003",
+     "manuallyAdd": false
+    }
+   ]
+  },
+  "sizeTemplateImage": ""
+ },
+ "isUpdate": false,
+ "syncSupplierReturnGoodsAddress": false,
+ "originator": "CHANNEL",
+ "shelvesType": "DISTRIBUTION",
+ "shopReleaseInfo": {
+  "shopId": "21632889",
+  "supplierId": "15341818",
+  "shopName": "MyCookLab",
+  "shopType": "头条放心购",
+  "shopTypeKey": "头条放心购",
+  "shopTypeValue": "头条放心购",
+  "itemSpuId": "E8EE22F27DF3493B8D582215A4EB2C71",
+  "shopItemSpuId": null,
+  "shopAuthorizationDate": "2027-08-25 15:13:37",
+  "userName": null,
+  "shelvesStatus": false,
+  "updated": null,
+  "sessionStatus": 2,
+  "sessionUid": null,
+  "created": null,
+  "hasPermission": true,
+  "enabled": true,
+  "mainSpuId": null,
+  "shelved": true,
+  "appCid": 0,
+  "riskVerifyUrl": null,
+  "storeType": "COMMON",
+  "grayStatus": true,
+  "regionList": [],
+  "index": 2,
+  "shopIds": [
+   "21632889"
+  ],
+  "shopList": [
+   {
+    "shopId": "21632889",
+    "supplierId": "15341818",
+    "shopName": "MyCookLab",
+    "shopType": "头条放心购",
+    "shopTypeKey": "头条放心购",
+    "shopTypeValue": "头条放心购",
+    "itemSpuId": null,
+    "shopItemSpuId": null,
+    "shopAuthorizationDate": "2027-08-25 15:13:37",
+    "userName": null,
+    "shelvesStatus": false,
+    "updated": null,
+    "sessionStatus": 2,
+    "sessionUid": null,
+    "created": null,
+    "hasPermission": true,
+    "enabled": true,
+    "mainSpuId": null,
+    "shelved": true,
+    "appCid": 0,
+    "riskVerifyUrl": null,
+    "storeType": "COMMON",
+    "grayStatus": true,
+    "regionList": [],
+    "index": 2
+   }
+  ],
+  "preSalePlatformList": [],
+  "shelvesType": "DISTRIBUTION",
+  "spuId": "E8EE22F27DF3493B8D582215A4EB2C71",
+  "itemCoId": "12144986",
+  "shelvesTerm": "PC_WEB_DRP"
+ },
+ "isComboShelves": false,
+ "isErpShelves": false,
+ "coId": "12144986",
+ "shelvesTerm": "PC_WEB_DRP"
+}

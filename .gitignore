@@ -1,0 +1,16 @@
+node_modules/
+__pycache__/
+*.py[cod]
+build/
+dist/
+release/
+*.log
+*.out
+*.err
+.env
+.env.*
+!.env.example
+auth_live.json
+hdr*.jsonl
+*.pem
+*.key

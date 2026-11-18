@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>聚水潭抖音上架</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header><div class="logo">上</div><div><h1>聚水潭抖音上架 <span class="build-version">v__APP_VERSION__</span></h1><p id="activeProfile" hidden></p></div><span id="status" class="status">准备就绪</span><button id="openWorkspace">另开上架窗口</button></header>
+  <main>
+    <details id="settings" class="card settings">
+      <summary>连接设置 <span id="connectionStatus"></span></summary>
+      <div class="connections">
+        <section><h2>聚水潭账号 <span id="vendorStatus" class="subtle"></span></h2>
+          <div class="line"><select id="window" aria-label="比特窗口"><option value="">选择比特窗口</option></select><button id="windows">刷新</button><button id="vendorConnect" class="primary">读取登录</button></div>
+          <details class="api"><summary>比特 API 设置</summary><div class="line"><input id="bitPort" type="number" min="1024" max="65535" aria-label="比特 API 端口" placeholder="端口"><input id="bitKey" type="password" autocomplete="new-password" placeholder="API 密钥（可选）"><button id="bitSave">保存</button></div></details>
+        </section>
+        <section><h2>商品库 <span id="cloudStatus" class="subtle"></span></h2>
+          <div class="line"><input id="cloudBase" aria-label="商品库地址" placeholder="商品库地址"><input id="cloudToken" type="password" autocomplete="new-password" placeholder="商品库 Token"><button id="cloudConnect" class="primary">连接</button></div>
+        </section>
+      </div>
+      <details id="feishuSettings" class="api"><summary>飞书通知 <span id="feishuStatus"></span></summary>
+        <div class="line"><input id="feishuWebhook" type="password" autocomplete="new-password" aria-label="飞书机器人 Webhook" placeholder="飞书机器人 Webhook"><input id="feishuSecret" type="password" autocomplete="new-password" aria-label="飞书签名密钥" placeholder="签名密钥（可选）"><button id="saveFeishu">保存并启用</button><button id="disableFeishu">停用</button></div>
+      </details>
+    </details>
+    <section class="card shops">
+      <div class="toolbar"><h2>抖音店铺 <span id="shopCount" class="subtle"></span></h2>
+        <div class="toolbar-actions"><button id="selectShops">全选店铺</button><button id="refreshData">刷新</button></div>
+      </div>
+      <div id="shops" class="shop-grid"><span class="subtle">请先连接聚水潭</span></div>
+      <div class="actions"><span class="subtle">每店随机选品</span><div class="action-buttons">
+        <label class="sale-mode"><span>上架方式</span><select id="saleType" aria-label="上架方式">
+          <option value="">请选择</option><option value="0">立即上架</option><option value="1">放入草稿箱</option><option value="2">放入仓库（不上架）</option>
+        </select></label>
+        <button id="showResults" hidden>查看结果</button><button id="start" class="primary">开始执行</button><button id="stop" hidden>停止</button>
+      </div></div>
+    </section>
+  </main>
+  <dialog id="resultDialog"><div class="toolbar"><h2>上架结果</h2><button id="closeResults">关闭</button></div><div id="resultBody" class="result-body"></div></dialog>
+  <dialog id="workspaceDialog"><div class="toolbar"><h2>另开上架窗口</h2><button id="closeWorkspace">关闭</button></div>
+    <div class="line"><select id="workspaceProfile" aria-label="选择另一个比特窗口"></select><button id="workspaceOpen" class="primary">打开</button></div><p id="workspaceStatus" class="subtle" role="status" hidden></p>
+  </dialog>
+  <script src="app.js"></script>
+</body>
+</html>

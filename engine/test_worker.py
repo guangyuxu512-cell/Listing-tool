@@ -1,0 +1,86 @@
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+class PayloadTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent
+        template = json.loads((self.root / 'shelves_target.json').read_text(encoding='utf-8'))
+        self.data = {
+            'template': template,
+            'detail': {'product':{'title':'测试商品'}, 'images':[{'image_type':'main','source_url':f'https://example.test/{i}.jpg','sort_order':i} for i in range(3)],
+                       'sourceAttributes':[{'id':'10','name':'产品名称','values':['测试商品']}], 'targetAttributes':[]},
+            'snapshot':{'specGroups':[{'name':'颜色','values':[{'id':'red_x','name':'红|亲肤','url':'https://example.test/red.jpg'},
+                                                             {'id':'blue_x','name':'蓝','url':''}]}],
+                        'skus':[{'specIds':['red_x'],'price':'9.90','stock':7,'merchantCode':'中文-红','enabled':True},
+                                {'specIds':['blue_x'],'price':'11.20','stock':0,'merchantCode':'中文-蓝','enabled':False}]},
+            'category':[{'id':'11','name':'甲'},{'id':'22','name':'乙'}],
+            'properties':[{'property_id':10,'property_name':'产品名称','type':'text','required':True,'options':[]}],
+            'store':{'shopId':'99','shopName':'测试店','supplierId':'88','shopType':'头条放心购','sessionStatus':2},
+            'freight':{'id':'77','name':'本店运费','calculateType':2},
+            'brand':{'brandId':'66','brandName':'无品牌','haveAuthorized':False},
+            'carrier':{'spu':'TESTSPU','co':'33','id':'44'},
+            'forecast':[{'categoryId':'11','categoryName':'甲','isLeaf':False,'categoryRecommendId':'rec'},
+                        {'categoryId':'22','categoryName':'乙','isLeaf':True,'categoryRecommendId':'rec'}],
+            'supplierSkus':{'中文-红':{'supplyPrice':'3.12','dealPriceNinetyMax':26.01},
+                            '中文-蓝':{'supplyPrice':'1.55','dealPriceNinetyMax':None}},
+            'requiresSupplier':True,
+        }
+
+    def run_worker(self):
+        executable = os.environ.get('PUBLISHER_ENGINE_EXE')
+        command = [executable] if executable else [sys.executable, str(self.root / 'worker.py')]
+        result = subprocess.run(command, input=json.dumps(self.data, ensure_ascii=False),
+                                capture_output=True, text=True, encoding='utf-8', cwd=self.root)
+        return result.returncode, json.loads(result.stdout)
+
+    def test_each_store_freight_and_source_sku_are_bound(self):
+        code, result = self.run_worker()
+        self.assertEqual(code, 0, result)
+        p=result['payload']
+        self.assertEqual(p['shopShelvesParams'][0]['shopId'],'99')
+        self.assertEqual(p['shopShelvesParams'][0]['costTemplateId'],'77')
+        self.assertEqual(p['shopReleaseInfo']['shopList'][0]['shopId'],'99')
+        self.assertEqual(p['shopReleaseInfo']['itemSpuId'],'TESTSPU')
+        self.assertEqual(p['upsertDouYinData']['skuInfo']['goodsSku'][0]['value'][0]['label'],'红/亲肤')
+        self.assertEqual(p['product']['description'],'')
+        self.assertEqual(p['upsertDouYinData']['description'],'')
+        self.assertEqual(p['saleType'],0)
+        self.assertEqual(p['upsertDouYinData']['saleType'],0)
+        self.assertEqual(p['mainVideo'],'')
+        self.assertEqual(p['upsertDouYinData']['mainVideo'],'')
+        self.assertEqual(p['quality'],[])
+        rows=p['upsertDouYinData']['skuInfo']['goodsSkuDetail']
+        self.assertEqual([(x['itemNo'],x['price'],x['supplyPrice'],x['quantity']) for x in rows],
+                         [('中文-红',9.9,3.12,7),('中文-蓝',11.2,1.55,0)])
+        self.assertFalse(rows[1]['douYinSkuDetailExtra']['skuStatus'])
+        self.assertEqual(p['categoryData'],['11','22'])
+
+    def test_missing_attribute_or_source_sku_never_constructs_payload(self):
+        self.data['detail']['sourceAttributes']=[]
+        code,result=self.run_worker()
+        self.assertNotEqual(code,0)
+        self.assertIn('产品名称',result['error'])
+        self.data['detail']['sourceAttributes']=[{'id':'10','name':'产品名称','values':['测试商品']}]
+        self.data['supplierSkus'].pop('中文-红')
+        code,result=self.run_worker()
+        self.assertNotEqual(code,0)
+        self.assertIn('SKU 编码',result['error'])
+
+    def test_optional_unconvertible_measure_is_left_blank(self):
+        self.data['detail']['sourceAttributes'].append({'id':'20','name':'商品尺寸','values':['长25cm×宽19cm']})
+        self.data['properties'].append({'property_id':20,'property_name':'商品尺寸','type':'measure','required':False,'options':[],
+            'measure_templates':[{'value_modules':[{'values':[]},{'units':[{'unit_name':'cm','unit_id':'39'}]}]}]})
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        value=result['payload']['newProductFormat']['20']
+        self.assertEqual(value['value'],[])
+        self.assertEqual(value['options'],[])
+
+
+if __name__ == '__main__':
+    unittest.main()

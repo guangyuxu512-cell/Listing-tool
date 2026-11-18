@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {waitForVerifiedDetail} from '../src/verification-wait.js';
+
+const body=JSON.stringify({itemSpuId:'abc-123',itemCoId:'456'});
+function fixture({matching=true,success=true,status=200}={}){
+  let listener,opens=0,closed=0;const notices=[],commands=[];
+  const page={activate:async()=>commands.push('activate'),close:async()=>{closed++;},cdp:{
+    onEvent:fn=>{listener=fn;return ()=>{listener=null;};},close:()=>{},
+    send:async(method,params)=>{
+      commands.push(method);
+      if(method==='Page.navigate')setTimeout(()=>{
+        const payload=matching?body:JSON.stringify({itemSpuId:'other',itemCoId:'456'});
+        const url='https://gyl.scm121.com/api/goods/goods/queryGoodsDetail';
+        listener?.({method:'Network.requestWillBeSent',params:{requestId:'1',request:{method:'POST',url,postData:payload}}});
+        listener?.({method:'Network.responseReceived',params:{requestId:'1',response:{status,url}}});
+        listener?.({method:'Network.loadingFinished',params:{requestId:'1'}});
+      },0);
+      if(method==='Network.getResponseBody')return {body:JSON.stringify({success,data:success?{skuCount:1}:null})};
+      return {};
+    }
+  }};
+  const session={openVerificationPage:async()=>{opens++;return page;},onVerification:state=>notices.push(state),verificationTimeoutMs:60};
+  return {session,commands,notices,stats:()=>({opens,closed})};
+}
+
+test('返回平台验证页成功读取的同一商品详情',async()=>{
+  const f=fixture();
+  const response=await waitForVerifiedDetail(f.session,body);
+  assert.deepEqual(response,{status:200,body:JSON.stringify({success:true,data:{skuCount:1}})});
+  assert.deepEqual(f.stats(),{opens:1,closed:1});
+  assert.deepEqual(f.notices,['waiting']);
+  assert.ok(f.commands.includes('Page.navigate'));assert.ok(f.commands.includes('Network.getResponseBody'));
+});
+
+test('其他商品或未成功的响应不能当成验证成功',async()=>{
+  for(const option of [{matching:false},{success:false},{status:403}]){
+    const f=fixture(option);
+    await assert.rejects(waitForVerifiedDetail(f.session,body),error=>error.code==='10209998' && /超时/.test(error.message));
+    assert.deepEqual(f.stats(),{opens:1,closed:0});assert.deepEqual(f.notices,['waiting']);
+  }
+});
+
+test('用户停止时不打开验证页面',async()=>{
+  const f=fixture();f.session.isCancelled=()=>true;
+  await assert.rejects(waitForVerifiedDetail(f.session,body),error=>error.code==='STOPPED');
+  assert.deepEqual(f.stats(),{opens:0,closed:0});
+});
+
+test('等待验证时停止任务，保留验证页且不继续',async()=>{
+  const f=fixture({matching:false});let stop=false;
+  f.session.verificationTimeoutMs=2000;f.session.isCancelled=()=>stop;
+  setTimeout(()=>{stop=true;},10);
+  await assert.rejects(waitForVerifiedDetail(f.session,body),error=>error.code==='STOPPED');
+  assert.deepEqual(f.stats(),{opens:1,closed:0});
+});
+
+test('自动拖动后只用同一商品的成功响应继续，不重复验证',async()=>{
+  let listener,attempts=0,reloads=0,closed=0,alerts=0;
+  const url='https://gyl.scm121.com/api/goods/goods/queryGoodsDetail';
+  const page={targetId:'a'.repeat(32),activate:async()=>{},close:async()=>{closed++;},cdp:{
+    onEvent:fn=>{listener=fn;return ()=>{};},close:()=>{},
+    evaluate:async expression=>expression.includes('b.click()')?'old-image':true,
+    send:async(method)=>{
+      if(method==='Page.reload')reloads++;
+      if(method==='Network.getResponseBody')return {body:JSON.stringify({success:true,data:{skuCount:2}})};
+      return {};
+    }
+  }};
+  const session={openVerificationPage:async()=>page,onVerification:()=>{},verificationTimeoutMs:2000,
+    onVerificationFailure:()=>{alerts++;},runSliderAttempt:async()=>{
+      attempts++;
+      listener({method:'Network.requestWillBeSent',params:{requestId:'matched',request:{method:'POST',url,postData:body}}});
+      listener({method:'Network.responseReceived',params:{requestId:'matched',response:{status:200,url}}});
+      listener({method:'Network.loadingFinished',params:{requestId:'matched'}});
+      return {attempted:true};
+    }};
+  const result=await waitForVerifiedDetail(session,body);
+  assert.equal(JSON.parse(result.body).data.skuCount,2);
+  assert.deepEqual({attempts,reloads,closed,alerts},{attempts:1,reloads:0,closed:1,alerts:0});
+});
+
+test('三次拖动失败后刷新，以实际商品请求结果决定是否通知',async()=>{
+  for(const afterReload of ['success','blocked']){
+    let listener,attempts=0,reloads=0,alerts=0;
+    const detailUrl='https://gyl.scm121.com/api/goods/goods/queryGoodsDetail';
+    const page={targetId:'b'.repeat(32),activate:async()=>{},close:async()=>{},cdp:{
+      onEvent:fn=>{listener=fn;return ()=>{};},close:()=>{},
+      evaluate:async expression=>expression.includes('b.click()')?'old-image':true,
+      send:async(method,params={})=>{
+        if(method==='Page.reload'){
+          reloads++;
+          listener({method:'Network.requestWillBeSent',params:{requestId:'detail',request:{method:'POST',url:detailUrl,postData:body}}});
+          listener({method:'Network.responseReceived',params:{requestId:'detail',response:{status:200,url:detailUrl}}});
+          listener({method:'Network.loadingFinished',params:{requestId:'detail'}});
+        }
+        if(method==='Network.getResponseBody')return {body:JSON.stringify(params.requestId==='detail'?
+          (afterReload==='success'?{success:true,data:{skuCount:1}}:{success:false,code:'10209998'}):
+          {Result:{VerifyResult:false}})};
+        return {};
+      }
+    }};
+    const session={openVerificationPage:async()=>page,onVerification:()=>{},verificationTimeoutMs:2000,verificationSleep:async()=>{},
+      onVerificationFailure:()=>{alerts++;},runSliderAttempt:async()=>{
+        const id='verify'+(++attempts),url='https://test-verify.captcha.example/';
+        listener({method:'Network.responseReceived',params:{requestId:id,response:{status:200,url}}});
+        listener({method:'Network.loadingFinished',params:{requestId:id}});
+        return {attempted:true};
+      }};
+    if(afterReload==='success')assert.equal(JSON.parse((await waitForVerifiedDetail(session,body)).body).data.skuCount,1);
+    else await assert.rejects(waitForVerifiedDetail(session,body),error=>error.code==='10209998'&&/仍被聚水潭拦截/.test(error.message));
+    assert.deepEqual({attempts,reloads,alerts},{attempts:3,reloads:1,alerts:afterReload==='blocked'?1:0});
+  }
+});

@@ -1,0 +1,445 @@
+import fs from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {BitBrowserService} from './bitbrowser-service.ts';
+import {VendorSession} from './vendor.js';
+import {refreshVendorSession} from './vendor-refresh.js';
+import {CloudClient} from './cloud.js';
+import {listShops,listFreight} from './shops.js';
+import {inspectProduct} from './preflight.js';
+import {inspectProducts} from './preflight-run.js';
+import {makePlans} from './sampling.js';
+import {VendorApi} from './vendor-api.js';
+import {PublisherRunner} from './publisher.js';
+import {PublisherProcess} from './publisher-process.js';
+import {recoverPrevious} from './recovery.js';
+import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedProducts} from './pending.js';
+import {validSaleType} from './sale-mode.js';
+import {isVendorFatal} from './vendor-fatal.js';
+import {verificationRequired} from './verification-wait.js';
+import {identity} from './live-fetch.js';
+import {journalRevision} from './account-journal.js';
+import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
+
+export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
+  .replace(/pdc_[A-Za-z0-9_-]+/g, '[已隐藏]').replace(/Bearer\s+\S+/gi, '[已隐藏]')
+  .replace(/https:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\/\S+/g, '[已隐藏]').slice(0, 180);
+
+function profileName(window) {
+  return (window.seq != null ? window.seq + ' 号' : '比特窗口') + (window.name ? ' · ' + window.name : '');
+}
+
+export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile,
+  claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory}) {
+  let runner=null;
+  let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false;
+  const handlers = new Map();
+  const register = (name, fn) => { handlers.set(name, fn); };
+  function requireIdle(){
+    if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
+    if(runner||starting||preflightRunning)throw new Error('任务进行中，请先停止或等待完成');
+  }
+  async function config() {
+    const [state, shared] = await Promise.all([store.read(), notificationStore.read()]);
+    const feishu = shared.feishu || {};
+    return {bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
+      hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
+      profileId:state.vendor.profileId,
+      profileName:state.vendor.profileName || boundProfile?.name || '', boundProfileId:boundProfile?.id || '',
+      feishu:{enabled:!!feishu.enabled, configured:!!feishu.webhook, hasSigningSecret:!!feishu.signingSecret},
+      accountVersion:state.vendor.revision||'',shopIds:Array.isArray(state.selected.shopIds)?state.selected.shopIds:
+        (state.selected.shopId?[state.selected.shopId]:[]),groupId:state.selected.groupId,
+      shopSettings:state.selected.shopSettings || {},freightByShop:state.selected.freightByShop || {}};
+  }
+  async function bitService() {
+    const state = await store.read();
+    return new BitBrowserService(() => ({port:state.bit.port,token:state.bit.key ? store.decrypt(state.bit.key) : null}));
+  }
+  async function cloudClient() {
+    const state = await store.read();
+    return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
+  }
+  async function vendorAuth({refresh=false}={}) {
+    const state = await store.read();
+    if (!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id)) throw new Error('请先读取聚水潭登录');
+    let saved;
+    try {
+      saved=JSON.parse(store.decrypt(state.vendor.secret));
+      const who=identity(saved.token);
+      saved={...saved,accountKey:who.key,companyKey:who.companyKey};
+    }
+    catch { throw new Error('聚水潭登录信息无法读取，请重新获取'); }
+    if(!refresh)return saved;
+    const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
+      readPorts:async()=>(await bitService()).ports(),openSession:port=>VendorSession.open(port)});
+    if(synced.live){
+      const encrypted=store.encrypt(JSON.stringify(synced.auth));
+      await store.update(next=>{
+        // Do not overwrite a profile the user selected while the read was running.
+        if(next.vendor.profileId!==state.vendor.profileId || next.vendor.secret!==state.vendor.secret)throw new Error('账号设置已更新，请重试');
+        next.vendor.secret=encrypted;
+        if(synced.changed){next.vendor.revision=randomUUID();next.selected.freightByShop={};next.selected.shopSettings={};next.selected.shopIds=[];}
+        else if(!next.vendor.revision)next.vendor.revision=randomUUID();
+      });
+    }
+    return synced.auth;
+  }
+  async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
+    const state=await store.read(),id=state.vendor.profileId;
+    const offline=()=>{
+      if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
+      return {fetcher:fetch,close:()=>{},live:false};
+    };
+    if(!id)return offline();
+    let ports;
+    try{ports=await (await bitService()).ports();}catch{return offline();}
+    if(!ports[id])return offline();
+    const session=await VendorSession.open(ports[id]);
+    if(auth.accountKey && session.account.key!==auth.accountKey){
+      session.close();throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
+    }
+    session.onVerification=onVerification;
+    session.isCancelled=isCancelled;
+    session.verification=verification;
+    if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
+    session.onVerificationFailure=()=>notifyVerificationFailure(state.vendor.profileName);
+    return {fetcher:session.fetch.bind(session),close:()=>session.close(),live:true,port:session.port};
+  }
+  async function withVendorFetcher(auth,work){
+    const transport=await vendorFetcher(auth);
+    try{return await work(transport.fetcher);}finally{transport.close();}
+  }
+
+  async function notifyVerificationFailure(name) {
+    const settings=(await notificationStore.read()).feishu;
+    if(!settings?.enabled)return;
+    await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
+      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name)});
+  }
+
+  async function notifyCompletion(job, name) {
+    try {
+      const settings = (await notificationStore.read()).feishu;
+      if (!settings?.enabled) return null;
+      await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
+        signingSecret:notificationStore.decrypt(settings.signingSecret), text:completionText(job, name)});
+      return {sent:true, message:'飞书通知已发送'};
+    } catch (error) { return {sent:false, message:safeMessage(error)}; }
+  }
+
+  async function acquireCarrier(accountKey, key, signal) {
+    const release=await publishCoordinator.acquireCarrier(key,signal);
+    try {
+      if (carrierPending(accountKey,key)) throw Object.assign(new Error('这份货源在另一个账号下仍有结果待确认'),{code:'CARRIER_WAITING'});
+      return release;
+    } catch (error) { release(); throw error; }
+  }
+
+  register('config', config);
+  register('windows', async () => {
+    const bit = await bitService();
+    const [windows, ports] = await Promise.all([bit.listWindows(),bit.ports()]);
+    return windows.map(item => ({id:item.id,name:item.name,seq:item.seq,running:!!ports[item.id]}));
+  });
+  register('open-profile', async input => {
+    const id = String(input.profileId || '');
+    if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
+    const windows = await (await bitService()).listWindows();
+    const win = windows.find(item => item.id === id);
+    if (!win) throw new Error('找不到这个比特窗口');
+    await openProfile({id, name:profileName(win)}, await store.read());
+    return true;
+  });
+  register('feishu', async input => {
+    const replace = String(input.webhook || '').trim();
+    const signingSecret = String(input.signingSecret || '').trim();
+    if (signingSecret.length > 256 || /[\r\n]/.test(signingSecret)) throw new Error('飞书签名密钥无效');
+    const webhook = replace ? validFeishuWebhook(replace) : '';
+    await notificationStore.update(state => {
+      const old = state.feishu || {webhook:'', signingSecret:''};
+      if (input.disable === true) {state.feishu = {...old, enabled:false};return;}
+      if (!webhook && !old.webhook) throw new Error('请填写飞书机器人 Webhook');
+      const changed = webhook && webhook !== notificationStore.decrypt(old.webhook);
+      state.feishu = {enabled:true, webhook:webhook ? notificationStore.encrypt(webhook) : old.webhook,
+        signingSecret:signingSecret ? notificationStore.encrypt(signingSecret) : changed ? '' : old.signingSecret};
+    });
+    return config();
+  });
+  register('bit', async input => {
+    requireIdle();
+    const port = Number(input.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('比特 API 端口无效');
+    const key = String(input.key || '').trim();
+    if (/[\r\n]/.test(key)) throw new Error('比特 API 密钥无效');
+    const encrypted = key ? store.encrypt(key) : null;
+    await store.update(state => {state.bit.port=port;if(encrypted)state.bit.key=encrypted;});
+    return config();
+  });
+  register('vendor-connect', async input => {
+    requireIdle();
+    const id = String(input.profileId || '');
+    if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
+    if (boundProfile && id !== boundProfile.id) throw new Error('请为其他比特配置另开上架窗口');
+    connecting=true;
+    let session,unclaim;
+    try {
+      unclaim=await claimProfile(id);
+      const bit = await bitService();
+      const [windows,ports] = await Promise.all([bit.listWindows(),bit.ports()]);
+      const win = windows.find(x => x.id === id);
+      if (!win || !ports[id]) throw new Error('请先打开所选比特窗口，并登录聚水潭');
+      session = await VendorSession.open(ports[id]);
+      const auth = {token:session.token,gwfp:session.env.gwfp,version:session.env.version || '',
+        accountKey:session.account.key,companyKey:session.account.companyKey};
+      const shops = await listShops(auth,session.fetch.bind(session));
+      const encrypted = store.encrypt(JSON.stringify(auth));
+      const name = profileName(win);
+      const before=await store.read();
+      let oldAccount='';
+      try { if(before.vendor.secret)oldAccount=JSON.parse(store.decrypt(before.vendor.secret)).accountKey || ''; } catch {}
+      await store.update(state => {
+        const old = state.vendor.secret ? state.vendor.profileId : '';
+        state.vendor = {profileId:id,profileName:name,secret:encrypted,
+          revision:old!==id || oldAccount!==auth.accountKey ? randomUUID() : (state.vendor.revision||randomUUID())};
+        if (oldAccount && oldAccount !== auth.accountKey) {state.selected.freightByShop={};state.selected.shopSettings={};}
+        if (old !== id || oldAccount !== auth.accountKey) state.selected.shopIds=[];
+        else state.selected.shopIds=(state.selected.shopIds || []).filter(id=>shops.some(shop=>shop.enabled && shop.id===id));
+        delete state.selected.shopId;
+      });
+      prepared=null;
+      return {shops,profileName:name,config:await config()};
+    } finally { session?.close();unclaim?.();connecting=false; }
+  });
+  register('shops', async () => {const auth=await vendorAuth({refresh:true});return withVendorFetcher(auth,fetcher=>listShops(auth,fetcher));});
+  register('previous', async () => {
+    if(runner || preflightRunning || starting)return null;
+    const auth=await vendorAuth({refresh:true});
+    const {vendor}=await store.read();
+    const release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey});
+    try {
+      return await withVendorFetcher(auth,async fetcher=>visibleJob(await recoverPrevious({directory:directoryFor(auth.accountKey),
+        api:new VendorApi(auth,fetcher),accountKey:auth.accountKey}),auth.accountKey));
+    } finally { release(); }
+  });
+  register('freight', async input => {
+    const auth=await vendorAuth({refresh:true});
+    return withVendorFetcher(auth,async fetcher=>{
+      const shops=await listShops(auth,fetcher);
+      if (!shops.some(shop => shop.enabled && shop.id === String(input.shopId || ''))) throw new Error('请选择当前账号下的可用店铺');
+      return listFreight(auth,input.shopId,fetcher);
+    });
+  });
+  register('cloud-connect', async input => {
+    requireIdle();
+    const current = await store.read();
+    const base = String(input.base || '').trim();
+    const token = String(input.token || '').trim() || store.decrypt(current.cloud.secret);
+    const cloud = new CloudClient(base, token);
+    const groups = await cloud.groups();
+    const secret = store.encrypt(token);
+    await store.update(state => {
+      if (state.cloud.base !== cloud.base || !groups.some(g=>g.id===state.selected.groupId)) state.selected.groupId='';
+      state.cloud={base:cloud.base,secret};
+    });
+    prepared=null;
+    return {groups,config:await config()};
+  });
+  register('groups', async () => (await cloudClient()).groups());
+  register('products', async input => (await cloudClient()).products(input));
+  register('select', async input => {
+    requireIdle();
+    const shopIds=Array.isArray(input.shopIds)?[...new Set(input.shopIds.map(String))]:[];
+    const groupId = String(input.groupId || '');
+    if (shopIds.length>100 || shopIds.some(id=>!/^\d+$/.test(id))) throw new Error('店铺无效');
+    if (groupId && !/^[a-f0-9-]{36}$/i.test(groupId)) throw new Error('分组无效');
+    await store.update(state => {state.selected={...state.selected,shopIds,groupId};delete state.selected.shopId;});
+    prepared=null;
+    return true;
+  });
+  register('shop-settings', async input => {
+    requireIdle();
+    const shopId=String(input.shopId || ''), freightId=String(input.freightId ?? ''),groupId=String(input.groupId || '');
+    const count=String(input.count ?? '').trim();
+    if (!/^\d+$/.test(shopId) || (freightId && !/^\d+$/.test(freightId))) throw new Error('运费模板无效');
+    if (groupId && !/^[a-f0-9-]{36}$/i.test(groupId)) throw new Error('商品库分组无效');
+    if (count && (!/^\d+$/.test(count) || Number(count)<1 || !Number.isSafeInteger(Number(count)))) throw new Error('发布数量无效');
+    await store.update(state => {
+      state.selected.shopSettings ||= {};
+      state.selected.shopSettings[shopId]={groupId,freightId,count};
+    });
+    prepared=null;
+    return true;
+  });
+  register('preflight', async (input,event) => {
+    requireIdle();
+    if(!validSaleType(input.saleType))throw new Error('请选择上架方式');
+    const targets=Array.isArray(input.targets)?input.targets:[];
+    const candidates=input.candidates && typeof input.candidates==='object'?input.candidates:{};
+    if(!targets.length || targets.length>100 || targets.some(t=>!/^\d+$/.test(String(t.shopId||'')) ||
+        !/^\d+$/.test(String(t.freightId??'')) || !/^[a-f0-9-]{36}$/i.test(String(t.groupId||''))))
+      throw new Error('请为每家店选择商品库分组和运费模板');
+    if(new Set(targets.map(t=>String(t.shopId))).size!==targets.length)throw new Error('店铺重复');
+    preflightRunning=true;preflightCancelled=false;
+    prepared=null;
+    let transport, release;
+    const verification={};
+    const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
+    try {
+      const cloud=await cloudClient(),auth=await vendorAuth({refresh:true});
+      const {vendor}=await store.read();
+      const directory=directoryFor(auth.accountKey);
+      release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
+      ensureRunning();
+      transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
+        onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+      const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
+      const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
+      const allPending=pendingTasks(previous),relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
+      const previousForAccount=visibleJob(previous,auth.accountKey);
+      let locks={unknown:false,keys:[]};
+      if(relatedPending.length){
+        const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
+        locks=await pendingLocks({tasks:relatedPending,cloud,template});
+        if(locks.unknown)return {blocked:true,previous:previousForAccount};
+      }
+      const groups=await cloud.groups(),groupPools=new Map();
+      ensureRunning();
+      async function groupPool(groupId){
+        if(groupPools.has(groupId))return groupPools.get(groupId);
+        let pool;
+        if(Object.hasOwn(candidates,groupId)){
+          if(!Array.isArray(candidates[groupId]) || !candidates[groupId].length)throw new Error('选择的候选商品为空');
+          pool=[...new Set(candidates[groupId].map(String))];
+          if(pool.length!==candidates[groupId].length || pool.some(id=>!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id)))
+            throw new Error('选择的商品 ID 无效');
+        } else {
+          pool=[];let offset=0,total=null;
+          for(;;){
+            ensureRunning();
+            const page=await cloud.products({groupId,offset,limit:200});
+            ensureRunning();
+            if(total===null)total=page.total;
+            else if(total!==page.total)throw new Error('商品库分组内容发生变化，请重新检查');
+            pool.push(...page.items.map(row=>row.id));
+            if(!page.items.length || offset+page.items.length>=total)break;
+            offset+=page.items.length;
+          }
+          if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
+        }
+        if(!pool.length)throw new Error('商品库分组没有商品');
+        groupPools.set(groupId,pool);return pool;
+      }
+      const targetRows=[];
+      for(const target of targets){
+        ensureRunning();
+        const shop=shops.find(s=>s.enabled && s.id===String(target.shopId));
+        if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
+        const groupId=String(target.groupId);
+        if(!groups.some(g=>g.id===groupId))throw new Error(shop.name+'的商品库分组不可用');
+        const freight=await listFreight(auth,shop.id,fetcher);
+        ensureRunning();
+        if(!freight.items.some(f=>f.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
+        const previousSuccess=completedProducts(previousForAccount,shop.id);
+        const waiting=relatedPending.filter(task=>task.shopId===shop.id).map(task=>task.productId);
+        const excluded=new Set([...previousSuccess,...waiting]);
+        const all=await groupPool(groupId),already=all.filter(id=>excluded.has(id)).length;
+        const pool=all.filter(id=>!excluded.has(id)),requested=target.count==null || target.count===''?null:Number(target.count);
+        if(requested!==null && (!Number.isInteger(requested)||requested<1||requested>all.length))throw new Error(shop.name+'的发布数量超过候选商品数');
+        const count=requested===null?null:Math.max(0,requested-already);
+        if(!pool.length || count===0)continue;
+        targetRows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});
+      }
+      if(!targetRows.length){
+        if(relatedPending.length)return {blocked:true,previous:previousForAccount};
+        throw new Error('所选商品在上次任务中已提交');
+      }
+      const plan=makePlans(targetRows);
+      const categoryCache=new Map(),propertyCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
+      const sourceVendor=new VendorApi(auth,fetcher);
+      const cachedCloud={
+        categoryTree:(...args)=>cloud.categoryTree(...args),
+        detail:id=>{if(!detailCache.has(id))detailCache.set(id,cloud.detail(id));return detailCache.get(id);},
+        edit:id=>{if(!editCache.has(id))editCache.set(id,cloud.edit(id));return editCache.get(id);}
+      };
+      const results=[];
+      for(const target of plan){
+        ensureRunning();
+        let passed=0,failed=0;
+        const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
+          phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
+          success:passed,failed});};
+        progress(0);
+        const reports=await inspectProducts(target.productIds,async productId=>{
+          try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,vendor:sourceVendor,sourceCache,fetcher});}
+          catch(error){if(isVendorFatal(error))throw error;return {id:productId,title:'',issues:[safeMessage(error)]};}
+        },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
+          if(report.issues.length)failed++;else passed++;
+          progress(completed);
+        }});
+        results.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports});
+      }
+      ensureRunning();prepared={id:randomUUID(),plan,results,saleType:input.saleType,accountKey:auth.accountKey,
+        profileId:vendor.profileId,journalRevision:journalRevision(directory),pendingTasks:allPending,pendingLocks:locks,verification};
+      return {planId:prepared.id,results};
+    } finally {transport?.close();release?.();preflightRunning=false;}
+  });
+  register('start', async (input,event) => {
+    requireIdle();
+    if(!prepared || String(input.planId||'')!==prepared.id)throw new Error('请重新检查当前商品');
+    if(!prepared.results.some(result=>result.reports.some(report=>!report.issues.length)))throw new Error('没有通过检查的商品');
+    starting=true;startCancelled=false;
+    let transport, release;
+    try {
+      const auth=await vendorAuth({refresh:true}),cloud=await cloudClient();
+      const {vendor}=await store.read();
+      if(auth.accountKey!==prepared.accountKey || vendor.profileId!==prepared.profileId){prepared=null;throw new Error('聚水潭账号已切换，请刷新店铺后重新选择');}
+      if(startCancelled){prepared=null;return {started:false,stopped:true};}
+      release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
+        shopIds:prepared.plan.map(target=>target.shop.id)});
+      const directory=directoryFor(auth.accountKey);
+      if(journalRevision(directory)!==prepared.journalRevision){prepared=null;throw new Error('上架记录已更新，请重新检查');}
+      transport=await vendorFetcher(auth,{verification:prepared.verification,isCancelled:()=>startCancelled||!!runner?.stopRequested,
+        onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+      if(startCancelled){prepared=null;return {started:false,stopped:true};}
+      const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
+      const chosen=prepared;prepared=null;
+      const sender=event.sender;
+      const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
+      const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
+      let workerInput=chosen;
+      if(publisherScript){
+        runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
+          onProgress,onVerification,onVerificationFailure:()=>notifyVerificationFailure(vendor.profileName)});
+        workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
+          template,prepared:chosen,directory,engineDirectory};
+      }else{
+        runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
+          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress});
+      }
+      const current=runner,currentTransport=transport,releaseRun=release;
+      const finish=async (job,error)=>{
+        try {
+          const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
+          const notification=await notifyCompletion(finished,vendor.profileName);
+          const result=error ? {status:'error',error:safeMessage(error)} : {status:job.status,
+            tasks:[...(job.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...job.tasks].map(t=>({
+              shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}))};
+          if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
+        } finally {
+          currentTransport.close();releaseRun();if(runner===current)runner=null;
+        }
+      };
+      current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
+      transport=null;release=null;
+      return {started:true};
+    } finally {transport?.close();release?.();starting=false;}
+  });
+  register('stop', async () => {
+    if(preflightRunning)preflightCancelled=true;
+    if(starting)startCancelled=true;
+    if(runner)runner.stop();
+    return {stopping:!!(runner||preflightRunning||starting)};
+  });
+
+  return {handlers, get busy(){return !!(runner || preflightRunning || starting);},
+    stop:()=>handlers.get('stop')()};
+}
