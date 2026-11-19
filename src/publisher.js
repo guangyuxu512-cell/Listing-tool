@@ -7,6 +7,9 @@ import {safeId} from './vendor-api.js';
 import {readProgress} from './progress.js';
 import {carrierKey} from './pending.js';
 import {mergePlatformAttributes} from './source-data.js';
+import {prepareProductImages} from './product-images.js';
+import {mediaCache,prepareProductMedia} from './product-media.js';
+import {applySizeTemplate} from './size-template.js';
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
@@ -69,8 +72,29 @@ export function validatePayload(payload,{shopId,freightId,carrier,category,snaps
   if(seen.some(value=>value!==shopId))throw new Error('发布数据中包含其他店铺');
   const rows=u?.skuInfo?.goodsSkuDetail;
   if(!Array.isArray(rows)||rows.length!==snapshot.skus.length)throw new Error('SKU 数量检查未通过');
+  const groups=snapshot.specGroups||[],dimensions=u?.skuInfo?.goodsSku;
+  if(!Array.isArray(dimensions)||dimensions.length!==groups.length)throw new Error('SKU 规格维度检查未通过');
+  const normal=value=>text(value).replace(/\s*[|^,]+\s*/g,'/').replace(/^\/+|\/+$/g,'');
+  for(const [index,group] of groups.entries()){
+    const dimension=dimensions[index],values=group.values||[];
+    if(text(dimension?.label)!==normal(group.name).split('（')[0] || !Array.isArray(dimension?.value) || dimension.value.length!==values.length)
+      throw new Error('SKU 规格维度检查未通过');
+    for(const [valueIndex,value] of values.entries()){
+      const converted=dimension.value[valueIndex];
+      if(text(converted?.label)!==normal(value.name) || text(converted?.pic?.url)!==text(value.url))
+        throw new Error('SKU 规格名称或图片检查未通过');
+    }
+  }
   for(const [index,source] of snapshot.skus.entries()){
     const sku=rows[index],code=text(source.merchantCode);
+    if(!Array.isArray(sku?.skus)||sku.skus.length!==groups.length)throw new Error('SKU 规格组合检查未通过');
+    for(const [dimensionIndex,group] of groups.entries()){
+      const valueIndex=(group.values||[]).findIndex(value=>String(value.id)===String(source.specIds?.[dimensionIndex]));
+      const dimension=dimensions[dimensionIndex],value=dimension.value[valueIndex],selected=sku.skus[dimensionIndex];
+      if(valueIndex<0||String(selected?.kid)!==String(dimension.name)||String(selected?.vid)!==String(value?.value)||
+        text(selected?.k)!==text(dimension.label)||text(selected?.v)!==text(value?.label))
+        throw new Error('SKU 规格组合检查未通过');
+    }
     if(Number(sku.price)!==Number(source.price)||Number(sku.quantity)!==Number(source.stock)||
        (code && text(sku.itemNo)!==code)||Boolean(sku.douYinSkuDetailExtra?.skuStatus)!==(source.enabled!==false))
       throw new Error('SKU 售价、库存或编码检查未通过');
@@ -84,6 +108,7 @@ export class PublisherRunner {
   constructor({cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now}){
     Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now});
     this.stopRequested=false;this.lastSubmission=0;this.job=null;
+    this.mediaCache=mediaCache();
     this.stopSignal=new AbortController();
     fs.mkdirSync(directory,{recursive:true});
     this.journalPath=path.join(directory,JOB_FILENAME);
@@ -102,7 +127,7 @@ export class PublisherRunner {
   }
   async one(target,report,record,saleType,lease){
     let [detail,snapshot]=await Promise.all([this.cloud.detail(report.id),this.cloud.edit(report.id)]);
-    if(report.supplierAttributes?.length)detail=mergePlatformAttributes(detail,report.supplierAttributes);
+    detail=prepareProductImages(mergePlatformAttributes(detail,report.supplierAttributes||[]));
     if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
     const baseCheck=checkProduct(detail,snapshot,target.groupId);
     if(baseCheck.issues.length)throw new Error(baseCheck.issues.join('；'));
@@ -141,6 +166,8 @@ export class PublisherRunner {
     carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
     const category=report.category;
     if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
+    ({detail,snapshot}=await prepareProductMedia({detail,snapshot,api:this.api,cache:this.mediaCache,signal:this.stopSignal.signal}));
+    if(this.stopRequested)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
     const firstImage=(detail.images||[]).filter(x=>x.image_type==='main'&&x.source_url).sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
     if(!firstImage)throw new Error('商品主图缺失');
     const leaf=category.at(-1).id,brandName=getBrandName(detail);
@@ -150,6 +177,7 @@ export class PublisherRunner {
     ]);
     const payload=await this.engine({template:this.template,detail,snapshot,category,properties,store,freight,brand,carrier,
       forecast,supplierSkus,requiresSupplier,saleType});
+    applySizeTemplate(payload,report.sizeTemplate);
     validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
     const original=clone(sourceBase);
     const backupDir=path.join(this.directory,'backups');fs.mkdirSync(backupDir,{recursive:true});

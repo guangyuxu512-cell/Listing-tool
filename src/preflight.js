@@ -1,13 +1,15 @@
 import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
+import {selectMainImages} from './product-images.js';
+import {chooseSizeTemplate} from './size-template.js';
 
 export function checkProduct(detail,snapshot,groupId) {
   const product=detail?.product, issues=[],warnings=[];
   if(!product || String(product.group_id || '')!==groupId)throw new Error('商品不在选定分组中');
   const images=Array.isArray(detail.images)?detail.images:[];
   const imageCount=kind=>images.filter(x=>x.image_type===kind && /^https:\/\//i.test(String(x.source_url||''))).length;
-  const mainCount=imageCount('main'),detailCount=imageCount('detail');
+  const mainCount=selectMainImages(images).length,detailCount=imageCount('detail');
   if(mainCount<3)issues.push('可用主图不足 3 张');
   const groups=Array.isArray(snapshot?.specGroups)?snapshot.specGroups:[];
   const rows=Array.isArray(snapshot?.skus)?snapshot.skus:[];
@@ -81,12 +83,13 @@ async function forecastSourceCategory(vendor,shopId,source,detail){
 }
 
 export async function inspectProduct({cloud,auth,shopId,groupId,productId,categoryCache=new Map(),propertyCache=new Map(),
+  ruleCache=new Map(),sizeTemplateCache=new Map(),
   vendor=null,sourceCache=new Map(),fetcher=fetch}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
   const source=detail?.product?.source_platform==='jushuitan'?
     await sourcePlatformData(vendor,detail.product.source_product_id,sourceCache):null;
   const additional=[...(source?.attributes||[])];
-  if(additional.length)detail=mergePlatformAttributes(detail,additional);
+  detail=mergePlatformAttributes(detail,additional);
   const attrs=detail.targetAttributes?.length?detail.targetAttributes:(detail.sourceAttributes||[]);
   const brandFilled=attrs.filter(attr=>String(attr?.id??'')==='0'||String(attr?.name||'').trim()==='品牌')
     .some(attr=>(attr.values||[]).some(value=>String(value??'').trim()) ||
@@ -116,6 +119,18 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
     }else category=await resolveCategory(tree,detail,categoryCache,shopId);
     report.category=category;
     const leaf=category.at(-1).id,key=shopId+'|'+leaf;
+    if(typeof vendor?.productRule==='function'){
+      if(!ruleCache.has(key))ruleCache.set(key,vendor.productRule(shopId,leaf));
+      const rule=await ruleCache.get(key);
+      if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
+      if(rule.goldPriceRule?.required===true)report.issues.push('此类目需要金价信息，当前程序尚不支持');
+      if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
+        try {
+          if(!sizeTemplateCache.has(shopId))sizeTemplateCache.set(shopId,vendor.sizeTemplates(shopId));
+          report.sizeTemplate=chooseSizeTemplate(rule,await sizeTemplateCache.get(shopId),snapshot);
+        } catch(error){if(isVendorFatal(error))throw error;report.issues.push(String(error.message||'读取尺码模板失败'));}
+      }
+    }
     let props=propertyCache.get(key);
     if(!props){props=await categoryProperties(auth,shopId,leaf,fetcher);propertyCache.set(key,props);}
     const attributes=(Array.isArray(detail.targetAttributes)&&detail.targetAttributes.length)?detail.targetAttributes:

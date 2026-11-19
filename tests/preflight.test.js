@@ -5,7 +5,7 @@ import {checkProduct,resolveCategory,inspectProduct} from '../src/preflight.js';
 const groupId='12345678-1234-1234-1234-123456789012';
 const sample=()=>({product:{product_id:'manual:123456789',group_id:groupId,title:'测试商品',category_path:'箱包 → 功能箱包 → 功能包'},
   sourceCategoryId:'1003',targetCategory:[],sourceAttributes:[{id:'1479',name:'产品名称',values:['收纳包']}],
-  images:Array.from({length:3},()=>({image_type:'main',source_url:'https://example.test/1.jpg'}))});
+  images:Array.from({length:3},(_,i)=>({image_type:'main',source_url:`https://example.test/${i}.jpg`}))});
 const snapshot=()=>({specGroups:[{index:0,name:'颜色',values:[{id:'red',name:'红色'}]}],
   skus:[{specIds:['red'],price:'10.62',stock:0,enabled:true}]});
 const branches={
@@ -103,4 +103,18 @@ test('品牌缺失只对本次上架补无品牌，不改商品库读取结果',
   const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.deepEqual(report.issues,[]);assert.equal(JSON.stringify(detail),original);
   assert.ok(report.supplierAttributes.some(x=>x.name==='品牌'&&x.values[0]==='无品牌'));
+});
+
+test('店铺缺少尺码模板时保留其他必填属性结果，不写回商品库',async()=>{
+  const detail=sample(),before=JSON.stringify(detail);
+  const vendor={productRule:async()=>({componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:true,
+    supportTemplateSubType:'shoes'}}),sizeTemplates:async()=>({sizeTemplateList:[]})};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+    return {ok:true,json:async()=>({success:true,data:[{property_id:'20',property_name:'材质',required:true,type:'text'}]})};};
+  const report=await inspectProduct({cloud:{...cloud,detail:async()=>detail},vendor,auth:{token:'x',gwfp:'y'},
+    shopId:'123',groupId,productId:'manual:123456789',fetcher});
+  assert.match(report.issues.join('；'),/店铺未设置尺码模板/);
+  assert.match(report.issues.join('；'),/缺少必填属性：材质/);
+  assert.equal(JSON.stringify(detail),before);
 });

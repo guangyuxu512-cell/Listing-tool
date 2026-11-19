@@ -4,11 +4,13 @@ import {isVendorFatal} from './vendor-fatal.js';
 const READ_PATHS=new Set(['/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList','/api/goods/goods/queryGoodsDetail',
   '/api/goods/goChannelGoodsDouyin/queryPlatformData','/api/goods/goods/goGoodsDouyin/queryBaseData',
   '/api/goods/shelves/mxStoresInformation/selectStoresInfo','/api/goods/goods/goGoodsDouyin/queryBrandList',
+  '/api/goods/goods/goGoodsDouyin/queryProductUpdateRule','/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
   '/api/goods/goods/goGoodsDouyin/categoryForecastDyWithNameAndMainImageV2',
   '/api/goods/shelves/itemSpuShelves/queryShelvesProgres',
   '/api/goods/goods/goShelvesBatch/listV2','/api/goods/goods/goShelvesBatch/asyncLoadGoodsAndShopInfo']);
 const WRITE_PATHS=new Set(['/api/goods/goChannelGoodsDouyin/upsertPlatformData',
   '/api/goods/supplier/shelves/singleShelvesDouDian']);
+const IMAGE_PATHS=new Set(['/api/goods/oss/imageToOss','/api/goods/oss/imageResize']);
 
 export const safeId=(value,label='商品 ID')=>{
   if(typeof value==='number' && !Number.isSafeInteger(value))throw new Error(label+'精度不完整');
@@ -16,14 +18,17 @@ export const safeId=(value,label='商品 ID')=>{
 };
 export class VendorApi {
   constructor(auth,fetcher=fetch){this.headers=authHeaders(auth);this.fetcher=fetcher;}
-  async request(path,{method='GET',query,body,write=false}={}){
-    if(!(write?WRITE_PATHS:READ_PATHS).has(path) || (write && method!=='POST'))throw new Error('不支持的聚水潭请求');
+  async request(path,{method='GET',query,body,write=false,image=false,signal}={}){
+    if(!(write?WRITE_PATHS:image?IMAGE_PATHS:READ_PATHS).has(path) || ((write||image) && method!=='POST'))throw new Error('不支持的聚水潭请求');
     const suffix=query?'?'+new URLSearchParams(Object.entries(query).filter(([,v])=>v!==undefined&&v!==null).map(([k,v])=>[k,String(v)])):'';
     let response;
-    try {response=await this.fetcher('https://gyl.scm121.com'+path+suffix,{method,redirect:'error',signal:AbortSignal.timeout(write?90000:25000),
+    const timeout=AbortSignal.timeout(write||image?90000:25000);
+    const requestSignal=signal?AbortSignal.any([signal,timeout]):timeout;
+    try {response=await this.fetcher('https://gyl.scm121.com'+path+suffix,{method,redirect:'error',signal:requestSignal,
       headers:{...this.headers,...(body===undefined?{}:{'Content-Type':'application/json'})},
       body:body===undefined?undefined:JSON.stringify(body)});}
-    catch (cause) {if(cause?.beforeRequest && isVendorFatal(cause))throw cause;
+    catch (cause) {if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
+      if(cause?.beforeRequest && isVendorFatal(cause))throw cause;
       const error=new Error(write?'请求结果待确认，请勿重复提交':'聚水潭连接失败');error.uncertain=write;throw error;}
     if(!response.ok){const error=new Error('聚水潭请求失败（'+response.status+'）');error.code=String(response.status);error.uncertain=write&&response.status>=500;throw error;}
     let result;try{result=await response.json();}catch{const error=new Error('聚水潭返回格式无效');error.uncertain=write;throw error;}
@@ -54,6 +59,18 @@ export class VendorApi {
   async detail(carrier){return this.request('/api/goods/goods/queryGoodsDetail',{method:'POST',body:{itemSpuId:carrier.spu,itemCoId:carrier.co}});}
   async platform(carrier){return this.request('/api/goods/goChannelGoodsDouyin/queryPlatformData',{method:'POST',
     body:{itemSpuId:carrier.spu,itemCoId:carrier.co,shelvesType:'DISTRIBUTION',originator:'CHANNEL'}});}
+  async copyImages(urls,signal){return this.request('/api/goods/oss/imageToOss',
+    {method:'POST',body:{imageList:urls},image:true,signal});}
+  async resizeImages(items,signal){return this.request('/api/goods/oss/imageResize',
+    {method:'POST',body:items,image:true,signal});}
+  async productRule(shopId,leafCategoryId){
+    return this.request('/api/goods/goods/goGoodsDouyin/queryProductUpdateRule',
+      {query:{shopId,leafCategoryId}});
+  }
+  async sizeTemplates(shopId){
+    return this.request('/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
+      {query:{shopId,pageSize:1000,pageNum:0,templateType:'size_info'}});
+  }
   async supplier(carrier){return this.request('/api/goods/goods/goGoodsDouyin/queryBaseData',{query:{itemSpuId:carrier.spu,
     itemCoId:carrier.co,shelvesType:'DISTRIBUTION',originator:'CHANNEL'}});}
   async store(carrier,shopId){

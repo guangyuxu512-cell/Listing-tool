@@ -353,7 +353,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         throw new Error('所选商品在上次任务中已提交');
       }
       const plan=makePlans(targetRows);
-      const categoryCache=new Map(),propertyCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
+      const categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
       const sourceVendor=new VendorApi(auth,fetcher);
       const cachedCloud={
         categoryTree:(...args)=>cloud.categoryTree(...args),
@@ -369,7 +369,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           success:passed,failed});};
         progress(0);
         const reports=await inspectProducts(target.productIds,async productId=>{
-          try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,vendor:sourceVendor,sourceCache,fetcher});}
+          try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
           catch(error){if(isVendorFatal(error))throw error;return {id:productId,title:'',issues:[safeMessage(error)]};}
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           if(report.issues.length)failed++;else passed++;

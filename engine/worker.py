@@ -40,7 +40,10 @@ def make_packet(detail, snapshot, category, properties):
     def urls(kind):
         return [x['source_url'] for x in sorted((x for x in images if x.get('image_type') == kind and x.get('source_url')),
                                                 key=lambda x: x.get('sort_order', 0))]
-    main = urls('main')
+    # The product library can retain more images than the platform permits.
+    # The publisher deduplicates the chosen URLs; retain the limit as a final
+    # safeguard if this standalone conversion component is called directly.
+    main = list(dict.fromkeys(urls('main')))[:5]
     if len(main) < 3:
         fail('可用主图不足 3 张')
     groups = snapshot.get('specGroups') or []

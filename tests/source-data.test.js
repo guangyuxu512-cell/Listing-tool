@@ -19,6 +19,17 @@ test('商品库已有属性优先，缺失的才从原商品补充',()=>{
   assert.deepEqual(merged.targetAttributes.map(x=>x.values),[['蓝色'],['无品牌'],['棉']]);
 });
 
+test('目标属性不完整时补充商品库已有来源属性，目标值仍优先且不写回原数据',()=>{
+  const detail={targetAttributes:[{id:'1',name:'颜色',values:['蓝色']},{id:'2',name:'材质',values:[]}],
+    sourceAttributes:[{id:'1',name:'颜色',values:['红色']},{id:'2',name:'材质',valueItems:[{name:'棉'}]},
+      {id:'3',name:'成分含量',values:['棉100%']}]};
+  const before=JSON.stringify(detail),merged=mergePlatformAttributes(detail,[]);
+  assert.equal(merged.targetAttributes.find(x=>x.id==='1').values[0],'蓝色');
+  assert.equal(merged.targetAttributes.find(x=>x.id==='2').valueItems[0].name,'棉');
+  assert.equal(merged.targetAttributes.find(x=>x.id==='3').values[0],'棉100%');
+  assert.equal(JSON.stringify(detail),before);
+});
+
 test('只从当前账号找到的原商品读取，并在多店时复用结果',async()=>{
   let calls=0;const vendor={findSource:async()=>{calls++;return {spu:'s',co:'c'};},
     supplier:async()=>({brandName:'无品牌',categoryData:['1']}),platform:async()=>null};

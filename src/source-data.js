@@ -34,14 +34,16 @@ export function platformAttributes(data){
 }
 
 export function mergePlatformAttributes(detail,extra){
-  const base=Array.isArray(detail.targetAttributes)&&detail.targetAttributes.length?detail.targetAttributes:
-    (Array.isArray(detail.sourceAttributes)?detail.sourceAttributes:[]);
-  const merged=base.map(item=>({...item}));
-  for(const incoming of extra||[]){
+  const target=Array.isArray(detail.targetAttributes)?detail.targetAttributes:[];
+  const source=Array.isArray(detail.sourceAttributes)?detail.sourceAttributes:[];
+  const merged=target.map(item=>({...item}));
+  for(const incoming of [...source,...(extra||[])]){
     const index=merged.findIndex(item=>(text(item.id)&&text(item.id)===text(incoming.id)) ||
       (text(item.name)&&text(item.name)===text(incoming.name)));
-    if(index<0)merged.push(incoming);
-    else if(!nonempty(merged[index]))merged[index]={...merged[index],values:incoming.values};
+    if(index<0)merged.push({...incoming});
+    else if(!nonempty(merged[index])&&nonempty(incoming))merged[index]={...merged[index],
+      ...(Array.isArray(incoming.values)?{values:[...incoming.values]}:{}),
+      ...(Array.isArray(incoming.valueItems)?{valueItems:incoming.valueItems.map(item=>({...item}))}:{})};
   }
   return {...detail,targetAttributes:merged};
 }

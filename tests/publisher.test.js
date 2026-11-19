@@ -17,6 +17,8 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   const cloud={detail:async()=>structuredClone(detail),edit:async()=>structuredClone(snapshot)};
   let writes=0,submits=0,updated=false;const sentModes=[];
   const api={findSource:async()=>{if(missingSource)throw Object.assign(new Error('未找到货源'),{code:'SOURCE_NOT_FOUND'});return {spu:'source-spu',co:'123'};},store:async(_carrier,shopId)=>({shopId,shopName:'店'+shopId,supplierId:'888',sessionStatus:2}),
+    copyImages:async urls=>urls.map(sourceImage=>({sourceImage,ossImage:'https://images.sursung.com/'+encodeURIComponent(sourceImage)})),
+    resizeImages:async items=>items.map(({url})=>({oldUrl:url,newUrl:url+'?square=1'})),
     platform:async(carrier)=>({id:'321',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}),
     detail:async()=>({itemSkuList:missingSku?[]:[{itemCode:'货号一',supplyPrice:'3.12',dealPriceNinetyMax:null}]}),
     brand:async()=>({brandId:'5',brandName:'无品牌'}),forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
@@ -31,7 +33,9 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
     shopShelvesParams:[{shopId:wrongShop?'999':input.store.shopId,costTemplateId:input.freight.id,itemParam:[{itemSpuId:input.carrier.spu}]}],
     shopReleaseInfo:{shopId:input.store.shopId,itemSpuId:input.carrier.spu,shopIds:[input.store.shopId]},
     upsertDouYinData:{id:'321',saleType:input.saleType,mainVideo:'',newProductFormat:{},shopShelvesFreights:[{shopId:input.store.shopId,data:{id:input.freight.id}}],
-      skuInfo:{goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true}}]}}});
+      skuInfo:{goodsSku:[{name:1001,label:'规格',value:[{value:1012,label:'一件',pic:null}]}],
+        goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true},
+          skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
   const progress=[];
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
   const runner=new PublisherRunner({cloud,api,auth:{token:'x',gwfp:'y'},template,engine,directory,fetcher,
@@ -156,6 +160,20 @@ test('构建数据出现其他店铺时，在任何写入之前拦截',async()=>
   const f=fixture({wrongShop:true});const job=await f.runner.run(f.prepared);
   assert.deepEqual(job.tasks.map(x=>x.status),['failed','failed']);
   assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('图片处理失败或 SKU 组合被破坏时，不写入聚水潭商品资料',async()=>{
+  const imageFailure=fixture();
+  imageFailure.runner.api.copyImages=async()=>{throw new Error('原图无法下载');};
+  let job=await imageFailure.runner.run(imageFailure.prepared);
+  assert.deepEqual(job.tasks.map(item=>item.status),['failed','failed']);
+  assert.equal(imageFailure.stats().writes,0);assert.equal(imageFailure.stats().submits,0);
+  const badSku=fixture(),original=badSku.runner.engine;
+  badSku.runner.engine=async input=>{const payload=await original(input);payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].skus=[];return payload;};
+  job=await badSku.runner.run(badSku.prepared);
+  assert.deepEqual(job.tasks.map(item=>item.status),['failed','failed']);
+  assert.match(job.tasks[0].message,/SKU 规格组合/);
+  assert.equal(badSku.stats().writes,0);assert.equal(badSku.stats().submits,0);
 });
 
 test('上架方式不一致或旧商品视频在写入之前被拦截',async()=>{

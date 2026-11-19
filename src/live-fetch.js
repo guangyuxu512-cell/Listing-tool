@@ -10,12 +10,16 @@ const LIVE_GET_PATHS = new Set([
   "/api/goods/shelves/douDianShelves/getCategory",
   "/api/goods/shelves/mxStoresInformation/selectStoresInfo",
   "/api/goods/goods/goGoodsDouyin/queryBrandList",
+  "/api/goods/goods/goGoodsDouyin/queryProductUpdateRule",
+  "/api/goods/goods/goGoodsDouyin/queryComponentTemplateList",
   "/api/goods/shelves/itemSpuShelves/queryShelvesProgres"
 ]);
 const LIVE_POST_PATHS = new Set([
   "/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList",
   DETAIL_PATH,
   "/api/goods/goChannelGoodsDouyin/queryPlatformData",
+  "/api/goods/oss/imageToOss",
+  "/api/goods/oss/imageResize",
   "/api/goods/goods/goGoodsDouyin/categoryForecastDyWithNameAndMainImageV2",
   "/api/goods/goods/goShelvesBatch/listV2",
   "/api/goods/goods/goShelvesBatch/asyncLoadGoodsAndShopInfo",
@@ -26,6 +30,8 @@ const LIVE_WRITE_PATHS = new Set([
   "/api/goods/goChannelGoodsDouyin/upsertPlatformData",
   "/api/goods/supplier/shelves/singleShelvesDouDian"
 ]);
+const LIVE_LONG_POST_PATHS = new Set([...LIVE_WRITE_PATHS,
+  "/api/goods/oss/imageToOss", "/api/goods/oss/imageResize"]);
 
 function sessionError(message, code = "LIVE_CONTEXT") {
   const error = new Error(message); error.code = code; error.beforeRequest = true; return error;
@@ -98,7 +104,7 @@ async function fetchFromSession(session, verification, target, method, options, 
   if (isDetail && !target.search && confirmed?.request === options.body && confirmed.expiresAt > Date.now()) {
     return browserResponse(confirmed.response);
   }
-  const timeout = LIVE_WRITE_PATHS.has(target.pathname) ? 90000 : 18000;
+  const timeout = LIVE_LONG_POST_PATHS.has(target.pathname) ? 90000 : 18000;
   const input = {path:target.pathname + target.search, method, token,
     version:session.env?.version || "", body:options.body, timeout};
   const result = await session.cdp.evaluate("(" + fetchInPage.toString() + ")(" + JSON.stringify(input) + ")", timeout + 5000);

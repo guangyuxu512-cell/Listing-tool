@@ -71,6 +71,17 @@ class PayloadTest(unittest.TestCase):
         self.assertNotEqual(code,0)
         self.assertIn('SKU 编码',result['error'])
 
+    def test_main_images_are_limited_for_platform_without_touching_sku_images(self):
+        self.data['detail']['images']=[{'image_type':'main','source_url':f'https://example.test/{i}.jpg','sort_order':i} for i in range(6)]
+        before=json.dumps(self.data,ensure_ascii=False,sort_keys=True)
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        payload=result['payload']
+        self.assertEqual(len(payload['product']['pic'].split('|')),5)
+        self.assertEqual(len(payload['upsertDouYinData']['itemMainImage'].split('|')),5)
+        self.assertEqual(payload['upsertDouYinData']['skuInfo']['goodsSku'][0]['value'][1]['pic'],None)
+        self.assertEqual(json.dumps(self.data,ensure_ascii=False,sort_keys=True),before)
+
     def test_optional_unconvertible_measure_is_left_blank(self):
         self.data['detail']['sourceAttributes'].append({'id':'20','name':'商品尺寸','values':['长25cm×宽19cm']})
         self.data['properties'].append({'property_id':20,'property_name':'商品尺寸','type':'measure','required':False,'options':[],
@@ -80,6 +91,21 @@ class PayloadTest(unittest.TestCase):
         value=result['payload']['newProductFormat']['20']
         self.assertEqual(value['value'],[])
         self.assertEqual(value['options'],[])
+
+    def test_multi_dimension_sku_combinations_preserve_names_and_prices(self):
+        self.data['snapshot']['specGroups']=[
+            {'name':'颜色','values':[{'id':'r','name':'红','url':''},{'id':'b','name':'蓝','url':''}]},
+            {'name':'尺码','values':[{'id':'s','name':'S','url':''},{'id':'m','name':'M','url':''},{'id':'l','name':'L','url':''}]}]
+        self.data['snapshot']['skus']=[{'specIds':[color,size],'price':str(i+10),'stock':i,
+            'merchantCode':'编号'+str(i),'enabled':True} for i,(color,size) in enumerate(
+                [('b','m'),('r','l'),('r','s'),('b','s'),('r','m'),('b','l')])]
+        self.data['requiresSupplier']=False
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        rows=result['payload']['upsertDouYinData']['skuInfo']['goodsSkuDetail']
+        self.assertEqual([(row['itemNo'],[x['v'] for x in row['skus']],row['price']) for row in rows],
+            [('编号0',['蓝','M'],10.0),('编号1',['红','L'],11.0),('编号2',['红','S'],12.0),
+             ('编号3',['蓝','S'],13.0),('编号4',['红','M'],14.0),('编号5',['蓝','L'],15.0)])
 
 
 if __name__ == '__main__':
