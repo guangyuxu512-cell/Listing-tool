@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from cryptography.fernet import Fernet, InvalidToken
 
 API = '/listing-api/v1'
 ADMIN = '/listing/admin'
@@ -28,6 +29,7 @@ MAX_RESULT_BODY = 48 * 1024 * 1024
 LEASE_SECONDS = 120
 PAIR_SECONDS = 900
 PUBLIC_DIR = Path(__file__).resolve().parent / 'web'
+VAULT_CHECK = b'listing-relay-vault-v1'
 
 
 class ApiError(Exception):
@@ -118,14 +120,18 @@ def validate_job(body):
 
 
 class Store:
-    def __init__(self, filename, now=time.time):
+    def __init__(self, filename, *, token_key, now=time.time):
         self.filename, self.now = str(filename), now
+        try:
+            self.vault=Fernet(token_key.encode('ascii') if isinstance(token_key,str) else token_key)
+        except (ValueError,TypeError,UnicodeError):
+            raise ValueError('令牌加密密钥无效') from None
         Path(self.filename).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS workers(
-                  id TEXT PRIMARY KEY, name TEXT NOT NULL, ai_hash TEXT NOT NULL UNIQUE,
+                  id TEXT PRIMARY KEY, name TEXT NOT NULL, ai_hash TEXT NOT NULL UNIQUE, ai_cipher TEXT,
                   pair_hash TEXT, pair_until INTEGER, worker_hash TEXT UNIQUE, profile_id TEXT,
                   created_at INTEGER NOT NULL, last_seen INTEGER, catalog TEXT NOT NULL DEFAULT '{}',
                   enabled INTEGER NOT NULL DEFAULT 1);
@@ -137,7 +143,19 @@ class Store:
                   lease_hash TEXT, lease_until INTEGER, sequence INTEGER NOT NULL DEFAULT 0,
                   update_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                   UNIQUE(worker_id,request_id));
+                CREATE TABLE IF NOT EXISTS service_meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            columns={row['name'] for row in db.execute('PRAGMA table_info(workers)')}
+            if 'ai_cipher' not in columns:db.execute('ALTER TABLE workers ADD COLUMN ai_cipher TEXT')
+            check=db.execute("SELECT value FROM service_meta WHERE name='vault_check'").fetchone()
+            if check is None:
+                db.execute("INSERT INTO service_meta(name,value) VALUES('vault_check',?)",
+                           (self.vault.encrypt(VAULT_CHECK).decode('ascii'),))
+            else:
+                try: valid=hmac.compare_digest(self.vault.decrypt(check['value'].encode('ascii')),VAULT_CHECK)
+                except (InvalidToken,UnicodeError,TypeError): valid=False
+                if not valid:raise ValueError('令牌加密密钥与数据库不匹配')
 
     @contextmanager
     def connection(self):
@@ -171,8 +189,9 @@ class Store:
         if not name: raise ApiError(400,'请填写窗口名称')
         worker_id=uuid.uuid4().hex; ai=token('ai'); pair=token('pair'); now=int(self.now())
         with self.connection() as db:
-            db.execute('INSERT INTO workers(id,name,ai_hash,pair_hash,pair_until,created_at) VALUES (?,?,?,?,?,?)',
-                       (worker_id,name,digest(ai),digest(pair),now+PAIR_SECONDS,now))
+            cipher=self.vault.encrypt(ai.encode('ascii')).decode('ascii')
+            db.execute('INSERT INTO workers(id,name,ai_hash,ai_cipher,pair_hash,pair_until,created_at) VALUES (?,?,?,?,?,?,?)',
+                       (worker_id,name,digest(ai),cipher,digest(pair),now+PAIR_SECONDS,now))
         return {'workerId':worker_id,'name':name,'aiToken':ai,'pairCode':pair,'pairExpiresAt':now+PAIR_SECONDS}
 
     def rotate(self, worker_id, kind):
@@ -186,10 +205,12 @@ class Store:
                 busy=db.execute("SELECT 1 FROM tasks WHERE worker_id=? AND (status IN ('queued','running') OR hold=1)",(worker_id,)).fetchone()
                 if busy: raise ApiError(409,'窗口有等待、执行中或待核对任务')
                 ai=token('ai')
-                db.execute('UPDATE workers SET ai_hash=?,pair_hash=?,pair_until=?,worker_hash=NULL,profile_id=NULL,last_seen=NULL WHERE id=?',
-                           (digest(ai),digest(value),now+PAIR_SECONDS,worker_id))
+                cipher=self.vault.encrypt(ai.encode('ascii')).decode('ascii')
+                db.execute('UPDATE workers SET ai_hash=?,ai_cipher=?,pair_hash=?,pair_until=?,worker_hash=NULL,profile_id=NULL,last_seen=NULL WHERE id=?',
+                           (digest(ai),cipher,digest(value),now+PAIR_SECONDS,worker_id))
                 return {'workerId':worker_id,'aiToken':ai,'pairCode':value,'pairExpiresAt':now+PAIR_SECONDS}
-            db.execute('UPDATE workers SET ai_hash=? WHERE id=?',(digest(value),worker_id))
+            cipher=self.vault.encrypt(value.encode('ascii')).decode('ascii')
+            db.execute('UPDATE workers SET ai_hash=?,ai_cipher=? WHERE id=?',(digest(value),cipher,worker_id))
             return {'workerId':worker_id,'aiToken':value}
 
     def pair(self, body):
@@ -221,9 +242,17 @@ class Store:
         with self.connection() as db:
             self._expire(db,now)
             rows=db.execute('SELECT * FROM workers WHERE enabled=1 ORDER BY created_at,id').fetchall()
-            return [{'workerId':r['id'],'name':r['name'],'paired':bool(r['worker_hash']),
-                     'online':bool(r['last_seen'] and now-r['last_seen']<90),'lastSeen':r['last_seen'],
-                     'catalog':json.loads(r['catalog'])} for r in rows]
+            workers=[]
+            for row in rows:
+                ai=None
+                if row['ai_cipher']:
+                    try:ai=self.vault.decrypt(row['ai_cipher'].encode('ascii')).decode('ascii')
+                    except (InvalidToken,UnicodeError,TypeError):raise ApiError(500,'Token 读取失败，请检查服务器密钥') from None
+                    if not hmac.compare_digest(digest(ai),row['ai_hash']):raise ApiError(500,'Token 校验失败')
+                workers.append({'workerId':row['id'],'name':row['name'],'paired':bool(row['worker_hash']),
+                     'online':bool(row['last_seen'] and now-row['last_seen']<90),'lastSeen':row['last_seen'],
+                     'catalog':json.loads(row['catalog']),'aiToken':ai})
+            return workers
 
     def submit(self, worker, body):
         request_id,payload=validate_job(body); serial=encoded(payload); fingerprint=digest(serial); now=int(self.now())
@@ -442,6 +471,7 @@ def make_handler(store,admin_key,public_origin):
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('X-Frame-Options','DENY')
             self.send_header('Referrer-Policy','no-referrer')
+            self.send_header('Content-Security-Policy',"default-src 'self'; base-uri 'none'; frame-ancestors 'none'")
             self.send_header('Content-Length',str(len(data)))
             self.end_headers();self.wfile.write(data)
 
@@ -537,13 +567,16 @@ def make_handler(store,admin_key,public_origin):
 
 def main():
     admin_key=os.environ.get('LISTING_PROXY_SECRET','')
+    token_key=os.environ.get('LISTING_TOKEN_KEY','')
     origin=os.environ.get('LISTING_PUBLIC_ORIGIN','https://pdc.mysiyuai.top').rstrip('/')
     parsed=urlsplit(origin)
     if len(admin_key)<32 or parsed.scheme!='https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
         raise SystemExit('需要独立代理密钥和 HTTPS 公网域名')
     port=int(os.environ.get('LISTING_PORT','18328'))
     database=os.environ.get('LISTING_DB','./data/listing.sqlite3')
-    server=ThreadingHTTPServer(('127.0.0.1',port),make_handler(Store(database),admin_key,origin))
+    try:store=Store(database,token_key=token_key)
+    except ValueError as error:raise SystemExit(str(error)) from None
+    server=ThreadingHTTPServer(('127.0.0.1',port),make_handler(store,admin_key,origin))
     print(f'上架任务服务仅监听 127.0.0.1:{port}',flush=True)
     server.serve_forever()
 

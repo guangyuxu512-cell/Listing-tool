@@ -1,5 +1,6 @@
 """Local-only proxy mimicking the production authentication boundary."""
 import http.client
+import base64
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -28,7 +29,8 @@ class Proxy(BaseHTTPRequestHandler):
     do_POST=forward
 
 proxy=ThreadingHTTPServer(('127.0.0.1',0),Proxy)
-service=ThreadingHTTPServer(('127.0.0.1',0),make_handler(Store(sys.argv[1]),secret,f'http://127.0.0.1:{proxy.server_port}'))
+test_key=base64.urlsafe_b64encode(bytes([1])*32)
+service=ThreadingHTTPServer(('127.0.0.1',0),make_handler(Store(sys.argv[1],token_key=test_key),secret,f'http://127.0.0.1:{proxy.server_port}'))
 threading.Thread(target=service.serve_forever,daemon=True).start()
 print(proxy.server_port,flush=True)
 proxy.serve_forever()
