@@ -36,6 +36,24 @@ export function journalRevision(directory) {
   }
 }
 
+// A previous one-off retry backed up the prior job here. Only import backups
+// with the exact known filename pattern and an explicit matching account.
+export function retryBackupJobs(directory,accountKey){
+  if(!/^[a-f0-9]{64}$/.test(accountKey)||path.basename(directory)!==accountKey||
+     path.basename(path.dirname(directory))!=='account-jobs')return [];
+  const root=path.dirname(path.dirname(directory)),backup=path.join(root,'backups');
+  let names;
+  try{names=fs.readdirSync(backup);}catch(error){if(error.code==='ENOENT')return [];throw error;}
+  const result=[];
+  for(const name of names.filter(value=>/^publisher-job-before-retry-\d{8}-\d{6}\.json$/.test(value))){
+    let job;
+    try{job=JSON.parse(fs.readFileSync(path.join(backup,name),'utf8'));}
+    catch{throw new Error('历史上架记录无法读取，请检查备份');}
+    if(job?.accountKey===accountKey&&Array.isArray(job.tasks))result.push(job);
+  }
+  return result;
+}
+
 export function carrierPendingElsewhere(root, accountKey, carrierKey, legacyOwner = '') {
   const accounts = path.join(root, 'account-jobs');
   const migrated = new Set();

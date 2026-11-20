@@ -99,6 +99,7 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
     additional.push(fallback);detail=mergePlatformAttributes(detail,[fallback]);
   }
   const report=checkProduct(detail,snapshot,groupId);
+  if(source?.sourceEvidence)report.sourceEvidence=source.sourceEvidence;
   if(additional.length)report.supplierAttributes=additional;
   if(!brandFilled)report.warnings.push('品牌为空，本次上架使用无品牌');
   if(detail.product?.source_platform!=='jushuitan')

@@ -13,6 +13,7 @@ import {applySizeTemplate} from './size-template.js';
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
+import {BatchCache,BATCH_METADATA_TTL_MS} from './batch-cache.js';
 
 const wait=(ms,signal)=>new Promise((resolve,reject)=>{
   if(signal?.aborted){reject(Object.assign(new Error('已停止'),{code:'STOPPED'}));return;}
@@ -23,6 +24,12 @@ const wait=(ms,signal)=>new Promise((resolve,reject)=>{
 });
 const clone=value=>JSON.parse(JSON.stringify(value));
 const text=value=>String(value??'').trim();
+function recentCarrier(evidence,code,now){
+  const age=now-Number(evidence?.foundAt);
+  if(!Number.isFinite(age)||age<0||age>=BATCH_METADATA_TTL_MS||text(evidence?.code)!==text(code))return null;
+  try{return {spu:safeId(evidence.carrier?.spu,'货源商品 ID'),co:safeId(evidence.carrier?.co,'货源供应商 ID')};}
+  catch{return null;}
+}
 function uncertain(message,cause){
   const paused=isVendorFatal(cause);
   const error=new Error(paused?message+'。'+cause.message:message);
@@ -115,6 +122,7 @@ export class PublisherRunner {
     Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now});
     this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
     this.mediaCache=mediaCache();
+    this.metadataCache=new BatchCache({now});
     this.stopSignal=new AbortController();
     fs.mkdirSync(directory,{recursive:true});
     this.journalPath=path.join(directory,JOB_FILENAME);
@@ -131,15 +139,28 @@ export class PublisherRunner {
       success:done.filter(x=>x.status==='success').length,failed:done.filter(x=>x.status==='failed').length,
       uncertain:done.filter(x=>x.status==='uncertain').length,deferred:done.filter(x=>x.status==='deferred').length,current:current?.progressMessage||''});
   }
-  async one(target,report,record,saleType,lease){
-    let [detail,snapshot]=await Promise.all([this.cloud.detail(report.id),this.cloud.edit(report.id)]);
+  async readCloud(report){
+    const options={signal:this.stopSignal.signal};
+    const [detail,snapshot]=await Promise.all([this.cloud.detail(report.id,options),this.cloud.edit(report.id,options)]);
+    return {detail,snapshot,loadedAt:this.now()};
+  }
+  async one(target,report,record,saleType,lease,prefetch,onWatching){
+    let data=prefetch?await prefetch:null;
+    // A prefetched detail is only usable briefly and after a fresh version read.
+    if(data && this.now()-data.loadedAt>=0 && this.now()-data.loadedAt<BATCH_METADATA_TTL_MS){
+      const current=await this.cloud.edit(report.id,{signal:this.stopSignal.signal});
+      if(!data.snapshot?.version||current?.version!==data.snapshot.version)throw new Error('商品已更改，请重新检查');
+      data={...data,snapshot:current};
+    } else data=await this.readCloud(report);
+    let {detail,snapshot}=data;
     detail=prepareProductImages(mergePlatformAttributes(detail,report.supplierAttributes||[]));
     if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
     const baseCheck=checkProduct(detail,snapshot,target.groupId);
     if(baseCheck.issues.length)throw new Error(baseCheck.issues.join('；'));
     let requiresSupplier=detail.product.source_platform==='jushuitan' && !!text(detail.product.source_product_id),carrier,supplierSkus={};
     if(requiresSupplier){
-      try{carrier=await this.api.findSource(detail.product.source_product_id);}
+      carrier=recentCarrier(report.sourceEvidence,detail.product.source_product_id,this.now());
+      try{if(!carrier)carrier=await this.api.findSource(detail.product.source_product_id);}
       catch(error){if(error?.code!=='SOURCE_NOT_FOUND')throw error;requiresSupplier=false;}
     }
     if(requiresSupplier){
@@ -157,13 +178,14 @@ export class PublisherRunner {
     }
     lease.release=await this.acquireCarrier?.(carrierKey(carrier),this.stopSignal.signal);
     if (this.stopRequested) throw Object.assign(new Error('已停止'),{code:'STOPPED'});
-    return this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier});
+    return this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,onWatching});
   }
 
-  async publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier}){
+  async publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,onWatching}){
     record.carrier={spu:carrier.spu,co:carrier.co};this.save();
     const [store,freightData,channel]=await Promise.all([this.api.store(carrier,target.shop.id),
-      listFreight(this.auth,target.shop.id,this.fetcher),this.api.platform(carrier)]);
+      this.metadataCache.get(['freight',target.shop.id],()=>listFreight(this.auth,target.shop.id,this.fetcher)),
+      this.api.platform(carrier)]);
     const freight=freightData.items.find(x=>x.id===target.freightId);
     if(!freight)throw new Error('运费模板已不可用');
     let sourceBase=channel;
@@ -178,8 +200,9 @@ export class PublisherRunner {
     if(!firstImage)throw new Error('商品主图缺失');
     const leaf=category.at(-1).id,brandName=getBrandName(detail);
     const [properties,brand,forecast]=await Promise.all([
-      categoryProperties(this.auth,target.shop.id,leaf,this.fetcher),
-      this.api.brand(target.shop.id,leaf,brandName),this.api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
+      this.metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(this.auth,target.shop.id,leaf,this.fetcher)),
+      this.metadataCache.get(['brand',target.shop.id,leaf,brandName],()=>this.api.brand(target.shop.id,leaf,brandName)),
+      this.api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
     ]);
     const payload=await this.engine({template:this.template,detail,snapshot,category,properties,store,freight,brand,carrier,
       forecast,supplierSkus,requiresSupplier,saleType});
@@ -205,6 +228,7 @@ export class PublisherRunner {
     const response=await this.api.submit(payload),progressId=text(response?.progressId);
     if(!progressId)throw uncertain('上架请求已提交，但未返回进度编号，请检查店铺');
     record.status='watching';record.progressId=progressId;this.save();
+    onWatching?.();
     // Other products with independent source records may continue while this
     // submission finishes; the exact carrier stays reserved until confirmed.
     const deadline=this.now()+45000;
@@ -243,37 +267,54 @@ export class PublisherRunner {
     if(!validSaleType(saleType))throw new Error('请选择上架方式');
     this.pendingLocks=prepared.pendingLocks||{unknown:false,keys:[]};
     this.job={version:1,id:randomUUID(),accountKey:this.auth.accountKey||'',saleType,status:'running',createdAt:new Date().toISOString(),
-      pendingTasks:prepared.pendingTasks||[],tasks:[]};
+      ...(prepared.remoteTaskId?{remoteTaskId:prepared.remoteTaskId}:{}),
+      pendingTasks:prepared.pendingTasks||[],completedTasks:prepared.completedTasks||[],tasks:[]};
     for(const target of plan){
       const reports=results.find(x=>x.shopId===target.shop.id)?.reports||[];
       for(const report of reports)this.job.tasks.push({shopId:target.shop.id,shopName:target.shop.name,productId:report.id,
         title:report.title,status:'queued',message:''});
     }
     this.save();for(const target of plan)this.update(target);
-    const max=Math.max(...plan.map(x=>x.productIds.length));
-    outer:for(let index=0;index<max;index++)for(const target of plan){
-      if(this.stopRequested)break outer;
-      const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];if(!report)continue;
+    const max=Math.max(...plan.map(x=>x.productIds.length)),entries=[];
+    for(let index=0;index<max;index++)for(const target of plan){
+      const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];
+      if(report)entries.push({target,report});
+    }
+    let queuedPrefetch=null;
+    for(let index=0;index<entries.length;index++){
+      if(this.stopRequested)break;
+      const {target,report}=entries[index];
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
       if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);continue;}
       const remaining=this.lastAttemptAt===null?0:15000-(this.now()-this.lastAttemptAt);
       if(remaining>0){
         try{await this.sleep(remaining,this.stopSignal.signal);}
-        catch(error){if(this.stopRequested||error?.code==='STOPPED')break outer;throw error;}
+        catch(error){if(this.stopRequested||error?.code==='STOPPED')break;throw error;}
       }
-      if(this.stopRequested)break outer;
+      if(this.stopRequested)break;
       this.lastAttemptAt=this.now();
       record.status='preparing';this.save();
       const lease={};
+      const prefetch=queuedPrefetch?.entry===entries[index]?queuedPrefetch.promise:null;
+      queuedPrefetch=null;
+      const onWatching=()=>{
+        const next=entries.slice(index+1).find(entry=>!entry.report.issues.length);
+        // Only start a read after the same 15-second product interval. No
+        // supplier calls or writes run ahead of the preceding result.
+        if(!next||this.stopRequested||this.now()-this.lastAttemptAt<15000)return;
+        queuedPrefetch={entry:next,promise:this.readCloud(next.report).catch(()=>null)};
+      };
       try{
-        const result=await this.one(target,report,record,saleType,lease);record.status='success';record.result=result;
+        const result=await this.one(target,report,record,saleType,lease,prefetch,onWatching);record.status='success';record.result=result;
       }catch(error){
         record.status=error?.uncertain?'uncertain':error?.code==='STOPPED'?'queued':error?.code==='CARRIER_WAITING'?'deferred':'failed';record.message=String(error?.message||'上架失败').slice(0,240);
         if(error?.uncertain && record.carrier){
           const key=carrierKey(record.carrier);
           if(!this.pendingLocks.keys.includes(key))this.pendingLocks.keys.push(key);
         }
-        if((error?.uncertain&&!record.carrier) || isVendorFatal(error) || error?.code==='VENDOR_PAUSE')this.stopRequested=true;
+        if((error?.uncertain&&!record.carrier) || isVendorFatal(error) || error?.code==='VENDOR_PAUSE'){
+          this.stopRequested=true;this.stopSignal.abort();
+        }
       } finally {
         // Make the prior outcome visible before another window can use this carrier.
         try { this.save(); } finally { lease.release?.(); }

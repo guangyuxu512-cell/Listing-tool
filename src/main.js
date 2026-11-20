@@ -110,10 +110,12 @@ function createWindow(store, boundProfile = null) {
     }).catch(() => {}).finally(() => { confirmingClose = false; });
   });
   win.on('closed', () => {
+    workspace.closeRemote();
     workspaces.delete(senderId);
     if (boundProfile) profileWindows.delete(profileKey(boundProfile.id));
     else if (rootWindow === win) rootWindow = null;
   });
+  win.webContents.once('did-finish-load',()=>workspace.startRemote(win.webContents));
   win.loadFile(path.join(__dirname, 'ui', 'index.html')).catch(error => {
     console.error(safeMessage(error));
     if (!win.isDestroyed()) win.destroy();
