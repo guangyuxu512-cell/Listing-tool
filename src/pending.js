@@ -28,7 +28,32 @@ export function visibleJob(job,accountKey){
 }
 
 export function completedProducts(job,shopId){
-  return (job?.tasks||[]).filter(task=>task.shopId===shopId && task.status==='success').map(task=>task.productId);
+  return [...new Set(completedHistory([job],job?.accountKey||'')
+    .filter(task=>task.shopId===shopId).map(task=>task.productId))];
+}
+
+// Keep confirmed successes when a later batch replaces the active journal.
+// Unknown or pending results are intentionally excluded from this history.
+export function completedHistory(jobs,accountKey=''){
+  const unique=new Map();
+  for(const job of jobs||[]){
+    if(!job)continue;
+    for(const task of [...(job.completedTasks||[]),...(job.pendingTasks||[]),...(job.tasks||[])]){
+      const owner=task.accountKey||job.accountKey||'';
+      if((accountKey && owner && owner!==accountKey)||task.status!=='success')continue;
+      const shopId=String(task.shopId||''),productId=String(task.productId||'');
+      if(!shopId||!productId)continue;
+      const key=JSON.stringify([shopId,productId]);
+      if(!unique.has(key))unique.set(key,{shopId,productId,status:'success'});
+    }
+  }
+  return [...unique.values()];
+}
+
+export function excludedProducts(completed,waiting,shopId,allowRepeat=false){
+  const pending=(waiting||[]).filter(task=>task.shopId===shopId).map(task=>task.productId);
+  const done=allowRepeat?[]:completedProducts({completedTasks:completed},shopId);
+  return new Set([...done,...pending]);
 }
 
 const carrierKey=carrier=>JSON.stringify([String(carrier?.spu||''),String(carrier?.co||'')]);

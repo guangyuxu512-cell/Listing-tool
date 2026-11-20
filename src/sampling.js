@@ -1,5 +1,15 @@
 import {randomInt} from 'node:crypto';
 
+// The requested amount is for this run. Previously completed or pending items
+// are excluded first; they must not reduce the new-run target a second time.
+export function availableSelection(all,excluded,requested,shopName='店铺'){
+  const amount=requested==null || requested===''?null:Number(requested);
+  if(amount!==null && (!Number.isInteger(amount)||amount<1||amount>all.length))
+    throw new Error(shopName+'的发布数量超过候选商品数');
+  const pool=all.filter(id=>!excluded.has(id));
+  return {pool,count:amount===null?null:Math.min(amount,pool.length)};
+}
+
 function shuffle(values,rand) {
   const result=values.slice();
   for(let i=result.length-1;i>0;i--){const j=rand(i+1);[result[i],result[j]]=[result[j],result[i]];}

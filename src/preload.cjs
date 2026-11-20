@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('publisher',Object.freeze({
   cloudConnect:input=>call('cloud-connect',input),groups:()=>call('groups'),
   products:input=>call('products',input),select:input=>call('select',input),shopSettings:input=>call('shop-settings',input),
   preflight:input=>call('preflight',input),start:input=>call('start',input),stop:()=>call('stop'),
+  remotePair:input=>call('remote-pair',input),remoteEnable:input=>call('remote-enable',input),remoteStatus:()=>call('remote-status'),
+  onRemoteState:handler=>ipcRenderer.on('publisher:remote-state',(_event,data)=>handler(data)),
   onProgress:handler=>ipcRenderer.on('publisher:progress',(_event,data)=>handler(data)),
   onVerification:handler=>ipcRenderer.on('publisher:verification',(_event,data)=>handler(data)),
   onFinished:handler=>ipcRenderer.on('publisher:finished',(_event,data)=>handler(data))

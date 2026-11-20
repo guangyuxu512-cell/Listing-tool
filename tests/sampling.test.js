@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {makePlan,makePlans} from '../src/sampling.js';
+import {makePlan,makePlans,availableSelection} from '../src/sampling.js';
+
+test('新批次的数量从剩余商品中抽取，已上架商品不会重复扣减',()=>{
+  const all=['1','2','3','4','5','6'];
+  const selected=availableSelection(all,new Set(['1','2','3']),2,'店铺');
+  assert.deepEqual(selected,{pool:['4','5','6'],count:2});
+  assert.equal(availableSelection(all,new Set(['1','2','3']),5).count,3);
+  assert.equal(availableSelection(all,new Set(['1','2','3']),null).count,null);
+  assert.throws(()=>availableSelection(all,new Set(),7),/超过/);
+});
 
 test('500 个候选商品为每家店抽 300 个，店内不重复且各店集合不同',()=>{
   const pool=Array.from({length:500},(_,i)=>String(i));

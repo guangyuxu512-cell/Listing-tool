@@ -18,6 +18,8 @@ function applyConfig(c){
   $('vendorStatus').textContent=c.hasVendor?c.profileName+' · 已保存':'';
   $('activeProfile').textContent=c.profileName||'';$('activeProfile').hidden=!c.profileName;
   $('cloudStatus').textContent=c.hasCloudToken?'已保存':'';
+  $('remoteBase').value=c.remote?.base||'';$('remoteStatus').textContent=c.remote?.status||'未配对';
+  $('remoteToggle').hidden=!c.remote?.paired;$('remoteToggle').textContent=c.remote?.enabled?'停用':'启用';
   $('connectionStatus').textContent=(c.hasVendor?'聚水潭已保存':'聚水潭未连接')+'　·　'+(c.hasCloudToken?'商品库已保存':'商品库未连接');
   if(c.boundProfileId){
     $('window').replaceChildren();option($('window'),c.profileName||'当前比特窗口',c.boundProfileId);
@@ -193,6 +195,17 @@ async function saveNotice(disable){
 }
 $('saveFeishu').onclick=()=>task('保存飞书通知…',()=>saveNotice(false));
 $('disableFeishu').onclick=()=>task('停用飞书通知…',()=>saveNotice(true));
+$('remotePair').onclick=()=>task('配对中…',async()=>{
+  const next=await call(publisher.remotePair,{base:$('remoteBase').value,pairCode:$('remotePairCode').value});
+  $('remotePairCode').value='';applyConfig(next);
+});
+$('remoteToggle').onclick=()=>task('保存中…',async()=>{
+  applyConfig(await call(publisher.remoteEnable,{enabled:!config.remote?.enabled}));
+});
+setInterval(async()=>{
+  if(!config.remote?.enabled)return;
+  try{const latest=await call(publisher.remoteStatus);$('remoteStatus').textContent=latest.remote?.status||'';}catch{}
+},15000);
 $('cloudConnect').onclick=()=>task('连接商品库…',async()=>{
   const x=await call(publisher.cloudConnect,{base:$('cloudBase').value,token:$('cloudToken').value});
   applyConfig(x.config);groups=x.groups;drawShops();
@@ -218,6 +231,10 @@ $('saleType').onchange=()=>{
   $('start').textContent=({'0':'开始上架','1':'存入草稿','2':'放入仓库'})[$('saleType').value]||'开始执行';
 };
 publisher.onProgress(data=>{progress.set(data.shopId,data);drawShops();});
+publisher.onRemoteState(data=>{
+  if(data.busy){stopRequested=false;setBusy(true);title('远程任务处理中…');}
+  else{setBusy(false);title('远程任务已结束');}
+});
 publisher.onVerification(data=>{if(busy && !stopRequested)title(data.state==='resolved'?'验证完成，继续处理…':data.state==='automatic'?'正在自动验证…':'等待聚水潭安全验证，请在比特窗口完成');});
 function finishResult(data,previous=false){
   setBusy(false);
@@ -266,7 +283,7 @@ $('start').onclick=async()=>{
     progress.clear();lastResults=[];$('showResults').hidden=true;title('准备上架…');
     await pendingSaves;
     if(stopRequested)throw new Error('已停止');
-    const result=await call(publisher.preflight,{targets,candidates:{},saleType:Number(saleType)});
+    const result=await call(publisher.preflight,{targets,candidates:{},saleType:Number(saleType),allowRepeat:$('allowRepeat').checked});
     if(result.blocked && result.previous){finishResult(result.previous,true);showResults();return;}
     lastResults=result.results;
     if(stopRequested)throw new Error('已停止');
@@ -276,6 +293,7 @@ $('start').onclick=async()=>{
     title(({'0':'上架中…','1':'保存草稿中…','2':'放入仓库中…'})[saleType],'good');
     const started=await call(publisher.start,{planId:result.planId});
     if(!started?.started){if(stopRequested||started?.stopped)throw new Error('已停止');throw new Error('启动上架失败');}
+    $('allowRepeat').checked=false;
     if(stopRequested)await call(publisher.stop);
   }catch(error){setBusy(false);title(stopRequested?'已停止':error.message,'error');}
 };
