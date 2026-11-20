@@ -1,6 +1,9 @@
 import concurrent.futures
+import base64
 import http.client
+import hashlib
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -11,6 +14,7 @@ from server import ApiError, Store, make_handler
 
 PROFILE='a'*32
 GROUP='12345678-1234-1234-1234-123456789012'
+TEST_KEY=base64.urlsafe_b64encode(bytes([1])*32)
 
 def payload(request='request-0001'):
     return {'requestId':request,'saleType':1,'targets':[{'shopId':'123','groupId':GROUP,'freightId':'77','count':1}]}
@@ -22,7 +26,7 @@ def result(status='success'):
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.now=10000
-        self.store=Store(Path(self.tmp.name)/'listing.sqlite3',now=lambda:self.now)
+        self.store=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=TEST_KEY,now=lambda:self.now)
         self.created=self.store.create_worker({'name':'窗口一'})
         self.paired=self.store.pair({'pairCode':self.created['pairCode'],'profileId':PROFILE})
         self.ai=self.store.authenticate(self.created['aiToken'],'ai')
@@ -42,6 +46,36 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn(self.created['aiToken'].encode(),data)
         self.assertNotIn(self.paired['workerToken'].encode(),data)
         self.assertNotIn(self.created['pairCode'].encode(),data)
+
+    def test_ai_tokens_remain_visible_after_restart_and_are_encrypted_at_rest(self):
+        other=self.store.create_worker({'name':'窗口二'})
+        visible={row['workerId']:row['aiToken'] for row in self.store.workers()}
+        self.assertEqual(visible[self.ai['id']],self.created['aiToken'])
+        self.assertEqual(visible[other['workerId']],other['aiToken'])
+        reopened=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=TEST_KEY,now=lambda:self.now)
+        self.assertEqual({row['workerId']:row['aiToken'] for row in reopened.workers()},visible)
+        for file in Path(self.tmp.name).glob('listing.sqlite3*'):
+            self.assertNotIn(self.created['aiToken'].encode(),file.read_bytes())
+            self.assertNotIn(other['aiToken'].encode(),file.read_bytes())
+        with self.assertRaisesRegex(ValueError,'不匹配'):
+            Store(Path(self.tmp.name)/'listing.sqlite3',token_key=base64.urlsafe_b64encode(bytes([2])*32))
+        self.assertEqual(self.store.authenticate(self.created['aiToken'],'ai')['id'],self.ai['id'])
+
+    def test_existing_hash_only_token_remains_valid_until_explicit_rotation(self):
+        path=Path(self.tmp.name)/'legacy.sqlite3';old_token='lst_ai_'+'a'*43;worker_id='d'*32
+        db=sqlite3.connect(path)
+        db.execute('''CREATE TABLE workers(id TEXT PRIMARY KEY,name TEXT NOT NULL,ai_hash TEXT NOT NULL UNIQUE,
+                   pair_hash TEXT,pair_until INTEGER,worker_hash TEXT UNIQUE,profile_id TEXT,
+                   created_at INTEGER NOT NULL,last_seen INTEGER,catalog TEXT NOT NULL DEFAULT '{}',enabled INTEGER NOT NULL DEFAULT 1)''')
+        db.execute('INSERT INTO workers(id,name,ai_hash,created_at) VALUES(?,?,?,?)',
+                   (worker_id,'旧窗口',hashlib.sha256(old_token.encode()).hexdigest(),1))
+        db.commit();db.close()
+        migrated=Store(path,token_key=TEST_KEY)
+        self.assertEqual(migrated.authenticate(old_token,'ai')['id'],worker_id)
+        self.assertIsNone(migrated.workers()[0]['aiToken'])
+        replacement=migrated.rotate(worker_id,'ai')['aiToken']
+        self.assertEqual(migrated.workers()[0]['aiToken'],replacement)
+        with self.assertRaises(ApiError):migrated.authenticate(old_token,'ai')
 
     def test_idempotent_submit_and_transactional_single_claim(self):
         first,created=self.store.submit(self.ai,payload());self.assertTrue(created)
@@ -113,7 +147,7 @@ class StoreTests(unittest.TestCase):
 
 class HttpTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name)/'http.sqlite3')
+        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name)/'http.sqlite3',token_key=TEST_KEY)
         self.secret='test-proxy-secret-'+'x'*32;self.origin='https://example.test'
         self.server=ThreadingHTTPServer(('127.0.0.1',0),make_handler(self.store,self.secret,self.origin))
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
@@ -135,8 +169,14 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status,403)
         status,created=self.call('POST','/listing/admin/workers',{'name':'测试窗口'},admin=True,origin=self.origin)
         self.assertEqual(status,201)
+        status,visible=self.call('GET','/listing/admin/workers',admin=True)
+        self.assertEqual((status,visible['workers'][0]['aiToken']),(200,created['aiToken']))
+        status,_=self.call('GET','/listing/admin/workers',auth=created['aiToken'])
+        self.assertEqual(status,401)
         status,paired=self.call('POST','/listing-api/v1/worker/pair',{'pairCode':created['pairCode'],'profileId':PROFILE})
         self.assertEqual(status,200)
+        status,catalog=self.call('GET','/listing-api/v1/catalog',auth=created['aiToken'])
+        self.assertEqual(status,200);self.assertNotIn('aiToken',catalog)
         status,task=self.call('POST','/listing-api/v1/tasks',payload(),auth=created['aiToken'])
         self.assertEqual((status,task['status']),(202,'queued'))
         status,claimed=self.call('POST','/listing-api/v1/worker/claim',{'profileId':PROFILE},auth=paired['workerToken'])

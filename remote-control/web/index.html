@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>上架接口管理</title><link rel="stylesheet" href="/listing/style.css">
+  <title>上架接口管理</title><link rel="stylesheet" href="/listing/style.css?v=2">
 </head>
 <body>
   <header><div class="wrap heading"><div class="logo">上</div><strong>上架接口管理</strong><span id="status" class="muted"></span></div></header>
@@ -15,7 +15,7 @@
         <div class="credential"><label>AI Token</label><input id="aiToken" readonly><button data-copy="aiToken">复制</button></div>
         <div class="credential"><label>配对码</label><input id="pairCode" readonly><button data-copy="pairCode">复制</button></div>
       </div>
-      <div class="table-wrap"><table><thead><tr><th>窗口</th><th>状态</th><th>操作</th></tr></thead><tbody id="workers"></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>窗口</th><th>状态</th><th>AI Token</th><th>操作</th></tr></thead><tbody id="workers"></tbody></table></div>
     </section>
     <section class="panel">
       <div class="section-head"><h2>上架任务</h2><button id="refresh">刷新</button></div>
@@ -23,6 +23,6 @@
       <div id="details" class="details" hidden><div class="section-head"><strong>商品结果</strong><button id="closeDetails" class="subtle">关闭</button></div><div id="resultList"></div></div>
     </section>
   </main>
-  <script src="/listing/app.js" defer></script>
+  <script src="/listing/app.js?v=2" defer></script>
 </body>
 </html>
