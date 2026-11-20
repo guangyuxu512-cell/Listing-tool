@@ -1,5 +1,5 @@
 // Limit read-only checks while keeping the original random publishing order.
-export async function inspectProducts(ids,inspect,{cancelled=()=>false,onResult=()=>{},concurrency=3}={}){
+export async function inspectProducts(ids,inspect,{cancelled=()=>false,onResult=()=>{},concurrency=1}={}){
   const reports=new Array(ids.length);
   let next=0,completed=0,failure=null;
   async function worker(){

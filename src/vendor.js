@@ -124,5 +124,10 @@ export class VendorSession {
     return result.data;
   }
 
-  close() { this.token = ""; this.env = null; this.cdp.close(); }
+  close() {
+    this.token = ""; this.env = null;
+    const saved=this.productDetailContext;this.productDetailContext=null;
+    if(!saved){this.cdp.close();return;}
+    Promise.resolve().then(()=>saved.page.close()).catch(()=>{}).finally(()=>{saved.page.cdp.close();this.cdp.close();});
+  }
 }

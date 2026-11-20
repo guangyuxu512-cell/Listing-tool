@@ -6,6 +6,7 @@ import {PublisherRunner} from './publisher.js';
 import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
+import {createVendorPacer} from './vendor-pacer.js';
 
 let runner=null,session=null,stopped=false,started=false,nextRequest=0;
 const pending=new Map();
@@ -35,7 +36,7 @@ async function start(input){
   started=true;
   const {auth,cloud:cloudConfig,live,port,template,prepared,directory,engineDirectory}=input;
   const cloud=new CloudClient(cloudConfig.base,cloudConfig.token);
-  let fetcher=fetch;
+  let rawFetcher=fetch;
   if(live){
     session=await VendorSession.open(port);
     if(auth.accountKey&&session.account.key!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
@@ -44,8 +45,10 @@ async function start(input){
     session.onVerification=state=>send({type:'verification',state});
     session.onVerificationFailure=()=>parentRequest('verification-failed');
     session.runSliderAttempt=page=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),{port:session.port,targetId:page.targetId});
-    fetcher=session.fetch.bind(session);
+    rawFetcher=session.fetch.bind(session);
   }
+  const pacer=createVendorPacer({lastStartedAt:input.vendorLastStartedAt,onLimited:()=>send({type:'vendor-rate-limited'})});
+  const fetcher=pacer.wrap(rawFetcher);
   if(stopped)throw stoppedError();
   const engine=async value=>applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType);
   runner=new PublisherRunner({cloud,api:new VendorApi(auth,fetcher),auth,template,engine,directory,fetcher,acquireCarrier,

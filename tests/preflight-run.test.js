@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {inspectProducts} from '../src/preflight-run.js';
 
-test('预检最多三个同时进行，结果仍按选品顺序返回',async()=>{
+test('默认逐件预检，结果按选品顺序返回',async()=>{
   let active=0,max=0;const finished=[];
   const reports=await inspectProducts(['a','b','c','d'],async id=>{
     active++;max=Math.max(max,active);
     await new Promise(resolve=>setTimeout(resolve,id==='a'?20:5));
     active--;return {id,issues:[]};
   },{onResult:(r,n)=>finished.push([r.id,n])});
-  assert.equal(max,3);assert.deepEqual(reports.map(x=>x.id),['a','b','c','d']);
+  assert.equal(max,1);assert.deepEqual(reports.map(x=>x.id),['a','b','c','d']);
   assert.deepEqual(finished.map(x=>x[1]),[1,2,3,4]);
 });
 
@@ -33,5 +33,5 @@ test('任一预检遇到验证后等待在途请求并停止后续商品',async(
       return {id,issues:[]};
     }finally{active--;}
   }),/需要安全验证/);
-  assert.deepEqual(started,['a','b','c']);assert.equal(active,0);
+  assert.deepEqual(started,['a']);assert.equal(active,0);
 });

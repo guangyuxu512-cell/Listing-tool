@@ -54,10 +54,38 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
 });
 
-test('多件上架保持五秒提交间隔',async()=>{
+test('多件上架保持至少十五秒的处理间隔',async()=>{
   const f=fixture(),waits=[];f.runner.sleep=async ms=>{waits.push(ms);};
   await f.runner.run(f.prepared);
-  assert.ok(waits.includes(5000));
+  assert.ok(waits.includes(15000));
+});
+
+test('读取失败也计算间隔，不能连续请求下一件商品',async()=>{
+  const f=fixture(),waits=[];let clock=100000,calls=0;
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{waits.push(ms);clock+=ms;};
+  const detail=f.runner.api.detail;
+  f.runner.api.detail=async(...args)=>{if(++calls===1)throw new Error('读取失败');return detail(...args);};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(row=>row.status),['failed','success']);
+  assert.ok(waits.includes(15000));assert.equal(f.stats().submits,1);
+});
+
+test('货源读取遇到限频后暂停，后续商品保持待处理',async()=>{
+  const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('操作过于频繁'),{code:'VENDOR_PAUSE'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(row=>row.status),['failed','queued']);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('等待下一件商品间隔时可以立即停止并保留未处理记录',async()=>{
+  const f=fixture();let waiting;
+  const entered=new Promise(resolve=>{waiting=resolve;});
+  f.runner.sleep=(_ms,signal)=>new Promise((resolve,reject)=>{
+    waiting();signal.addEventListener('abort',()=>reject(Object.assign(new Error('已停止'),{code:'STOPPED'})),{once:true});
+  });
+  const running=f.runner.run(f.prepared);await entered;f.runner.stop();
+  const job=await running;assert.equal(job.status,'stopped');
+  assert.deepEqual(job.tasks.map(row=>row.status),['success','queued']);assert.equal(f.stats().submits,1);
 });
 
 test('三种发布方式贯穿资料更新和最终提交',async()=>{

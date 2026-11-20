@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto";
-import {DETAIL_PATH, checkStopped, verificationRequired, waitForVerifiedDetail} from './verification-wait.js';
+import {DETAIL_PATH, detailIds, checkStopped, verificationRequired, waitForVerifiedDetail} from './verification-wait.js';
 
 // Only the endpoints used by this app may be sent through the signed-in page.
 const LIVE_GET_PATHS = new Set([
@@ -81,13 +81,47 @@ async function currentToken(session) {
 }
 
 function browserResponse({status,body}) {
-  return {ok:status >= 200 && status < 300, status, json:async () => JSON.parse(body)};
+  return {ok:status >= 200 && status < 300, status, json:async () => JSON.parse(body),
+    clone:()=>browserResponse({status,body})};
 }
 
 function needsVerification(body) {
   if (!body?.includes('10209998')) return false;
   try { return String(JSON.parse(body)?.code) === '10209998'; }
   catch { return false; }
+}
+
+async function detailContext(session, body, signal) {
+  const ids=detailIds(body);
+  if(!ids || typeof session.openVerificationPage!=='function')return null;
+  checkStopped(session);
+  const page=await session.openVerificationPage();
+  try {
+    const url='https://gyl.scm121.com/channel/goodsDetailNew/'+encodeURIComponent(ids.spu)+'?'+new URLSearchParams({itemCoId:ids.co});
+    const navigation=await page.cdp.send('Page.navigate',{url},8000);
+    if(navigation?.errorText)throw sessionError('聚水潭商品详情页打开失败');
+    const sleep=session.detailContextSleep || (ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+    // Let the first-party page initialize its own session before sending the
+    // exact same read from that page. No verification is operated here.
+    for(let i=0;i<10;i++){
+      checkStopped(session);
+      if(signal?.aborted)throw sessionError('请求已取消','STOPPED');
+      await sleep(500);
+    }
+    const ready=await page.cdp.evaluate("({origin:location.origin,path:location.pathname,ready:document.readyState,gwfp:!!localStorage.getItem('gwfp')})");
+    if(ready?.origin!=='https://gyl.scm121.com'||ready.path!=='/channel/goodsDetailNew/'+ids.spu||!ready.gwfp)
+      throw sessionError('聚水潭商品详情页尚未准备好');
+    const context=Object.create(session);context.cdp=page.cdp;
+    return {page,context};
+  } catch(error) {
+    try{await page.close();}catch{}page.cdp.close();throw error;
+  }
+}
+
+async function discardDetailContext(session) {
+  const saved=session.productDetailContext;session.productDetailContext=null;
+  if(!saved)return;
+  try{await saved.page.close();}catch{}saved.page.cdp.close();
 }
 
 async function fetchFromSession(session, verification, target, method, options, isDetail) {
@@ -158,7 +192,29 @@ export async function liveBrowserFetch(session, url, options = {}) {
   if (!isDetail) return send();
   // Permit one product-detail read at a time. Other products cannot inherit a
   // successful confirmation while the first product is waiting for the user.
-  const result = (session.detailQueue ?? Promise.resolve()).then(send);
+  const sendDetail=async()=>{
+    let saved=session.productDetailContext,response;
+    if(saved){
+      try {response=await fetchFromSession(saved.context,verification,target,method,options,true);}
+      catch(error){
+        if(error?.code!=='LIVE_CONTEXT')throw error;
+        await discardDetailContext(session);saved=null;
+      }
+      if(saved)return response;
+    }
+    response=await send();
+    let data;try{data=await response.json();}catch{return response;}
+    if(data?.success===true || String(data?.code||'')!=='1020200')return response;
+    const candidate=await detailContext(session,options.body,options.signal);
+    if(!candidate)return response;
+    try {
+      const retried=await fetchFromSession(candidate.context,verification,target,method,options,true);
+      let result;try{result=await retried.json();}catch{}
+      if(result?.success===true){session.productDetailContext=candidate;return retried;}
+      try{await candidate.page.close();}catch{}candidate.page.cdp.close();return retried;
+    } catch(error) {try{await candidate.page.close();}catch{}candidate.page.cdp.close();throw error;}
+  };
+  const result = (session.detailQueue ?? Promise.resolve()).then(sendDetail);
   session.detailQueue = result.then(() => {}, () => {});
   return result;
 }

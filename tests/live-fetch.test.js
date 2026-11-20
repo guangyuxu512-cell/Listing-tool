@@ -105,3 +105,49 @@ test('等待验证时其他详情排队，后续商品可独立处理新验证',
   assert.equal((await (await b).json()).data.skuCount,3);
 });
 
+function productContextFixture({pageResult={success:true,data:{itemSkuList:[{}]}}}={}){
+  const f=sessionFixture();let homeReads=0,detailReads=0,opened=0,closed=0,navigation='';
+  f.session.detailContextSleep=async()=>{};
+  f.session.cdp.evaluate=async()=>{homeReads++;return {status:200,body:JSON.stringify({success:false,code:'1020200'})};};
+  f.session.openVerificationPage=async()=>{
+    opened++;
+    return {close:async()=>{closed++;},cdp:{
+      close:()=>{},
+      send:async(method,params)=>{
+        if(method==='Page.navigate'){navigation=params.url;return {};}
+        if(method==='Network.getCookies')return {cookies:[{name:'DISTRYBUTION_TOKEN',value:token('1','2')}]};
+        return {};
+      },
+      evaluate:async expression=>{
+        if(expression.includes('document.readyState'))return {origin:'https://gyl.scm121.com',path:'/channel/goodsDetailNew/abc-123',ready:'complete',gwfp:true};
+        detailReads++;return {status:200,body:JSON.stringify(pageResult)};
+      }
+    }};
+  };
+  return {...f,stats:()=>({homeReads,detailReads,opened,closed,navigation}),
+    detail:id=>liveBrowserFetch(f.session,detailUrl,{method:'POST',body:detailBody(id)})};
+}
+
+test('首页详情读取失败时改在后台商品页读取，并复用于后续商品',async()=>{
+  const f=productContextFixture();
+  assert.equal((await (await f.detail('abc-123')).json()).success,true);
+  assert.equal((await (await f.detail('abc-124')).json()).success,true);
+  const stats=f.stats();assert.equal(stats.homeReads,1);assert.equal(stats.detailReads,2);
+  assert.equal(stats.opened,1);assert.equal(stats.closed,0);
+  assert.match(stats.navigation,/\/channel\/goodsDetailNew\/abc-123\?itemCoId=456$/);
+});
+
+test('后台商品页仍返回异常时关闭临时页面，不假装成功',async()=>{
+  const f=productContextFixture({pageResult:{success:false,code:'1020200',message:'trace'}});
+  const response=await f.detail('abc-123');assert.equal((await response.json()).success,false);
+  assert.equal(f.stats().opened,1);assert.equal(f.stats().closed,1);
+  assert.equal(f.session.productDetailContext,undefined);
+});
+
+test('停止时关闭尚未使用的后台商品页',async()=>{
+  const f=productContextFixture();let loops=0;
+  f.session.detailContextSleep=async()=>{loops++;};f.session.isCancelled=()=>loops>=2;
+  await assert.rejects(f.detail('abc-123'),error=>error.code==='STOPPED');
+  assert.equal(f.stats().detailReads,0);assert.equal(f.stats().closed,1);
+});
+

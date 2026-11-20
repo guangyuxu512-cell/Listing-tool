@@ -19,6 +19,7 @@ import {verificationRequired} from './verification-wait.js';
 import {identity} from './live-fetch.js';
 import {journalRevision} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
+import {createVendorPacer} from './vendor-pacer.js';
 
 export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
   .replace(/pdc_[A-Za-z0-9_-]+/g, '[已隐藏]').replace(/Bearer\s+\S+/gi, '[已隐藏]')
@@ -32,6 +33,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory}) {
   let runner=null;
   let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false;
+  const vendorPacer=createVendorPacer();
   const handlers = new Map();
   const register = (name, fn) => { handlers.set(name, fn); };
   function requireIdle(){
@@ -87,7 +89,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state=await store.read(),id=state.vendor.profileId;
     const offline=()=>{
       if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
-      return {fetcher:fetch,close:()=>{},live:false};
+      return {fetcher:vendorPacer.wrap(fetch),close:()=>{},live:false};
     };
     if(!id)return offline();
     let ports;
@@ -102,7 +104,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     session.verification=verification;
     if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
     session.onVerificationFailure=()=>notifyVerificationFailure(state.vendor.profileName);
-    return {fetcher:session.fetch.bind(session),close:()=>session.close(),live:true,port:session.port};
+    return {fetcher:vendorPacer.wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
   }
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
@@ -408,9 +410,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       let workerInput=chosen;
       if(publisherScript){
         runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
-          onProgress,onVerification,onVerificationFailure:()=>notifyVerificationFailure(vendor.profileName)});
+          onProgress,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:()=>notifyVerificationFailure(vendor.profileName)});
         workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
-          template,prepared:chosen,directory,engineDirectory};
+          template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
       }else{
         runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
           acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress});

@@ -14,7 +14,13 @@ import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
 
-const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const wait=(ms,signal)=>new Promise((resolve,reject)=>{
+  if(signal?.aborted){reject(Object.assign(new Error('已停止'),{code:'STOPPED'}));return;}
+  const done=()=>{signal?.removeEventListener('abort',stop);resolve();};
+  const timer=setTimeout(done,ms);
+  const stop=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);reject(Object.assign(new Error('已停止'),{code:'STOPPED'}));};
+  signal?.addEventListener('abort',stop,{once:true});
+});
 const clone=value=>JSON.parse(JSON.stringify(value));
 const text=value=>String(value??'').trim();
 function uncertain(message,cause){
@@ -107,7 +113,7 @@ export function validatePayload(payload,{shopId,freightId,carrier,category,snaps
 export class PublisherRunner {
   constructor({cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now}){
     Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now});
-    this.stopRequested=false;this.lastSubmission=0;this.job=null;
+    this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
     this.mediaCache=mediaCache();
     this.stopSignal=new AbortController();
     fs.mkdirSync(directory,{recursive:true});
@@ -198,7 +204,7 @@ export class PublisherRunner {
     record.status='submitting';this.save();
     const response=await this.api.submit(payload),progressId=text(response?.progressId);
     if(!progressId)throw uncertain('上架请求已提交，但未返回进度编号，请检查店铺');
-    record.status='watching';record.progressId=progressId;this.save();this.lastSubmission=this.now();
+    record.status='watching';record.progressId=progressId;this.save();
     // Other products with independent source records may continue while this
     // submission finishes; the exact carrier stays reserved until confirmed.
     const deadline=this.now()+45000;
@@ -250,9 +256,13 @@ export class PublisherRunner {
       const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];if(!report)continue;
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
       if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);continue;}
-      const remaining=5000-(this.now()-this.lastSubmission);
-      if(this.lastSubmission && remaining>0)await this.sleep(remaining);
+      const remaining=this.lastAttemptAt===null?0:15000-(this.now()-this.lastAttemptAt);
+      if(remaining>0){
+        try{await this.sleep(remaining,this.stopSignal.signal);}
+        catch(error){if(this.stopRequested||error?.code==='STOPPED')break outer;throw error;}
+      }
       if(this.stopRequested)break outer;
+      this.lastAttemptAt=this.now();
       record.status='preparing';this.save();
       const lease={};
       try{

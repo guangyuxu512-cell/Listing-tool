@@ -11,7 +11,7 @@ export function checkStopped(session) {
   if (session.isCancelled?.()) throw Object.assign(new Error('已停止'), {code:'STOPPED', beforeRequest:true});
 }
 
-function detailIds(body) {
+export function detailIds(body) {
   try {
     const data = JSON.parse(body);
     const spu = String(data?.itemSpuId ?? ''), co = String(data?.itemCoId ?? '');

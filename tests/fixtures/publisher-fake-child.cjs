@@ -9,7 +9,8 @@ function finish(status){
 }
 process.on('message',message=>{
   if(message.type==='start'){
-    input=message.input;send({type:'acquire-carrier',id:1,key:input.key});
+    input=message.input;if(input.limited)send({type:'vendor-rate-limited'});
+    send({type:'acquire-carrier',id:1,key:input.key});
   }else if(message.type==='response'&&message.id===1){
     if(message.error){send({type:'failure',error:message.error});process.disconnect();return;}
     lease=message.value;
