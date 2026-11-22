@@ -1,0 +1,47 @@
+import {randomUUID} from 'node:crypto';
+import {identity} from './live-fetch.js';
+import {refreshVendorSession} from './vendor-refresh.js';
+
+// A workspace can request several shops' freight templates concurrently. Share
+// the live-session refresh for that workspace so its own encrypted save is
+// not mistaken for a different account being selected by the user.
+export function createVendorAuth({store,boundProfile,bitService,openSession}) {
+  let refreshing=null;
+
+  async function readAuth(refresh) {
+    const state=await store.read();
+    if(!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id))
+      throw new Error('请先读取聚水潭登录');
+    let saved;
+    try {
+      saved=JSON.parse(store.decrypt(state.vendor.secret));
+      const who=identity(saved.token);
+      saved={...saved,accountKey:who.key,companyKey:who.companyKey};
+    } catch { throw new Error('聚水潭登录信息无法读取，请重新获取'); }
+    if(!refresh)return saved;
+    const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
+      readPorts:async()=>(await bitService()).ports(),openSession});
+    if(synced.live){
+      const encrypted=store.encrypt(JSON.stringify(synced.auth));
+      await store.update(next=>{
+        // A real account/profile change during this refresh must still win.
+        if(next.vendor.profileId!==state.vendor.profileId || next.vendor.secret!==state.vendor.secret)
+          throw new Error('账号设置已更新，请重试');
+        next.vendor.secret=encrypted;
+        if(synced.changed){next.vendor.revision=randomUUID();next.selected.freightByShop={};next.selected.shopSettings={};next.selected.shopIds=[];}
+        else if(!next.vendor.revision)next.vendor.revision=randomUUID();
+      });
+    }
+    return synced.auth;
+  }
+
+  return function vendorAuth({refresh=false}={}) {
+    if(!refresh)return readAuth(false);
+    if(!refreshing){
+      const current=readAuth(true);
+      refreshing=current;
+      current.then(()=>{if(refreshing===current)refreshing=null;},()=>{if(refreshing===current)refreshing=null;});
+    }
+    return refreshing;
+  };
+}

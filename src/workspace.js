@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {VendorSession} from './vendor.js';
-import {refreshVendorSession} from './vendor-refresh.js';
+import {createVendorAuth} from './vendor-auth.js';
 import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
 import {inspectProduct} from './preflight.js';
@@ -16,7 +16,6 @@ import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory,exclud
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {verificationRequired} from './verification-wait.js';
-import {identity} from './live-fetch.js';
 import {journalRevision,retryBackupJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
@@ -67,31 +66,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
-  async function vendorAuth({refresh=false}={}) {
-    const state = await store.read();
-    if (!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id)) throw new Error('请先读取聚水潭登录');
-    let saved;
-    try {
-      saved=JSON.parse(store.decrypt(state.vendor.secret));
-      const who=identity(saved.token);
-      saved={...saved,accountKey:who.key,companyKey:who.companyKey};
-    }
-    catch { throw new Error('聚水潭登录信息无法读取，请重新获取'); }
-    if(!refresh)return saved;
-    const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
-      readPorts:async()=>(await bitService()).ports(),openSession:port=>VendorSession.open(port)});
-    if(synced.live){
-      const encrypted=store.encrypt(JSON.stringify(synced.auth));
-      await store.update(next=>{
-        // Do not overwrite a profile the user selected while the read was running.
-        if(next.vendor.profileId!==state.vendor.profileId || next.vendor.secret!==state.vendor.secret)throw new Error('账号设置已更新，请重试');
-        next.vendor.secret=encrypted;
-        if(synced.changed){next.vendor.revision=randomUUID();next.selected.freightByShop={};next.selected.shopSettings={};next.selected.shopIds=[];}
-        else if(!next.vendor.revision)next.vendor.revision=randomUUID();
-      });
-    }
-    return synced.auth;
-  }
+  const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
   async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
     const state=await store.read(),id=state.vendor.profileId;
     const offline=()=>{
