@@ -78,6 +78,20 @@ test('同店同类目在有效期内复用运费、类目属性和品牌',async(
   assert.deepEqual(counts,{freight:1,properties:1,brand:1});
 });
 
+test('确定等价的属性单位同时用于实际提交转换，商品库原值不变',async()=>{
+  const f=fixture(),originalDetail=f.runner.cloud.detail,originalFetch=f.runner.fetcher,originalEngine=f.runner.engine;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const detail=await originalDetail(...args);
+    detail.sourceAttributes.push({id:'20',name:'容量',values:['500毫升']});return detail;};
+  f.runner.fetcher=async(url,options)=>url.includes('getCateProperty')?{ok:true,json:async()=>({success:true,data:[
+    {property_id:'0',property_name:'品牌',required:true},
+    {property_id:'20',property_name:'容量',type:'select',required:true,options:[{name:'500mL'}]}]})}:originalFetch(url,options);
+  let sentValue;f.runner.engine=async input=>{sentValue=input.detail.targetAttributes.find(item=>item.id==='20').values[0];return originalEngine(input);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.equal(sentValue,'500mL');
+  assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='20').values[0],'500毫升');
+});
+
 test('短时间复用预检货源定位，但仍重新读取 SKU 供货价',async()=>{
   const f=fixture();let finds=0,details=0;
   const find=f.runner.api.findSource,detail=f.runner.api.detail;
@@ -169,12 +183,34 @@ test('预读之后商品版本变化会阻止后续提交',async()=>{
   f.runner.cloud.detail=async(id,...args)=>{if(id===next.id)ready();return detail(id,...args);};
   f.runner.cloud.edit=async(id,...args)=>{const data=await edit(id,...args);
     if(id===next.id && ++edits>1)data.version='changed';return data;};
+  f.runner.inspect=async()=>({...next,version:'version1',issues:[]});
   f.runner.api.submit=async(...args)=>{const result=await submit(...args);clock+=15000;return result;};
   let checks=0;f.runner.api.progress=async()=>{if(++checks===1)await secondRead;
     return {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};};
   const job=await f.runner.run(f.prepared);
   assert.deepEqual(job.tasks.map(x=>x.status),['success','failed']);
-  assert.match(job.tasks[1].message,/商品已更改/);assert.equal(f.stats().submits,1);
+  assert.match(job.tasks[1].message,/商品资料持续变化/);assert.equal(f.stats().submits,1);
+});
+
+test('商品改变后重新检查最新资料，通过且版本稳定时才继续',async()=>{
+  const f=fixture(),original=f.runner.cloud.edit,report=f.prepared.results[0].reports[0];let checked=0;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.edit=async(...args)=>({...await original(...args),version:'version2'});
+  f.runner.inspect=async()=>{checked++;return {...report,version:'version2',issues:[]};};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(checked,1);assert.equal(job.tasks[0].status,'success');assert.equal(job.tasks[0].productVersion,'version2');
+  assert.equal(f.stats().submits,1);
+});
+
+test('商品改变后新资料缺少必填项时不提交，保留准确的商品版本和缺项',async()=>{
+  const f=fixture(),original=f.runner.cloud.edit,report=f.prepared.results[0].reports[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.edit=async(...args)=>({...await original(...args),version:'version2'});
+  f.runner.inspect=async()=>({...report,version:'version2',issues:['缺少必填属性：材质'],
+    issueDetails:[{kind:'product',code:'missing_attribute',message:'缺少必填属性：材质',tab:'attributes',fieldId:'20'}]});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.equal(job.tasks[0].productVersion,'version2');
+  assert.equal(job.tasks[0].issueDetails[0].fieldId,'20');assert.equal(f.stats().submits,0);assert.equal(f.stats().writes,0);
 });
 
 test('上件遇到限频时取消预读，不提交后续商品',async()=>{

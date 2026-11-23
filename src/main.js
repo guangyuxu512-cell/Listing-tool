@@ -1,4 +1,4 @@
-import {app, BrowserWindow, ipcMain, safeStorage, dialog} from 'electron';
+import {app, BrowserWindow, ipcMain, safeStorage, dialog, shell} from 'electron';
 import path from 'node:path';
 import {StateStore} from './state.js';
 import {createWorkspace, safeMessage} from './workspace.js';
@@ -74,7 +74,7 @@ function createWindow(store, boundProfile = null) {
   else rootWindow = win;
   const senderId = win.webContents.id;
   const workspace = createWorkspace({
-    store, notificationStore:rootStore, boundProfile, openProfile, claimProfile:id => claimProfile(id, win),
+    store, notificationStore:rootStore, boundProfile, openProfile, openExternal:url=>shell.openExternal(url), claimProfile:id => claimProfile(id, win),
     directoryFor:key => accountJournal(dataRoot, key, legacyOwner), publishCoordinator, templatePath, buildPayload,
     carrierPending:(accountKey,key) => carrierPendingElsewhere(dataRoot, accountKey, key, legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),

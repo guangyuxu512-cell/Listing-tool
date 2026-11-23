@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {FeedbackOutbox,checkReports,publishReports} from '../src/listing-feedback.js';
+
+const groupId='12345678-1234-1234-1234-123456789012',version='a'.repeat(64),at='2026-11-22T00:00:00.000Z';
+const results=[{shopId:'101',shopName:'测试店',groupId,reports:[{id:'manual:12345678',version,
+  issues:['缺少必填属性：材质'],issueDetails:[{kind:'product',code:'missing_attribute',
+    message:'缺少必填属性：材质',tab:'attributes',fieldId:'10'}]}]}];
+
+test('检查记录包括商品版本、店铺和可定位的缺项，不包含源码上下文',()=>{
+  const [record]=checkReports(results,at);
+  assert.equal(record.status,'blocked');assert.equal(record.groupId,groupId);assert.equal(record.version,version);
+  assert.deepEqual(record.issues,[{kind:'product',code:'missing_attribute',message:'缺少必填属性：材质',tab:'attributes',fieldId:'10'}]);
+  assert.equal(checkReports([{...results[0],reports:[{...results[0].reports[0],version:''}]}]).length,0);
+});
+
+test('仅记录真正尝试过的上架结果；未提交和结果待确认不会报成功',()=>{
+  const job={tasks:[{shopId:'101',shopName:'测试店',productId:'manual:12345678',status:'failed',attempted:false,message:'预检缺项'},
+    {shopId:'101',shopName:'测试店',productId:'manual:12345678',status:'uncertain',attempted:true,message:'结果待确认 Bearer secret'}]};
+  const [record]=publishReports(job,{results},at);
+  assert.equal(record.status,'unknown');assert.equal(record.issues[0].kind,'platform');
+  assert.doesNotMatch(record.issues[0].message,/secret/);
+});
+
+test('断网保留反馈；同步期间的新结果不会被旧批次删除',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-feedback-test-'));
+  try{
+    const outbox=new FeedbackOutbox(dir),[record]=checkReports(results,at);outbox.enqueue([record]);
+    await assert.rejects(outbox.flush({request:async()=>{throw new Error('offline');}}),/offline/);
+    assert.equal(outbox.read().length,1);
+    const next={...record,observedAt:'2026-11-22T01:00:00.000Z',status:'ready',issues:[]};let calls=0;
+    const reply=await outbox.flush({request:async(_path,{reports})=>{
+      calls++;if(calls===1){assert.equal(reports[0].status,'blocked');outbox.enqueue([next]);}
+      else assert.equal(reports[0].status,'ready');
+      return {saved:1,stale:[],unavailable:[]};
+    }});
+    assert.deepEqual(reply,{stale:0,unavailable:0,clockAdjusted:0});assert.equal(calls,2);assert.deepEqual(outbox.read(),[]);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
