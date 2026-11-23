@@ -1,5 +1,6 @@
 import {createHash} from "node:crypto";
 import {DETAIL_PATH, detailIds, checkStopped, verificationRequired, waitForVerifiedDetail} from './verification-wait.js';
+import {sliderVisible} from './verification-auto.js';
 
 // Only the endpoints used by this app may be sent through the signed-in page.
 const LIVE_GET_PATHS = new Set([
@@ -91,6 +92,32 @@ function needsVerification(body) {
   catch { return false; }
 }
 
+async function recoverVerification(session, verification, body, existingPage = null) {
+  if (verification.blocked) throw verificationRequired(verification.blocked);
+  if (verification.used && !verification.confirmed) {
+    verification.blocked = '聚水潭再次要求安全验证，任务已暂停。请在比特打开商品详情，完成验证后重试';
+    throw verificationRequired(verification.blocked);
+  }
+  verification.used = true;
+  verification.confirmed = null;
+  verification.waiting = (async () => {
+    try {
+      const response = await waitForVerifiedDetail(session, body, {existingPage});
+      await currentToken(session);
+      checkStopped(session);
+      if (verification.blocked) throw verificationRequired(verification.blocked);
+      verification.confirmed = {request:body, response, expiresAt:Date.now() + 60000};
+      session.onVerification('resolved');
+      return browserResponse(response);
+    } catch (error) {
+      if (error.code !== 'STOPPED') verification.blocked ??= error.message;
+      throw error;
+    }
+  })();
+  try { return await verification.waiting; }
+  finally { verification.waiting = null; }
+}
+
 async function detailContext(session, body, signal) {
   const ids=detailIds(body);
   if(!ids || typeof session.openVerificationPage!=='function')return null;
@@ -150,32 +177,7 @@ async function fetchFromSession(session, verification, target, method, options, 
     verification.blocked ??= verificationRequired().message;
     return browserResponse(result);
   }
-  if (verification.blocked) throw verificationRequired(verification.blocked);
-  // A previous product that was actually read successfully does not prevent a
-  // later product from handling a new challenge. A failed cycle stays blocked.
-  if (verification.used && !verification.confirmed) {
-    verification.blocked = '聚水潭再次要求安全验证，任务已暂停。请在比特打开商品详情，完成验证后重试';
-    throw verificationRequired(verification.blocked);
-  }
-  verification.used = true;
-  verification.confirmed = null;
-  verification.waiting = (async () => {
-    try {
-      const response = await waitForVerifiedDetail(session, options.body);
-      await currentToken(session);
-      checkStopped(session);
-      if (verification.blocked) throw verificationRequired(verification.blocked);
-      // Preflight and publishing share a short-lived read for this exact product.
-      verification.confirmed = {request:options.body, response, expiresAt:Date.now() + 60000};
-      session.onVerification('resolved');
-      return browserResponse(response);
-    } catch (error) {
-      if (error.code !== 'STOPPED') verification.blocked ??= error.message;
-      throw error;
-    }
-  })();
-  try { return await verification.waiting; }
-  finally { verification.waiting = null; }
+  return recoverVerification(session, verification, options.body);
 }
 
 export async function liveBrowserFetch(session, url, options = {}) {
@@ -207,12 +209,24 @@ export async function liveBrowserFetch(session, url, options = {}) {
     if(data?.success===true || String(data?.code||'')!=='1020200')return response;
     const candidate=await detailContext(session,options.body,options.signal);
     if(!candidate)return response;
+    let ownedByVerification=false;
     try {
       const retried=await fetchFromSession(candidate.context,verification,target,method,options,true);
       let result;try{result=await retried.json();}catch{}
       if(result?.success===true){session.productDetailContext=candidate;return retried;}
+      // Some accounts return 1020200 even while the detail page visibly asks
+      // for a slider. Only a real challenge, not the code alone, starts it.
+      if(String(result?.code)==='1020200' && typeof session.onVerification==='function' &&
+          await sliderVisible(candidate.page.cdp)) {
+        checkStopped(session);
+        ownedByVerification=true;
+        return await recoverVerification(session,verification,options.body,candidate.page);
+      }
       try{await candidate.page.close();}catch{}candidate.page.cdp.close();return retried;
-    } catch(error) {try{await candidate.page.close();}catch{}candidate.page.cdp.close();throw error;}
+    } catch(error) {
+      if(!ownedByVerification){try{await candidate.page.close();}catch{}candidate.page.cdp.close();}
+      throw error;
+    }
   };
   const result = (session.detailQueue ?? Promise.resolve()).then(sendDetail);
   session.detailQueue = result.then(() => {}, () => {});

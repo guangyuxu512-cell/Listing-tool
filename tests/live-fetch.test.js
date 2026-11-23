@@ -120,6 +120,7 @@ function productContextFixture({pageResult={success:true,data:{itemSkuList:[{}]}
       },
       evaluate:async expression=>{
         if(expression.includes('document.readyState'))return {origin:'https://gyl.scm121.com',path:'/channel/goodsDetailNew/abc-123',ready:'complete',gwfp:true};
+        if(expression.includes('#aliyunCaptcha-window-popup'))return false;
         detailReads++;return {status:200,body:JSON.stringify(pageResult)};
       }
     }};
@@ -139,9 +140,48 @@ test('首页详情读取失败时改在后台商品页读取，并复用于后�
 
 test('后台商品页仍返回异常时关闭临时页面，不假装成功',async()=>{
   const f=productContextFixture({pageResult:{success:false,code:'1020200',message:'trace'}});
+  f.session.onVerification=()=>{throw new Error('无滑块时不应进入验证');};
   const response=await f.detail('abc-123');assert.equal((await response.json()).success,false);
   assert.equal(f.stats().opened,1);assert.equal(f.stats().closed,1);
   assert.equal(f.session.productDetailContext,undefined);
+});
+
+test('1020200 且详情页显示滑块时复用页面验证，只有同商品读取成功才继续',async()=>{
+  const f=sessionFixture(),notices=[];let listener,opens=0,closed=0,attempts=0,navigations=0;
+  f.session.detailContextSleep=async()=>{};
+  f.session.verificationSleep=async()=>{};
+  f.session.verificationTimeoutMs=2000;
+  f.session.onVerification=state=>notices.push(state);
+  f.session.cdp.evaluate=async()=>({status:200,body:JSON.stringify({success:false,code:'1020200'})});
+  const page={targetId:'a'.repeat(32),activate:async()=>{},close:async()=>{closed++;},cdp:{
+    onEvent:fn=>{listener=fn;return ()=>{listener=null;};},close:()=>{},
+    send:async(method)=>{
+      if(method==='Page.navigate'){navigations++;return {};}
+      if(method==='Network.getCookies')return {cookies:[{name:'DISTRYBUTION_TOKEN',value:token('1','2')}]};
+      if(method==='Network.getResponseBody')return {body:JSON.stringify({success:true,data:{skuCount:3}})};
+      return {};
+    },
+    evaluate:async expression=>{
+      if(expression.includes('document.readyState'))return {origin:'https://gyl.scm121.com',path:'/channel/goodsDetailNew/abc-123',ready:'complete',gwfp:true};
+      if(expression.includes('#aliyunCaptcha-window-popup'))return true;
+      if(expression.includes('b.click()'))return 'old-image';
+      if(expression.includes('a.currentSrc!=='))return true;
+      return {status:200,body:JSON.stringify({success:false,code:'1020200'})};
+    }
+  }};
+  f.session.openVerificationPage=async()=>{opens++;return page;};
+  f.session.runSliderAttempt=async()=>{
+    attempts++;
+    listener({method:'Network.requestWillBeSent',params:{requestId:'same',request:{method:'POST',url:detailUrl,postData:detailBody('abc-123')}}});
+    listener({method:'Network.responseReceived',params:{requestId:'same',response:{status:200,url:detailUrl}}});
+    listener({method:'Network.loadingFinished',params:{requestId:'same'}});
+    return {attempted:true};
+  };
+  const read=()=>liveBrowserFetch(f.session,detailUrl,{method:'POST',body:detailBody('abc-123')});
+  assert.deepEqual(await (await read()).json(),{success:true,data:{skuCount:3}});
+  assert.deepEqual(await (await read()).json(),{success:true,data:{skuCount:3}});
+  assert.deepEqual({opens,closed,attempts,navigations},{opens:1,closed:1,attempts:1,navigations:1});
+  assert.deepEqual(notices,['automatic','resolved']);
 });
 
 test('停止时关闭尚未使用的后台商品页',async()=>{
