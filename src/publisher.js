@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {categoryProperties,listFreight} from './shops.js';
-import {checkProduct} from './preflight.js';
+import {checkProduct,inspectProduct} from './preflight.js';
 import {safeId} from './vendor-api.js';
 import {readProgress} from './progress.js';
 import {carrierKey} from './pending.js';
@@ -14,6 +14,7 @@ import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
 import {BatchCache,BATCH_METADATA_TTL_MS} from './batch-cache.js';
+import {adaptAttributes} from './attribute-adapter.js';
 
 const wait=(ms,signal)=>new Promise((resolve,reject)=>{
   if(signal?.aborted){reject(Object.assign(new Error('已停止'),{code:'STOPPED'}));return;}
@@ -118,8 +119,8 @@ export function validatePayload(payload,{shopId,freightId,carrier,category,snaps
 }
 
 export class PublisherRunner {
-  constructor({cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now}){
-    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now});
+  constructor({cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct}){
+    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now,inspect});
     this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
     this.mediaCache=mediaCache();
     this.metadataCache=new BatchCache({now});
@@ -149,10 +150,24 @@ export class PublisherRunner {
     // A prefetched detail is only usable briefly and after a fresh version read.
     if(data && this.now()-data.loadedAt>=0 && this.now()-data.loadedAt<BATCH_METADATA_TTL_MS){
       const current=await this.cloud.edit(report.id,{signal:this.stopSignal.signal});
-      if(!data.snapshot?.version||current?.version!==data.snapshot.version)throw new Error('商品已更改，请重新检查');
-      data={...data,snapshot:current};
+      data=!data.snapshot?.version||current?.version!==data.snapshot.version?null:{...data,snapshot:current};
     } else data=await this.readCloud(report);
+    if(!data)data=await this.readCloud(report);
     let {detail,snapshot}=data;
+    if(!report.version || snapshot.version!==report.version){
+      // Refresh the complete shop-specific check, then fence it against a
+      // second edit before using any data. Never reuse the old report.
+      const latest=await this.inspect({cloud:this.cloud,auth:this.auth,shopId:target.shop.id,groupId:target.groupId,
+        productId:report.id,vendor:this.api,fetcher:this.fetcher});
+      if(!latest?.version||!Array.isArray(latest.issues))throw new Error('商品已更改，重新检查未取得完整结果');
+      record.productVersion=latest.version;record.issueDetails=latest.issueDetails||[];record.title=latest.title||record.title;
+      if(latest.issues?.length)throw new Error(latest.issues.join('；'));
+      data=await this.readCloud(latest);
+      if(data.snapshot?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
+      const confirm=await this.cloud.edit(report.id,{signal:this.stopSignal.signal});
+      if(confirm?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
+      detail=data.detail;snapshot=confirm;report=latest;
+    }
     detail=prepareProductImages(mergePlatformAttributes(detail,report.supplierAttributes||[]));
     if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
     const baseCheck=checkProduct(detail,snapshot,target.groupId);
@@ -204,6 +219,7 @@ export class PublisherRunner {
       this.metadataCache.get(['brand',target.shop.id,leaf,brandName],()=>this.api.brand(target.shop.id,leaf,brandName)),
       this.api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
     ]);
+    detail=adaptAttributes(detail,properties);
     const payload=await this.engine({template:this.template,detail,snapshot,category,properties,store,freight,brand,carrier,
       forecast,supplierSkus,requiresSupplier,saleType});
     applySizeTemplate(payload,report.sizeTemplate);
@@ -272,7 +288,7 @@ export class PublisherRunner {
     for(const target of plan){
       const reports=results.find(x=>x.shopId===target.shop.id)?.reports||[];
       for(const report of reports)this.job.tasks.push({shopId:target.shop.id,shopName:target.shop.name,productId:report.id,
-        title:report.title,status:'queued',message:''});
+        title:report.title,productVersion:report.version||'',status:'queued',message:''});
     }
     this.save();for(const target of plan)this.update(target);
     const max=Math.max(...plan.map(x=>x.productIds.length)),entries=[];
@@ -293,7 +309,7 @@ export class PublisherRunner {
       }
       if(this.stopRequested)break;
       this.lastAttemptAt=this.now();
-      record.status='preparing';this.save();
+      record.status='preparing';record.attempted=true;this.save();
       const lease={};
       const prefetch=queuedPrefetch?.entry===entries[index]?queuedPrefetch.promise:null;
       queuedPrefetch=null;

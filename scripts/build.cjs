@@ -2,15 +2,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {createRequire} = require('node:module');
 const project = path.resolve(__dirname,'..');
-const deps = createRequire('D:/店群自动化软件/package.json');
+const depsRoot = process.env.JST_DEPS_ROOT || (fs.existsSync(path.join(project,'node_modules','esbuild')) ? project : 'D:/店群自动化软件');
+const deps = createRequire(path.join(depsRoot,'package.json'));
 const esbuild = deps('esbuild');
 const dist = path.join(project,'dist');
 fs.mkdirSync(dist,{recursive:true});
 esbuild.buildSync({entryPoints:[path.join(project,'src/main.js')],bundle:true,platform:'node',format:'cjs',
-  target:'node20',nodePaths:['D:/店群自动化软件/node_modules'],external:['electron','bufferutil','utf-8-validate'],
+  target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],
   outfile:path.join(dist,'main.cjs'),logLevel:'info'});
 esbuild.buildSync({entryPoints:[path.join(project,'src/publisher-child.js')],bundle:true,platform:'node',format:'cjs',
-  target:'node20',nodePaths:['D:/店群自动化软件/node_modules'],external:['electron','bufferutil','utf-8-validate'],
+  target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],
   outfile:path.join(dist,'publisher-child.cjs'),logLevel:'info'});
 fs.copyFileSync(path.join(project,'src/preload.cjs'),path.join(dist,'preload.cjs'));
 fs.cpSync(path.join(project,'ui'),path.join(dist,'ui'),{recursive:true});

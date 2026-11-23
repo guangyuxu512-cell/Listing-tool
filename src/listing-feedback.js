@@ -1,0 +1,93 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const clean=value=>String(value??'').replace(/https?:\/\/\S+/gi,'[链接已隐藏]')
+  .replace(/pdc_[A-Za-z0-9_-]+|Bearer\s+\S+/gi,'[凭据已隐藏]')
+  .replace(/\b(?:cookie|token|authorization)\s*[:=]\s*\S+/gi,'[凭据已隐藏]').slice(0,500);
+
+export function classifyListingIssue(value){
+  const message=clean(value)||'结果待确认';
+  if(/尺码模板|运费模板/.test(message))return {kind:'shop',code:'shop_template',message};
+  if(/售后服务|保修/.test(message))return {kind:'compatibility',code:'after_sale',message};
+  if(/缺少必填属性|类目属性需完善/.test(message))return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
+  if(/主图|详情图|SKU图|规格图/.test(message))return {kind:'product',code:'images',message,tab:'images'};
+  if(/缺少.*类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message))
+    return {kind:'product',code:'category',message,tab:'base',fieldId:'category'};
+  if(/SKU 规格|SKU 库存|SKU 价格/.test(message))return {kind:'product',code:'sku',message,tab:'sku'};
+  if(/无法转换|当前程序尚不支持|格式不支持/.test(message))return {kind:'compatibility',code:'conversion',message};
+  return {kind:'platform',code:'platform_result',message};
+}
+
+const validVersion=value=>/^[a-f0-9]{64}$/.test(String(value||''));
+function fromDetail(issue){
+  const kind=['product','shop','compatibility','platform'].includes(issue?.kind)?issue.kind:'platform';
+  const code=/^[a-z0-9_]{1,80}$/.test(String(issue?.code||''))?issue.code:'platform_result';
+  const tab=['base','images','attributes','sku'].includes(issue?.tab)?issue.tab:undefined;
+  return {kind,code,message:clean(issue?.message)||'结果待确认',...(tab?{tab}:{}),
+    ...(tab&&issue?.fieldId?{fieldId:String(issue.fieldId).slice(0,100)}:{})};
+}
+function base(productId,version,groupId,shopId,shopName,stage,observedAt){
+  if(!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(String(productId||''))||String(productId).length>128||
+    !validVersion(version)||!/^[a-f0-9-]{36}$/i.test(String(groupId||''))||!/^\d{1,30}$/.test(String(shopId||'')))return null;
+  return {productId:String(productId),version,groupId:String(groupId),shopId:String(shopId),
+    shopName:clean(shopName).slice(0,100)||'店铺 '+shopId,stage,observedAt};
+}
+
+export function checkReports(results,observedAt=new Date().toISOString()){
+  return (results||[]).flatMap(row=>(row.reports||[]).flatMap(report=>{
+    const entry=base(report.id,report.version,row.groupId,row.shopId,row.shopName,'check',observedAt);
+    if(!entry)return [];
+    const issues=Array.isArray(report.issueDetails)&&report.issueDetails.length?report.issueDetails.map(fromDetail):
+      (report.issues||[]).map(classifyListingIssue);
+    return [{...entry,status:issues.length?'blocked':'ready',issues:issues.slice(0,100)}];
+  }));
+}
+
+export function publishReports(job,prepared,observedAt=new Date().toISOString()){
+  const rows=new Map((prepared?.results||[]).map(row=>[String(row.shopId),row]));
+  return (job?.tasks||[]).flatMap(task=>{
+    if(task.attempted!==true||!['success','failed','uncertain'].includes(task.status))return [];
+    const row=rows.get(String(task.shopId)),report=row?.reports?.find(item=>item.id===task.productId);
+    const entry=base(task.productId,task.productVersion||report?.version,row?.groupId,task.shopId,task.shopName,'publish',observedAt);
+    if(!entry)return [];
+    const status=task.status==='success'?'success':task.status==='uncertain'?'unknown':'failed';
+    const issues=Array.isArray(task.issueDetails)&&task.issueDetails.length?task.issueDetails.map(fromDetail):[classifyListingIssue(task.message)];
+    return [{...entry,status,issues:status==='success'?[]:issues.slice(0,100)}];
+  });
+}
+
+export class FeedbackOutbox{
+  constructor(directory){fs.mkdirSync(directory,{recursive:true});this.file=path.join(directory,'listing-feedback-outbox.json');}
+  read(){
+    if(!fs.existsSync(this.file))return [];
+    const value=JSON.parse(fs.readFileSync(this.file,'utf8'));
+    if(!Array.isArray(value))throw new Error('上架反馈暂存文件无效');
+    return value;
+  }
+  save(items){
+    const temp=this.file+'.tmp';fs.writeFileSync(temp,JSON.stringify(items),{encoding:'utf8',mode:0o600});
+    fs.renameSync(temp,this.file);
+  }
+  enqueue(reports){
+    if(!reports.length)return;
+    const byKey=new Map(this.read().map(item=>[JSON.stringify([item.productId,item.shopId,item.stage]),item]));
+    for(const item of reports){const key=JSON.stringify([item.productId,item.shopId,item.stage]),old=byKey.get(key);
+      if(!old||String(item.observedAt)>=String(old.observedAt))byKey.set(key,item);}
+    this.save([...byKey.values()]);
+  }
+  async flush(cloud){
+    let items=this.read(),stale=0,unavailable=0,clockAdjusted=0;
+    while(items.length){
+      const batch=items.slice(0,100);
+      const response=await cloud.request('/api/v1/listing-readiness/reports',{reports:batch});
+      stale+=Array.isArray(response?.stale)?response.stale.length:0;
+      unavailable+=Array.isArray(response?.unavailable)?response.unavailable.length:0;
+      clockAdjusted+=Array.isArray(response?.clockAdjusted)?response.clockAdjusted.length:0;
+      // Newer reports may be queued while the request is in flight.
+      const acknowledged=new Map(batch.map(item=>[JSON.stringify([item.productId,item.shopId,item.stage]),JSON.stringify(item)]));
+      items=this.read().filter(item=>acknowledged.get(JSON.stringify([item.productId,item.shopId,item.stage]))!==JSON.stringify(item));
+      this.save(items);
+    }
+    return {stale,unavailable,clockAdjusted};
+  }
+}

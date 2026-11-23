@@ -10,6 +10,8 @@ import {PublishingCoordinator} from '../src/coordinator.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 
 const require=createRequire(import.meta.url);
+const depsRoot=process.env.JST_DEPS_ROOT || (fs.existsSync(path.join(process.cwd(),'node_modules','esbuild'))?process.cwd():'D:/店群自动化软件');
+const dependencies=createRequire(path.join(depsRoot,'package.json'));
 const group='12345678-1234-1234-1234-123456789012',product='jushuitan:10000001',profile='a'.repeat(32);
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
@@ -34,9 +36,10 @@ function fakePlatform(originalFetch,calls){
     const body=options.body?JSON.parse(options.body):null;
     calls.push({origin:url.origin,path:url.pathname,method:options.method||'GET'});
     if(url.origin==='https://example.test'){
+      if(url.pathname.endsWith('/listing-readiness/reports'))return dataResponse({saved:body.reports.length,stale:[],unavailable:[]});
       if(url.pathname.endsWith('/product-groups'))return dataResponse({groups:[{groupId:group,name:'测试分组',productCount:1}]});
       if(url.pathname.endsWith('/products'))return dataResponse({items:[{product_id:product,title:'测试商品'}],total:1});
-      if(url.pathname.endsWith('/edit'))return dataResponse({version:'1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
+      if(url.pathname.endsWith('/edit'))return dataResponse({version:'a'.repeat(64),specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
         skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]});
       return dataResponse({product:{product_id:product,source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
         images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://images.sursung.com/'+i+'.jpg'})),
@@ -72,6 +75,37 @@ function buildPayload(input){return {coId:input.carrier.co,categoryData:['11'],s
       goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true},
         skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}};}
 
+test('单独检查整组并回传反馈，不提交上架或修改商品', {timeout:60000},async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-check-test-')),bit=await bitService();
+  const originalFetch=globalThis.fetch,calls=[];
+  try{
+    const esbuild=dependencies('esbuild'),bundle=path.join(dir,'workspace.cjs');
+    esbuild.buildSync({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
+    const {createWorkspace}=require(bundle);
+    const jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
+    const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
+      vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
+      selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+    const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    const opened=[];globalThis.fetch=fakePlatform(originalFetch,calls);
+    const workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},
+      openExternal:async url=>opened.push(url),claimProfile:async()=>()=>{},publishCoordinator:new PublishingCoordinator(),
+      templatePath:path.join(dir,'unused.json'),buildPayload,carrierPending:()=>false});
+    const events=[],sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};
+    const output=await workspace.handlers.get('check-group')({targets:[{shopId:'101',groupId:group,count:0}]},{sender});
+    assert.equal(output.results[0].reports.length,1);assert.equal(output.results[0].reports[0].id,product);
+    await workspace.handlers.get('open-product')({productId:product},{sender});
+    assert.equal(opened[0],'https://example.test/#/products?productId=jushuitan%3A10000001');
+    const deadline=Date.now()+3000;while(Date.now()<deadline&&!events.some(e=>e.name==='publisher:feedback'))await delay(20);
+    assert.ok(calls.some(call=>call.path.endsWith('/listing-readiness/reports')&&call.method==='POST'));
+    assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
+    assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!call.path.endsWith('/listing-readiness/reports'))
+      .every(call=>call.method==='GET'));
+  }finally{globalThis.fetch=originalFetch;bit.close();}
+});
+
 test('AI 任务通过真实工作区流程执行，并将模拟平台结果回传', {timeout:120000},async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-workspace-test-'));
   const {child,origin}=await relay(path.join(dir,'relay.sqlite3'));const bit=await bitService();
@@ -80,10 +114,10 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     const admin=await originalFetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',
       'X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),Origin:origin},body:JSON.stringify({name:'窗口 A'})});
     assert.equal(admin.status,201);const credentials=await admin.json();
-    const esbuild=require('D:/店群自动化软件/node_modules/esbuild');
+    const esbuild=dependencies('esbuild');
     const bundle=path.join(dir,'workspace.cjs');
     esbuild.buildSync({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
-      nodePaths:['D:/店群自动化软件/node_modules'],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
+      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
     const {createWorkspace}=require(bundle);
     const jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
@@ -113,6 +147,7 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     assert.equal(result.results.length,1);assert.equal(result.results[0].result.productId,'123456789');
     assert.ok(events.some(event=>event.name==='publisher:remote-state'&&event.value.busy));
     assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
-    assert.ok(calls.filter(call=>call.origin==='https://example.test').every(call=>call.method==='GET'));
+    assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!call.path.endsWith('/listing-readiness/reports'))
+      .every(call=>call.method==='GET'));
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });

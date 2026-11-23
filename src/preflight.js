@@ -3,6 +3,12 @@ import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {selectMainImages} from './product-images.js';
 import {chooseSizeTemplate} from './size-template.js';
+import {adaptAttributes} from './attribute-adapter.js';
+
+function baseIssue(message){
+  const images=/主图|图片/.test(message),sku=/SKU|规格/.test(message);
+  return {kind:'product',code:images?'images':sku?'sku':'product_data',message,tab:images?'images':sku?'sku':'base'};
+}
 
 export function checkProduct(detail,snapshot,groupId) {
   const product=detail?.product, issues=[],warnings=[];
@@ -27,7 +33,7 @@ export function checkProduct(detail,snapshot,groupId) {
   if(rows.some(row=>row.stock===null||row.stock===undefined||String(row.stock).trim()===''||
       !Number.isInteger(Number(row.stock))||Number(row.stock)<0))issues.push('存在无效的 SKU 库存');
   return {id:product.product_id,title:product.title || '',skuCount:rows.length,mainCount,detailCount,
-    version:String(snapshot?.version||''),issues,warnings};
+    version:String(snapshot?.version||''),issues,issueDetails:issues.map(baseIssue),warnings};
 }
 
 export async function resolveCategory(cloud,detail,cache=new Map(),scope='') {
@@ -124,16 +130,29 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
       if(!ruleCache.has(key))ruleCache.set(key,vendor.productRule(shopId,leaf));
       const rule=await ruleCache.get(key);
       if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
-      if(rule.goldPriceRule?.required===true)report.issues.push('此类目需要金价信息，当前程序尚不支持');
+      if(rule.goldPriceRule?.required===true){const message='此类目需要金价信息，当前程序尚不支持';report.issues.push(message);
+        report.issueDetails.push({kind:'compatibility',code:'gold_price_unsupported',message});}
+      const afterSale=rule.afterSaleService;
+      if(afterSale?.supplyDayReturnRule?.support===true&&Array.isArray(afterSale.supplyDayReturnRule.options)&&
+          !afterSale.supplyDayReturnRule.options.some(option=>String(option?.value)==='7-1')){
+        const message='此类目的售后选项与当前上架设置不匹配';report.issues.push(message);
+        report.issueDetails.push({kind:'compatibility',code:'after_sale_option',message});
+      }
+      if(afterSale?.threeGuaranteesRule?.support===true&&afterSale.threeGuaranteesRule.required===true){
+        const message='此类目需要三包服务，上架工具尚未配置';report.issues.push(message);
+        report.issueDetails.push({kind:'compatibility',code:'after_sale_guarantee',message});
+      }
       if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
         try {
           if(!sizeTemplateCache.has(shopId))sizeTemplateCache.set(shopId,vendor.sizeTemplates(shopId));
           report.sizeTemplate=chooseSizeTemplate(rule,await sizeTemplateCache.get(shopId),snapshot);
-        } catch(error){if(isVendorFatal(error))throw error;report.issues.push(String(error.message||'读取尺码模板失败'));}
+        } catch(error){if(isVendorFatal(error))throw error;const message=String(error.message||'读取尺码模板失败');
+          report.issues.push(message);report.issueDetails.push({kind:'shop',code:'size_template',message});}
       }
     }
     let props=propertyCache.get(key);
     if(!props){props=await categoryProperties(auth,shopId,leaf,fetcher);propertyCache.set(key,props);}
+    detail=adaptAttributes(detail,props);
     const attributes=(Array.isArray(detail.targetAttributes)&&detail.targetAttributes.length)?detail.targetAttributes:
       (Array.isArray(detail.sourceAttributes)?detail.sourceAttributes:[]);
     const missing=[],invalid=[],omitted=[];
@@ -142,7 +161,8 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
       const related=attributes.filter(attr=>String(attr.id??'')===pid || String(attr.name||'').trim()===name.trim());
       let values=related.flatMap(attr=>Array.isArray(attr.values)?attr.values:[]).map(x=>String(x||'').trim()).filter(Boolean);
       if(!values.length)values=related.flatMap(attr=>Array.isArray(attr.valueItems)?attr.valueItems:[]).map(x=>String(x.name||'').trim()).filter(Boolean);
-      if(!values.length){if(prop.required)missing.push(name);continue;}
+      if(!values.length){if(prop.required){missing.push(name);report.issueDetails.push({kind:'product',code:'missing_attribute',
+        message:'缺少必填属性：'+name,tab:'attributes',fieldId:pid});}continue;}
       if(pid==='0')continue;
       const kind=prop.type||'text',allowed=new Set((prop.options||[]).map(x=>String(x.name||'').trim()));
       if(kind==='multi_select')values=values.flatMap(value=>{
@@ -151,11 +171,15 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
       });
       const invalidSelect=['select','multi_select'].includes(kind)&&String(prop.diy_type||0)!=='1'&&values.some(x=>!allowed.has(x));
       const invalidMeasure=['measure','multi_value_measure','multi_value'].includes(kind)&&!(/\d+(?:\.\d+)?\s*%\s*$/.test(values[0]));
-      if(invalidSelect||invalidMeasure)(prop.required?invalid:omitted).push(name);
+      if(invalidSelect||invalidMeasure){(prop.required?invalid:omitted).push(name);
+        if(prop.required)report.issueDetails.push({kind:'compatibility',code:'attribute_unmatched',
+          message:'必填属性无法匹配：'+name,tab:'attributes',fieldId:pid});}
     }
     if(missing.length)report.issues.push('缺少必填属性：'+missing.join('、'));
     if(invalid.length)report.issues.push('必填属性无法匹配：'+invalid.join('、'));
     if(omitted.length)report.warnings.push('可选属性无法转换，将留空：'+omitted.join('、'));
-  } catch(error) {if(isVendorFatal(error))throw error;report.issues.push(String(error.message||'类目检查失败'));}
+  } catch(error) {if(isVendorFatal(error))throw error;const message=String(error.message||'类目检查失败');report.issues.push(message);
+    const category=/缺少完整的抖音类目|缺少抖音叶子类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message);
+    report.issueDetails.push({kind:category?'product':'platform',code:category?'category':'check_unavailable',message,...(category?{tab:'base',fieldId:'category'}:{})});}
   return report;
 }

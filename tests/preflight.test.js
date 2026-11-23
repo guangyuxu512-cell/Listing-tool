@@ -46,6 +46,7 @@ test('使用选中店铺的真实类目属性报告缺失项',async()=>{
       return {ok:true,json:async()=>({success:true,data:[{property_id:0,property_name:'品牌',required:true},
         {property_id:1479,property_name:'产品名称',required:true},{property_id:1493,property_name:'型号',required:true}]})};}});
   assert.equal(selectedShop,'123');assert.deepEqual(report.issues,['缺少必填属性：型号']);
+  assert.deepEqual(report.issueDetails,[{kind:'product',code:'missing_attribute',message:'缺少必填属性：型号',tab:'attributes',fieldId:'1493'}]);
   assert.match(report.warnings.join(''),/本次上架使用无品牌/);
 });
 
@@ -116,5 +117,19 @@ test('店铺缺少尺码模板时保留其他必填属性结果，不写回商�
     shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.match(report.issues.join('；'),/店铺未设置尺码模板/);
   assert.match(report.issues.join('；'),/缺少必填属性：材质/);
+  assert.ok(report.issueDetails.some(issue=>issue.kind==='shop' && issue.code==='size_template'));
+  assert.ok(report.issueDetails.some(issue=>issue.kind==='product' && issue.fieldId==='20'));
   assert.equal(JSON.stringify(detail),before);
+});
+
+test('平台售后规则需要三包或不支持当前退货选项时，在上架前提示适配问题',async()=>{
+  const vendor={productRule:async()=>({afterSaleService:{supplyDayReturnRule:{support:true,options:[{value:'no-return'}]},
+    threeGuaranteesRule:{support:true,required:true}}})};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+    return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
+  const report=await inspectProduct({cloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,
+    productId:'manual:123456789',fetcher});
+  assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_option'));
+  assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_guarantee'));
 });
