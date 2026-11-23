@@ -9,7 +9,8 @@ export function classifyListingIssue(value){
   const message=clean(value)||'结果待确认';
   if(/尺码模板|运费模板/.test(message))return {kind:'shop',code:'shop_template',message};
   if(/售后服务|保修/.test(message))return {kind:'compatibility',code:'after_sale',message};
-  if(/缺少必填属性|类目属性需完善/.test(message))return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
+  if(/缺少必填属性|类目属性需完善|类目属性填写不完整\s*[，,]?\s*请补充/.test(message))
+    return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
   if(/主图|详情图|SKU图|规格图/.test(message))return {kind:'product',code:'images',message,tab:'images'};
   if(/缺少.*类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message))
     return {kind:'product',code:'category',message,tab:'base',fieldId:'category'};

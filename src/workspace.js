@@ -23,6 +23,7 @@ import {RemoteAgent} from './remote-agent.js';
 import {verificationProgress} from './remote-progress.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from './listing-feedback.js';
+import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
 import path from 'node:path';
 
 export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
@@ -68,6 +69,17 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   async function cloudClient() {
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
+  }
+  async function platformHistory(cloud,ids){
+    try{return {rows:await readPlatformHistory(cloud,ids,{cancelled:()=>preflightCancelled}),unavailable:false};}
+    catch(error){if(error?.code==='STOPPED')throw error;return {rows:[],unavailable:true};}
+  }
+  function includePlatformHistory(report,history,shopId,groupId,propertyCache){
+    const leaf=report.category?.at(-1)?.id;
+    const properties=leaf?(propertyCache.get(String(shopId)+'|'+String(leaf))||[]):[];
+    applyPlatformHistory(report,history.rows,{shopId,groupId,properties});
+    if(history.unavailable){report.warnings ||= [];report.warnings.push('上次平台缺项暂时无法核对');}
+    return report;
   }
   function queueFeedback(cloud,accountKey,reports,sender){
     if(!accountKey)return;
@@ -337,16 +349,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
           pools.set(groupId,pool);
         }
+        const previousPlatform=await platformHistory(cloud,pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
         let passed=0,failed=0;
         const progress=completed=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:shop.id,shopName:shop.name,completed,total:pool.length,success:passed,failed});};
         progress(0);
         await inspectProducts(pool,async productId=>{
-          try{return await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
+          let report;
+          try{report=await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
             propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
           catch(error){if(isVendorFatal(error))throw error;const message=safeMessage(error);
-            return failedCheckReport({productId,groupId,message,detailCache,editCache});}
+            report=await failedCheckReport({productId,groupId,message,detailCache,editCache});}
+          return includePlatformHistory(report,previousPlatform,shop.id,groupId,propertyCache);
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
           if(report.issues.length)failed++;else passed++;progress(completed);
@@ -455,15 +470,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const results=[];
       for(const target of plan){
         ensureRunning();
+        const previousPlatform=await platformHistory(cloud,target.productIds);
+        ensureRunning();
         let passed=0,failed=0;
         const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
           success:passed,failed});};
         progress(0);
         const reports=await inspectProducts(target.productIds,async productId=>{
-          try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;return failedCheckReport({productId,groupId:target.groupId,
+          let report;
+          try {report=await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
+          catch(error){if(isVendorFatal(error))throw error;report=await failedCheckReport({productId,groupId:target.groupId,
             message:safeMessage(error),detailCache,editCache});}
+          return includePlatformHistory(report,previousPlatform,target.shop.id,target.groupId,propertyCache);
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           if(report.issues.length)failed++;else passed++;
           unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
