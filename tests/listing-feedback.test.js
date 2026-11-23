@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {FeedbackOutbox,checkReports,publishReports} from '../src/listing-feedback.js';
+import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from '../src/listing-feedback.js';
 
 const groupId='12345678-1234-1234-1234-123456789012',version='a'.repeat(64),at='2026-11-22T00:00:00.000Z';
 const results=[{shopId:'101',shopName:'测试店',groupId,reports:[{id:'manual:12345678',version,
@@ -15,6 +15,21 @@ test('检查记录包括商品版本、店铺和可定位的缺项，不包含�
   assert.equal(record.status,'blocked');assert.equal(record.groupId,groupId);assert.equal(record.version,version);
   assert.deepEqual(record.issues,[{kind:'product',code:'missing_attribute',message:'缺少必填属性：材质',tab:'attributes',fieldId:'10'}]);
   assert.equal(checkReports([{...results[0],reports:[{...results[0].reports[0],version:''}]}]).length,0);
+});
+
+test('检查异常使用已经读取的正确商品版本，无法确认时提醒且不伪造反馈',async()=>{
+  const id='manual:12345678',detailCache=new Map([[id,Promise.resolve({product:{product_id:id,group_id:groupId,title:'商品'}})]]);
+  const editCache=new Map([[id,Promise.resolve({version})]]);
+  const failure=await failedCheckReport({productId:id,groupId,message:'读取商品失败',detailCache,editCache});
+  assert.equal(failure.title,'商品');assert.equal(failure.version,version);
+  assert.equal(checkReports([{...results[0],reports:[failure]}])[0].issues[0].message,'读取商品失败');
+  const wrongGroup=await failedCheckReport({productId:id,groupId:'87654321-1234-1234-1234-123456789012',
+    message:'读取商品失败',detailCache,editCache});
+  assert.equal(wrongGroup.version,'');assert.match(wrongGroup.warnings[0],/未写回商品库/);
+  assert.equal(checkReports([{...results[0],reports:[wrongGroup]}]).length,0);
+  const missing=await failedCheckReport({productId:id,groupId,message:'商品库连接失败',detailCache,
+    editCache:new Map([[id,Promise.reject(new Error('offline'))]])});
+  assert.equal(missing.version,'');assert.match(missing.warnings[0],/未写回商品库/);
 });
 
 test('仅记录真正尝试过的上架结果；未提交和结果待确认不会报成功',()=>{

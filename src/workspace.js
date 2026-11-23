@@ -20,8 +20,10 @@ import {journalRevision,retryBackupJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {RemoteAgent} from './remote-agent.js';
+import {verificationProgress} from './remote-progress.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
-import {FeedbackOutbox,checkReports,publishReports,classifyListingIssue} from './listing-feedback.js';
+import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from './listing-feedback.js';
+import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
 import path from 'node:path';
 
 export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
@@ -68,6 +70,17 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
+  async function platformHistory(cloud,ids){
+    try{return {rows:await readPlatformHistory(cloud,ids,{cancelled:()=>preflightCancelled}),unavailable:false};}
+    catch(error){if(error?.code==='STOPPED')throw error;return {rows:[],unavailable:true};}
+  }
+  function includePlatformHistory(report,history,shopId,groupId,propertyCache){
+    const leaf=report.category?.at(-1)?.id;
+    const properties=leaf?(propertyCache.get(String(shopId)+'|'+String(leaf))||[]):[];
+    applyPlatformHistory(report,history.rows,{shopId,groupId,properties});
+    if(history.unavailable){report.warnings ||= [];report.warnings.push('上次平台缺项暂时无法核对');}
+    return report;
+  }
   function queueFeedback(cloud,accountKey,reports,sender){
     if(!accountKey)return;
     let outbox;
@@ -93,9 +106,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
   async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
     const state=await store.read(),id=state.vendor.profileId;
+    const wrap=fetcher=>vendorPacer.wrap(fetcher,{retryReads:typeof onVerification==='function',
+      isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
     const offline=()=>{
       if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
-      return {fetcher:vendorPacer.wrap(fetch),close:()=>{},live:false};
+      return {fetcher:wrap(fetch),close:()=>{},live:false};
     };
     if(!id)return offline();
     let ports;
@@ -109,19 +124,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     session.isCancelled=isCancelled;
     session.verification=verification;
     if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
-    session.onVerificationFailure=()=>notifyVerificationFailure(state.vendor.profileName);
-    return {fetcher:vendorPacer.wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
+    session.onVerificationFailure=reason=>notifyVerificationFailure(state.vendor.profileName,reason);
+    return {fetcher:wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
   }
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
   }
 
-  async function notifyVerificationFailure(name) {
+  async function notifyVerificationFailure(name,reason) {
     const settings=(await notificationStore.read()).feishu;
     if(!settings?.enabled)return;
     await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
-      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name)});
+      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name,reason)});
   }
 
   async function notifyCompletion(job, name) {
@@ -334,16 +349,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
           pools.set(groupId,pool);
         }
+        const previousPlatform=await platformHistory(cloud,pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
         let passed=0,failed=0;
         const progress=completed=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:shop.id,shopName:shop.name,completed,total:pool.length,success:passed,failed});};
         progress(0);
         await inspectProducts(pool,async productId=>{
-          try{return await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
+          let report;
+          try{report=await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
             propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
           catch(error){if(isVendorFatal(error))throw error;const message=safeMessage(error);
-            return {id:productId,title:'',issues:[message],issueDetails:[classifyListingIssue(message)]};}
+            report=await failedCheckReport({productId,groupId,message,detailCache,editCache});}
+          return includePlatformHistory(report,previousPlatform,shop.id,groupId,propertyCache);
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
           if(report.issues.length)failed++;else passed++;progress(completed);
@@ -369,11 +387,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(new Set(targets.map(t=>String(t.shopId))).size!==targets.length)throw new Error('店铺重复');
     preflightRunning=true;preflightCancelled=false;
     prepared=null;
-    let transport, release;
+    let transport,release,cloud,auth,unsent=[];
     const verification={};
     const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
+    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent),event.sender);unsent=[];}};
     try {
-      const cloud=await cloudClient(),auth=await vendorAuth({refresh:true});
+      cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
@@ -451,16 +470,23 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const results=[];
       for(const target of plan){
         ensureRunning();
+        const previousPlatform=await platformHistory(cloud,target.productIds);
+        ensureRunning();
         let passed=0,failed=0;
         const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
           success:passed,failed});};
         progress(0);
         const reports=await inspectProducts(target.productIds,async productId=>{
-          try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;return {id:productId,title:'',issues:[safeMessage(error)]};}
+          let report;
+          try {report=await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
+          catch(error){if(isVendorFatal(error))throw error;report=await failedCheckReport({productId,groupId:target.groupId,
+            message:safeMessage(error),detailCache,editCache});}
+          return includePlatformHistory(report,previousPlatform,target.shop.id,target.groupId,propertyCache);
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           if(report.issues.length)failed++;else passed++;
+          unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
+          if(unsent.length>=25)flush();
           progress(completed);
         }});
         results.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports});
@@ -470,9 +496,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         completedTasks:completed,pendingLocks:locks,verification};
       // Internal lookup evidence is passed to the worker, not the renderer.
       const publicResults=results.map(result=>({...result,reports:result.reports.map(({sourceEvidence,...report})=>report)}));
-      queueFeedback(cloud,auth.accountKey,checkReports(publicResults),event.sender);
       return {planId:prepared.id,results:publicResults};
-    } finally {transport?.close();release?.();preflightRunning=false;}
+    } finally {flush();transport?.close();release?.();preflightRunning=false;}
   });
   register('start', async (input,event) => {
     requireIdle();
@@ -500,7 +525,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       let workerInput=chosen;
       if(publisherScript){
         runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
-          onProgress,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:()=>notifyVerificationFailure(vendor.profileName)});
+          onProgress,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
         workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
           template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
       }else{
@@ -557,12 +582,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   async function executeRemote(task,hooks){
     const state=await store.read(),auth=await vendorAuth({refresh:true});
     if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
-    let finish,started=false;
+    let finish,started=false,lastProgress={};
     if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:true});
     const finished=new Promise(resolve=>{finish=resolve;});
     const sender={isDestroyed:()=>!remoteSender||remoteSender.isDestroyed(),send:(channel,value)=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);
-      if(channel==='publisher:progress')hooks.onProgress(value);
+      if(channel==='publisher:progress'){lastProgress=value;hooks.onProgress(value);}
+      if(channel==='publisher:verification'){
+        const progress=verificationProgress(lastProgress,value?.state);
+        if(progress)hooks.onProgress(progress);
+      }
       if(channel==='publisher:finished')finish(value);
     }};
     try{

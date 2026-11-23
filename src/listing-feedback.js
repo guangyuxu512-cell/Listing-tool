@@ -9,7 +9,8 @@ export function classifyListingIssue(value){
   const message=clean(value)||'结果待确认';
   if(/尺码模板|运费模板/.test(message))return {kind:'shop',code:'shop_template',message};
   if(/售后服务|保修/.test(message))return {kind:'compatibility',code:'after_sale',message};
-  if(/缺少必填属性|类目属性需完善/.test(message))return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
+  if(/缺少必填属性|类目属性需完善|类目属性填写不完整\s*[，,]?\s*请补充/.test(message))
+    return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
   if(/主图|详情图|SKU图|规格图/.test(message))return {kind:'product',code:'images',message,tab:'images'};
   if(/缺少.*类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message))
     return {kind:'product',code:'category',message,tab:'base',fieldId:'category'};
@@ -19,6 +20,23 @@ export function classifyListingIssue(value){
 }
 
 const validVersion=value=>/^[a-f0-9]{64}$/.test(String(value||''));
+
+// A failed inspection can still be reported when both product reads completed.
+// Never attach a later or unrelated version to an earlier failure.
+export async function failedCheckReport({productId,groupId,message,detailCache,editCache}){
+  const [detailResult,editResult]=await Promise.allSettled([
+    detailCache.get(productId),editCache.get(productId)
+  ]);
+  const product=detailResult.status==='fulfilled'?detailResult.value?.product:null;
+  const snapshot=editResult.status==='fulfilled'?editResult.value:null;
+  const sameProduct=String(product?.product_id||'')===String(productId);
+  const sameGroup=sameProduct && String(product.group_id||'')===String(groupId);
+  const version=sameGroup && validVersion(snapshot?.version)?String(snapshot.version):'';
+  return {id:productId,title:sameProduct?String(product.title||''):'',version,
+    issues:[message],issueDetails:[classifyListingIssue(message)],
+    warnings:version?[]:['此商品的检查结果未写回商品库：无法确认商品版本或分组']};
+}
+
 function fromDetail(issue){
   const kind=['product','shop','compatibility','platform'].includes(issue?.kind)?issue.kind:'platform';
   const code=/^[a-z0-9_]{1,80}$/.test(String(issue?.code||''))?issue.code:'platform_result';

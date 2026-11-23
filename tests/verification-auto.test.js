@@ -34,6 +34,28 @@ test('滑块已通过但详情仍被拦截时不重复拖动',async()=>{
   assert.deepEqual(f.stats(),{attempts:1,reloads:1,alerts:1});
 });
 
+test('滑块通过但页面未自动请求时，刷新后主动核对原商品',async()=>{
+  const f=fixture({verdicts:[true],reloadResult:'none'});let confirmed=false,checks=0,unconfirmed=0;
+  const baseDone=f.options.isDone;
+  f.options.isDone=()=>confirmed||baseDone();
+  f.options.recheckOriginal=async()=>{checks++;confirmed=true;};
+  f.options.onUnconfirmed=async()=>{unconfirmed++;};
+  await autoVerificationFlow(f.options);
+  assert.deepEqual(f.stats(),{attempts:1,reloads:1,alerts:0});
+  assert.equal(checks,1);assert.equal(unconfirmed,0);
+});
+
+test('拖动后滑块消失时先刷新并核对原商品，不盲目重复拖动',async()=>{
+  const f=fixture({verdicts:[false],reloadResult:'none'});let confirmed=false,checks=0,visible=true;
+  const baseDone=f.options.isDone;
+  f.options.isDone=()=>confirmed||baseDone();
+  f.options.runAttempt=async()=>{visible=false;};
+  f.options.hasChallenge=async()=>visible;
+  f.options.recheckOriginal=async()=>{checks++;confirmed=true;};
+  await autoVerificationFlow(f.options);
+  assert.equal(checks,1);assert.equal(f.stats().reloads,1);assert.equal(f.stats().alerts,0);
+});
+
 test('组件异常不会无限等待，三次后刷新并核对',async()=>{
   const f=fixture();let attempts=0;
   f.options.runAttempt=async()=>{attempts++;throw Error('component failure')};

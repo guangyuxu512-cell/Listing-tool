@@ -54,6 +54,21 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
 });
 
+test('旧引擎和模板中的白底图被清空，主图保留并且写入和提交一致',async()=>{
+  const f=fixture(),originalEngine=f.runner.engine,originalUpsert=f.runner.api.upsert,originalSubmit=f.runner.api.submit;
+  f.prepared.saleType=1;f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.engine=async input=>{const payload=await originalEngine(input);payload.product.whiteGroundImage='https://example.test/main.jpg';
+    payload.product.pic='https://example.test/main.jpg';payload.upsertDouYinData.whiteGroundImage='https://example.test/main.jpg';
+    payload.upsertDouYinData.itemMainImage='https://example.test/main.jpg';return payload;};
+  let update,submitted;f.runner.api.upsert=async value=>{update=structuredClone(value);return originalUpsert(value);};
+  f.runner.api.submit=async value=>{submitted=structuredClone(value);return originalSubmit(value);};
+  const job=await f.runner.run(f.prepared);assert.equal(job.tasks[0].status,'success');
+  assert.equal(update.whiteGroundImage,'');assert.equal(submitted.product.whiteGroundImage,'');
+  assert.equal(submitted.upsertDouYinData.whiteGroundImage,'');
+  assert.equal(submitted.product.pic,'https://example.test/main.jpg');
+  assert.equal(submitted.upsertDouYinData.itemMainImage,'https://example.test/main.jpg');
+});
+
 test('新任务保存之前的成功记录，避免下一次重试丢失',async()=>{
   const f=fixture();f.prepared.completedTasks=[{shopId:'1',productId:'older',status:'success'}];
   const job=await f.runner.run(f.prepared);

@@ -252,7 +252,7 @@ publisher.onRemoteState(data=>{
   if(data.busy){stopRequested=false;setBusy(true);title('远程任务处理中…');}
   else{setBusy(false);title('远程任务已结束');}
 });
-publisher.onVerification(data=>{if(busy && !stopRequested)title(data.state==='resolved'?'验证完成，继续处理…':data.state==='automatic'?'正在自动验证…':'等待聚水潭安全验证，请在比特窗口完成');});
+publisher.onVerification(data=>{if(busy && !stopRequested)title(data.state==='resolved'?'验证完成，继续处理…':data.state==='cooldown'?'聚水潭限频，等待后自动继续…':data.state==='checking'?'正在检查安全验证…':data.state==='automatic'?'正在自动验证…':'等待聚水潭安全验证，请在比特窗口完成');});
 function finishResult(data,previous=false){
   setBusy(false);
   if(data.notification){$('feishuStatus').textContent=data.notification.message;if(!data.notification.sent)$('settings').open=true;}

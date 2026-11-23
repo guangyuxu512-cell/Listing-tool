@@ -40,6 +40,8 @@ function sessionError(message, code = "LIVE_CONTEXT") {
 
 async function fetchInPage(input) {
   if (location.origin !== "https://gyl.scm121.com") return {beforeRequest:"聚水潭页面已切换，请重新打开分销商品页"};
+  if (input.expectedDetailPath && location.pathname !== input.expectedDetailPath)
+    return {beforeRequest:"商品验证页已切换"};
   const gwfp = localStorage.getItem("gwfp") || "";
   if (!gwfp) return {beforeRequest:"聚水潭登录状态不可用，请在当前窗口登录"};
   const controller = new AbortController();
@@ -102,7 +104,17 @@ async function recoverVerification(session, verification, body, existingPage = n
   verification.confirmed = null;
   verification.waiting = (async () => {
     try {
-      const response = await waitForVerifiedDetail(session, body, {existingPage});
+      const response = await waitForVerifiedDetail(session, body, {existingPage,retryOriginal:async page=>{
+        const ids=detailIds(body);if(!ids)return null;
+        checkStopped(session);
+        const context=Object.create(session);context.cdp=page.cdp;
+        const token=await currentToken(context);
+        const input={path:DETAIL_PATH,method:'POST',token,version:session.env?.version||'',body,timeout:18000,
+          expectedDetailPath:'/channel/goodsDetailNew/'+encodeURIComponent(ids.spu)};
+        const result=await page.cdp.evaluate('('+fetchInPage.toString()+')('+JSON.stringify(input)+')',23000);
+        checkStopped(session);
+        return result;
+      }});
       await currentToken(session);
       checkStopped(session);
       if (verification.blocked) throw verificationRequired(verification.blocked);
@@ -141,17 +153,26 @@ async function detailContext(session, body, signal) {
     const context=Object.create(session);context.cdp=page.cdp;
     return {page,context};
   } catch(error) {
-    try{await page.close();}catch{}page.cdp.close();throw error;
+    // The page can be showing a challenge even when initialization fails.
+    // Preserve it until a product read has actually been confirmed.
+    page.cdp.close();throw error;
   }
 }
 
-async function discardDetailContext(session) {
-  const saved=session.productDetailContext;session.productDetailContext=null;
-  if(!saved)return;
-  try{await saved.page.close();}catch{}saved.page.cdp.close();
+// A challenge can be mounted just after the detail request returns. Only a
+// visible challenge enters the verification flow; a bare error is not proof.
+async function waitForSlider(session, page) {
+  const sleep=session.challengeDetectionSleep || (ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+  for(let i=0;i<9;i++){
+    checkStopped(session);
+    if(await sliderVisible(page.cdp))return true;
+    if(i<8)await sleep(250);
+  }
+  return false;
 }
 
-async function fetchFromSession(session, verification, target, method, options, isDetail) {
+async function fetchFromSession(session, verification, target, method, options, isDetail, existingPage=null,
+  onPageOwned=()=>{}, recoverySession=session) {
   if (verification.blocked) throw verificationRequired(verification.blocked);
   if (verification.waiting) await verification.waiting;
   if (isDetail) checkStopped(session);
@@ -177,7 +198,8 @@ async function fetchFromSession(session, verification, target, method, options, 
     verification.blocked ??= verificationRequired().message;
     return browserResponse(result);
   }
-  return recoverVerification(session, verification, options.body);
+  if(existingPage)onPageOwned();
+  return recoverVerification(recoverySession, verification, options.body,existingPage);
 }
 
 export async function liveBrowserFetch(session, url, options = {}) {
@@ -195,37 +217,63 @@ export async function liveBrowserFetch(session, url, options = {}) {
   // Permit one product-detail read at a time. Other products cannot inherit a
   // successful confirmation while the first product is waiting for the user.
   const sendDetail=async()=>{
-    let saved=session.productDetailContext,response;
-    if(saved){
-      try {response=await fetchFromSession(saved.context,verification,target,method,options,true);}
-      catch(error){
-        if(error?.code!=='LIVE_CONTEXT')throw error;
-        await discardDetailContext(session);saved=null;
-      }
-      if(saved)return response;
-    }
-    response=await send();
-    let data;try{data=await response.json();}catch{return response;}
-    if(data?.success===true || String(data?.code||'')!=='1020200')return response;
-    const candidate=await detailContext(session,options.body,options.signal);
-    if(!candidate)return response;
-    let ownedByVerification=false;
+    let saved=session.productDetailContext,stale=null,candidate=null,response;
+    let needsCurrentPage=false,verified=false,ownedByVerification=false;
+    const validDetail=data=>data?.success===true && data.data && typeof data.data==='object' && !Array.isArray(data.data);
     try {
-      const retried=await fetchFromSession(candidate.context,verification,target,method,options,true);
+      if(saved){
+        try {response=await fetchFromSession(saved.context,verification,target,method,options,true,null,()=>{},session);}
+        catch(error){
+          session.productDetailContext=null;stale=saved;saved=null;
+          if(error?.code!=='LIVE_CONTEXT')throw error;
+        }
+        if(saved){
+          let data;try{data=await response.clone().json();}catch{
+            session.productDetailContext=null;stale=saved;return response;
+          }
+          if(validDetail(data))return response;
+          // Do not close an unconfirmed page. If this is the specific error,
+          // retry using the current product, never the previous product page.
+          session.productDetailContext=null;stale=saved;
+          if(String(data?.code||'')!=='1020200')return response;
+          needsCurrentPage=true;
+        }
+      }
+      if(!needsCurrentPage){
+        response=await send();
+        let data;try{data=await response.clone().json();}catch{return response;}
+        if(String(data?.code||'')!=='1020200'){verified=!!validDetail(data);return response;}
+      }
+      candidate=await detailContext(session,options.body,options.signal);
+      if(!candidate)return response;
+      const retried=await fetchFromSession(candidate.context,verification,target,method,options,true,candidate.page,
+        ()=>{ownedByVerification=true;},session);
       let result;try{result=await retried.json();}catch{}
-      if(result?.success===true){session.productDetailContext=candidate;return retried;}
+      if(validDetail(result)){
+        // A verification flow already closed the page after matching the exact
+        // product. Do not cache that closed page as a reusable context.
+        if(!ownedByVerification){session.productDetailContext=candidate;candidate=null;}
+        verified=true;return retried;
+      }
       // Some accounts return 1020200 even while the detail page visibly asks
       // for a slider. Only a real challenge, not the code alone, starts it.
       if(String(result?.code)==='1020200' && typeof session.onVerification==='function' &&
-          await sliderVisible(candidate.page.cdp)) {
+          ((typeof session.runSliderAttempt==='function' && candidate.page.targetId) ||
+            await waitForSlider(session,candidate.page))) {
         checkStopped(session);
         ownedByVerification=true;
-        return await recoverVerification(session,verification,options.body,candidate.page);
+        const confirmed=await recoverVerification(session,verification,options.body,candidate.page);
+        verified=true;return confirmed;
       }
-      try{await candidate.page.close();}catch{}candidate.page.cdp.close();return retried;
-    } catch(error) {
-      if(!ownedByVerification){try{await candidate.page.close();}catch{}candidate.page.cdp.close();}
-      throw error;
+      return retried;
+    } finally {
+      // A failed or unconfirmed page stays open for inspection. Releasing the
+      // CDP connection does not close the browser tab.
+      if(candidate)candidate.page.cdp.close();
+      if(stale){
+        if(verified)try{await stale.page.close();}catch{}
+        stale.page.cdp.close();
+      }
     }
   };
   const result = (session.detailQueue ?? Promise.resolve()).then(sendDetail);

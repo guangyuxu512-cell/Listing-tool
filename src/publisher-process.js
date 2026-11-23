@@ -48,7 +48,7 @@ export class PublisherProcess {
         else if(message?.type==='verification')this.onVerification?.(message.state);
         else if(message?.type==='vendor-rate-limited')this.onRateLimited?.();
         else if(message?.type==='verification-failed'){
-          Promise.resolve().then(()=>this.onVerificationFailure?.()).catch(()=>{}).finally(()=>reply(message.id,true));
+          Promise.resolve().then(()=>this.onVerificationFailure?.(message.reason)).catch(()=>{}).finally(()=>reply(message.id,true));
         } else if(message?.type==='acquire-carrier'){
           const controller=new AbortController();this.pending.set(message.id,controller);
           Promise.resolve().then(()=>this.acquireCarrier(message.key,controller.signal)).then(release=>{

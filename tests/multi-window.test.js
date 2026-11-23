@@ -33,6 +33,7 @@ test('同一聚水潭公司下不同账号和店铺可独立运行',()=>{
 
 test('验证失败通知带对应比特窗口',()=>{
   assert.match(verificationFailureText('14 号 · 店甲'),/14 号 · 店甲[\s\S]*仍需要安全验证/);
+  assert.match(verificationFailureText('14 号 · 店甲','unconfirmed'),/尚未确认[\s\S]*保留页面/);
 });
 
 test('共用货源的写入排队，停止某个窗口可取消其等待', async () => {
