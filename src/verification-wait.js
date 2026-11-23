@@ -22,13 +22,13 @@ export function detailIds(body) {
 
 // Observe the read ordinarily made by the platform's product page while the
 // user completes verification in BitBrowser.
-export async function waitForVerifiedDetail(session, body) {
+export async function waitForVerifiedDetail(session, body, {existingPage = null} = {}) {
   const ids = detailIds(body);
   if (!ids) throw verificationRequired();
   let page, unsubscribe, timer, interval, autoTask;
   try {
     checkStopped(session);
-    page = await session.openVerificationPage();
+    page = existingPage || await session.openVerificationPage();
     checkStopped(session);
     const requests = new Map(), providerRequests=new Set();
     let settle,done=false,riskCount=0,latestVerdict={version:0,passed:null};
@@ -80,9 +80,11 @@ export async function waitForVerifiedDetail(session, body) {
     session.onVerification?.(typeof session.runSliderAttempt==='function'?'automatic':'waiting');
     timer = setTimeout(() => settle({error:'等待聚水潭安全验证超时，任务已暂停'}), session.verificationTimeoutMs ?? 180000);
     interval = setInterval(() => { if (session.isCancelled?.()) settle({}); }, 250);
-    const url = ORIGIN + '/channel/goodsDetailNew/' + encodeURIComponent(ids.spu) + '?' + new URLSearchParams({itemCoId:ids.co});
-    const navigation = await page.cdp.send('Page.navigate', {url}, 8000);
-    if (navigation?.errorText) throw verificationRequired('聚水潭验证页加载失败，任务已暂停');
+    if (!existingPage) {
+      const url = ORIGIN + '/channel/goodsDetailNew/' + encodeURIComponent(ids.spu) + '?' + new URLSearchParams({itemCoId:ids.co});
+      const navigation = await page.cdp.send('Page.navigate', {url}, 8000);
+      if (navigation?.errorText) throw verificationRequired('聚水潭验证页加载失败，任务已暂停');
+    }
     if(typeof session.runSliderAttempt==='function' && page.targetId){
       const isStopped=()=>!!session.isCancelled?.();
       autoTask=autoVerificationFlow({page,session,isDone:()=>done,isStopped,
