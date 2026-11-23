@@ -22,7 +22,7 @@ import {createVendorPacer} from './vendor-pacer.js';
 import {RemoteAgent} from './remote-agent.js';
 import {verificationProgress} from './remote-progress.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
-import {FeedbackOutbox,checkReports,publishReports,classifyListingIssue} from './listing-feedback.js';
+import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from './listing-feedback.js';
 import path from 'node:path';
 
 export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
@@ -346,7 +346,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           try{return await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
             propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
           catch(error){if(isVendorFatal(error))throw error;const message=safeMessage(error);
-            return {id:productId,title:'',issues:[message],issueDetails:[classifyListingIssue(message)]};}
+            return failedCheckReport({productId,groupId,message,detailCache,editCache});}
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
           if(report.issues.length)failed++;else passed++;progress(completed);
@@ -372,11 +372,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(new Set(targets.map(t=>String(t.shopId))).size!==targets.length)throw new Error('店铺重复');
     preflightRunning=true;preflightCancelled=false;
     prepared=null;
-    let transport, release;
+    let transport,release,cloud,auth,unsent=[];
     const verification={};
     const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
+    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent),event.sender);unsent=[];}};
     try {
-      const cloud=await cloudClient(),auth=await vendorAuth({refresh:true});
+      cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
@@ -461,9 +462,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         progress(0);
         const reports=await inspectProducts(target.productIds,async productId=>{
           try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;return {id:productId,title:'',issues:[safeMessage(error)]};}
+          catch(error){if(isVendorFatal(error))throw error;return failedCheckReport({productId,groupId:target.groupId,
+            message:safeMessage(error),detailCache,editCache});}
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           if(report.issues.length)failed++;else passed++;
+          unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
+          if(unsent.length>=25)flush();
           progress(completed);
         }});
         results.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports});
@@ -473,9 +477,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         completedTasks:completed,pendingLocks:locks,verification};
       // Internal lookup evidence is passed to the worker, not the renderer.
       const publicResults=results.map(result=>({...result,reports:result.reports.map(({sourceEvidence,...report})=>report)}));
-      queueFeedback(cloud,auth.accountKey,checkReports(publicResults),event.sender);
       return {planId:prepared.id,results:publicResults};
-    } finally {transport?.close();release?.();preflightRunning=false;}
+    } finally {flush();transport?.close();release?.();preflightRunning=false;}
   });
   register('start', async (input,event) => {
     requireIdle();
