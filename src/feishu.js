@@ -15,9 +15,10 @@ const statusText = {finished:'已完成', stopped:'已暂停', error:'异常结�
 const saleText = {0:'立即上架', 1:'放入草稿箱', 2:'放入仓库'};
 const pending = new Set(['uncertain', 'watching', 'submitting', 'upserting']);
 
-export function verificationFailureText(profileName) {
+export function verificationFailureText(profileName, reason='blocked') {
   return ['聚水潭抖音上架 · 安全验证未完成',shortName(profileName)||'比特窗口',
-    '刷新后仍需要安全验证，上架任务已暂停。'].join('\n');
+    reason==='unconfirmed'?'商品详情或验证状态尚未确认，已保留页面，任务已暂停。':
+      '刷新后仍需要安全验证，上架任务已暂停。'].join('\n');
 }
 
 function countTasks(tasks) {

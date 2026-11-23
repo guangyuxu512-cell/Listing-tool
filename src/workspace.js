@@ -20,6 +20,7 @@ import {journalRevision,retryBackupJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {RemoteAgent} from './remote-agent.js';
+import {verificationProgress} from './remote-progress.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {FeedbackOutbox,checkReports,publishReports,classifyListingIssue} from './listing-feedback.js';
 import path from 'node:path';
@@ -93,9 +94,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
   async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
     const state=await store.read(),id=state.vendor.profileId;
+    const wrap=fetcher=>vendorPacer.wrap(fetcher,{retryReads:typeof onVerification==='function',
+      isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
     const offline=()=>{
       if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
-      return {fetcher:vendorPacer.wrap(fetch),close:()=>{},live:false};
+      return {fetcher:wrap(fetch),close:()=>{},live:false};
     };
     if(!id)return offline();
     let ports;
@@ -109,19 +112,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     session.isCancelled=isCancelled;
     session.verification=verification;
     if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
-    session.onVerificationFailure=()=>notifyVerificationFailure(state.vendor.profileName);
-    return {fetcher:vendorPacer.wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
+    session.onVerificationFailure=reason=>notifyVerificationFailure(state.vendor.profileName,reason);
+    return {fetcher:wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
   }
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
   }
 
-  async function notifyVerificationFailure(name) {
+  async function notifyVerificationFailure(name,reason) {
     const settings=(await notificationStore.read()).feishu;
     if(!settings?.enabled)return;
     await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
-      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name)});
+      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name,reason)});
   }
 
   async function notifyCompletion(job, name) {
@@ -500,7 +503,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       let workerInput=chosen;
       if(publisherScript){
         runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
-          onProgress,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:()=>notifyVerificationFailure(vendor.profileName)});
+          onProgress,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
         workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
           template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
       }else{
@@ -557,12 +560,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   async function executeRemote(task,hooks){
     const state=await store.read(),auth=await vendorAuth({refresh:true});
     if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
-    let finish,started=false;
+    let finish,started=false,lastProgress={};
     if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:true});
     const finished=new Promise(resolve=>{finish=resolve;});
     const sender={isDestroyed:()=>!remoteSender||remoteSender.isDestroyed(),send:(channel,value)=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);
-      if(channel==='publisher:progress')hooks.onProgress(value);
+      if(channel==='publisher:progress'){lastProgress=value;hooks.onProgress(value);}
+      if(channel==='publisher:verification'){
+        const progress=verificationProgress(lastProgress,value?.state);
+        if(progress)hooks.onProgress(progress);
+      }
       if(channel==='publisher:finished')finish(value);
     }};
     try{

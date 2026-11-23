@@ -80,6 +80,62 @@ test('自动拖动后只用同一商品的成功响应继续，不重复验证',
   assert.deepEqual({attempts,reloads,closed,alerts},{attempts:1,reloads:0,closed:1,alerts:0});
 });
 
+test('平台验证通过但没有自动重发时，重新读取原商品成功才关闭页面',async()=>{
+  let listener,attempts=0,reloads=0,closed=0,alerts=0,checks=0;
+  const page={targetId:'c'.repeat(32),activate:async()=>{},close:async()=>{closed++;},cdp:{
+    onEvent:fn=>{listener=fn;return ()=>{};},close:()=>{},
+    evaluate:async expression=>expression.includes('b.click()')?'old-image':true,
+    send:async(method)=>{
+      if(method==='Page.reload')reloads++;
+      if(method==='Network.getResponseBody')return {body:JSON.stringify({Result:{VerifyResult:true}})};
+      return {};
+    }
+  }};
+  const session={openVerificationPage:async()=>page,onVerification:()=>{},verificationTimeoutMs:2000,verificationSleep:async()=>{},
+    onVerificationFailure:()=>{alerts++;},runSliderAttempt:async()=>{
+      const id='provider'+(++attempts),url='https://test-verify.captcha.example/';
+      listener({method:'Network.responseReceived',params:{requestId:id,response:{status:200,url}}});
+      listener({method:'Network.loadingFinished',params:{requestId:id}});
+      return {attempted:true};
+    }};
+  const result=await waitForVerifiedDetail(session,body,{retryOriginal:async current=>{
+    assert.equal(current,page);assert.equal(closed,0);checks++;
+    return {status:200,body:JSON.stringify({success:true,data:{skuCount:3}})};
+  }});
+  assert.equal(JSON.parse(result.body).data.skuCount,3);
+  assert.deepEqual({attempts,reloads,closed,alerts,checks},{attempts:1,reloads:1,closed:1,alerts:0,checks:1});
+});
+
+test('验证后重新读取仍失败时保留页面，不当成成功',async()=>{
+  let listener,closed=0,checks=0,alerts=0;
+  const page={targetId:'d'.repeat(32),activate:async()=>{},close:async()=>{closed++;},cdp:{
+    onEvent:fn=>{listener=fn;return ()=>{};},close:()=>{},
+    evaluate:async expression=>expression.includes('b.click()')?'old-image':true,
+    send:async method=>method==='Network.getResponseBody'?{body:JSON.stringify({Result:{VerifyResult:true}})}:{}
+  }};
+  const session={openVerificationPage:async()=>page,onVerification:()=>{},verificationTimeoutMs:2000,verificationSleep:async()=>{},
+    onVerificationFailure:()=>{alerts++;},runSliderAttempt:async()=>{
+      const url='https://test-verify.captcha.example/';
+      listener({method:'Network.responseReceived',params:{requestId:'v',response:{status:200,url}}});
+      listener({method:'Network.loadingFinished',params:{requestId:'v'}});return {attempted:true};
+    }};
+  await assert.rejects(waitForVerifiedDetail(session,body,{retryOriginal:async()=>{
+    checks++;return {status:200,body:JSON.stringify({success:false,code:'1020200'})};
+  }}),error=>error.code==='10209998');
+  assert.deepEqual({closed,checks,alerts},{closed:0,checks:1,alerts:1});
+});
+
+test('自动验证组件异常及时结束并保留页面，不再空等三分钟',async()=>{
+  let closed=0;const alerts=[];
+  const page={targetId:'e'.repeat(32),activate:async()=>{},close:async()=>{closed++;},cdp:{
+    onEvent:()=>()=>{},close:()=>{},evaluate:async()=>{throw Error('CDP error');},send:async()=>({})
+  }};
+  const session={openVerificationPage:async()=>page,onVerification:()=>{},verificationTimeoutMs:2000,
+    onVerificationFailure:reason=>alerts.push(reason),runSliderAttempt:async()=>({attempted:true})};
+  await assert.rejects(waitForVerifiedDetail(session,body),error=>error.code==='10209998'&&/自动验证过程异常/.test(error.message));
+  assert.equal(closed,0);assert.deepEqual(alerts,['unconfirmed']);
+});
+
 test('三次拖动失败后刷新，以实际商品请求结果决定是否通知',async()=>{
   for(const afterReload of ['success','blocked']){
     let listener,attempts=0,reloads=0,alerts=0;

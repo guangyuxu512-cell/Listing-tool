@@ -10,7 +10,7 @@ export function isVendorRateLimited(result) {
 }
 
 export function vendorRateLimitError() {
-  return Object.assign(new Error('聚水潭提示操作过于频繁，任务已暂停，请稍后重试'),{code:'VENDOR_PAUSE'});
+  return Object.assign(new Error('聚水潭提示操作过于频繁，任务已暂停，请稍后重试'),{code:'VENDOR_PAUSE',rateLimited:true});
 }
 
 export function checkVendorResult(result) {

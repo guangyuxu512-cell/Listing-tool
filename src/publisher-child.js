@@ -43,12 +43,13 @@ async function start(input){
     session.verification=prepared.verification;
     session.isCancelled=()=>stopped||!!runner?.stopRequested;
     session.onVerification=state=>send({type:'verification',state});
-    session.onVerificationFailure=()=>parentRequest('verification-failed');
+    session.onVerificationFailure=reason=>parentRequest('verification-failed',{reason});
     session.runSliderAttempt=page=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),{port:session.port,targetId:page.targetId});
     rawFetcher=session.fetch.bind(session);
   }
   const pacer=createVendorPacer({lastStartedAt:input.vendorLastStartedAt,onLimited:()=>send({type:'vendor-rate-limited'})});
-  const fetcher=pacer.wrap(rawFetcher);
+  const fetcher=pacer.wrap(rawFetcher,{retryReads:true,isCancelled:()=>stopped||!!runner?.stopRequested,
+    onCooldown:()=>send({type:'verification',state:'cooldown'})});
   if(stopped)throw stoppedError();
   const engine=async value=>applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType);
   runner=new PublisherRunner({cloud,api:new VendorApi(auth,fetcher),auth,template,engine,directory,fetcher,acquireCarrier,
