@@ -7,7 +7,7 @@ import {safeId} from './vendor-api.js';
 import {readProgress} from './progress.js';
 import {carrierKey} from './pending.js';
 import {mergePlatformAttributes} from './source-data.js';
-import {prepareProductImages} from './product-images.js';
+import {prepareProductImages,clearWhiteGroundImage} from './product-images.js';
 import {mediaCache,prepareProductMedia} from './product-media.js';
 import {applySizeTemplate} from './size-template.js';
 import {validSaleType} from './sale-mode.js';
@@ -66,6 +66,8 @@ export function validatePayload(payload,{shopId,freightId,carrier,category,snaps
   const param=payload?.shopShelvesParams?.[0],item=param?.itemParam?.[0],u=payload?.upsertDouYinData;
   if(!validSaleType(saleType)||payload?.saleType!==saleType||u?.saleType!==saleType)throw new Error('商品上架方式检查未通过');
   if(payload?.mainVideo || u?.mainVideo)throw new Error('商品包含未核实的视频素材');
+  if(text(payload?.product?.whiteGroundImage)||text(u?.whiteGroundImage)||text(payload?.whiteGroundImage))
+    throw new Error('白底图未清空，已停止提交');
   if(String(param?.shopId)!==shopId||String(param?.costTemplateId)!==freightId||
       String(item?.itemSpuId)!==carrier.spu||String(payload?.coId)!==carrier.co ||
       String(payload?.shopReleaseInfo?.shopId)!==shopId || String(payload?.shopReleaseInfo?.itemSpuId)!==carrier.spu ||
@@ -220,8 +222,8 @@ export class PublisherRunner {
       this.api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
     ]);
     detail=adaptAttributes(detail,properties);
-    const payload=await this.engine({template:this.template,detail,snapshot,category,properties,store,freight,brand,carrier,
-      forecast,supplierSkus,requiresSupplier,saleType});
+    const payload=clearWhiteGroundImage(await this.engine({template:this.template,detail,snapshot,category,properties,store,freight,brand,carrier,
+      forecast,supplierSkus,requiresSupplier,saleType}));
     applySizeTemplate(payload,report.sizeTemplate);
     validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
     const original=clone(sourceBase);

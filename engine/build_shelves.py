@@ -645,8 +645,9 @@ def main():
     p["description"] = desc_join
     # product.pic 按主图列表解析，单张会被判"最少3张"，必须给整串
     p["pic"] = main_join
-    p["whiteGroundImage"] = images[0]
-    u["whiteGroundImage"] = images[0]
+    # 商品库未提供独立白底图；不能用主图或模板素材冒充。
+    p["whiteGroundImage"] = ""
+    u["whiteGroundImage"] = ""
     # 长图/视频留空，避免混入模板里的原商品素材
     p["longImageThreeFour"] = ""
     u["longImageThreeFour"] = ""   # 同上，避免混入模板素材

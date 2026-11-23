@@ -34,3 +34,12 @@ export function prepareProductImages(detail) {
   const images = Array.isArray(detail?.images) ? detail.images : [];
   return {...detail, images:[...selectMainImages(images), ...images.filter(item => item?.image_type !== 'main')]};
 }
+
+// The library has no dedicated white-background image; never inherit one from
+// a source template or substitute the first main image.
+export function clearWhiteGroundImage(payload) {
+  if(payload?.product && typeof payload.product==='object')payload.product.whiteGroundImage='';
+  if(payload?.upsertDouYinData && typeof payload.upsertDouYinData==='object')payload.upsertDouYinData.whiteGroundImage='';
+  if(payload && Object.hasOwn(payload,'whiteGroundImage'))payload.whiteGroundImage='';
+  return payload;
+}
