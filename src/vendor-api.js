@@ -1,5 +1,7 @@
 import {authHeaders} from './shops.js';
 import {isVendorFatal,isVendorRateLimited,vendorRateLimitError} from './vendor-fatal.js';
+import {safeId} from './identifiers.js';
+export {safeId} from './identifiers.js';
 
 const READ_PATHS=new Set(['/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList','/api/goods/goods/queryGoodsDetail',
   '/api/goods/goChannelGoodsDouyin/queryPlatformData','/api/goods/goods/goGoodsDouyin/queryBaseData',
@@ -12,10 +14,6 @@ const WRITE_PATHS=new Set(['/api/goods/goChannelGoodsDouyin/upsertPlatformData',
   '/api/goods/supplier/shelves/singleShelvesDouDian']);
 const IMAGE_PATHS=new Set(['/api/goods/oss/imageToOss','/api/goods/oss/imageResize']);
 
-export const safeId=(value,label='商品 ID')=>{
-  if(typeof value==='number' && !Number.isSafeInteger(value))throw new Error(label+'精度不完整');
-  const id=String(value??'').trim();if(!id||/[\r\n]/.test(id)||id.length>200)throw new Error(label+'无效');return id;
-};
 export class VendorApi {
   constructor(auth,fetcher=fetch){this.headers=authHeaders(auth);this.fetcher=fetcher;}
   async request(path,{method='GET',query,body,write=false,image=false,signal}={}){

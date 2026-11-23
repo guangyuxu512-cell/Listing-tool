@@ -1,10 +1,17 @@
 {
   "name": "jushuitan-douyin-publisher",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "private": true,
   "type": "module",
   "main": "dist/main.cjs",
   "description": "聚水潭抖音上架工具",
-  "scripts": {"test": "node --test tests"},
-  "devDependencies": {"bitbrowser": "1.0.2", "esbuild": "0.25.12", "ws": "8.22.0"}
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "node --test tests"
+  },
+  "devDependencies": {
+    "bitbrowser": "1.0.2",
+    "esbuild": "0.25.12",
+    "ws": "8.22.0"
+  }
 }

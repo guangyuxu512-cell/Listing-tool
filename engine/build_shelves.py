@@ -678,7 +678,8 @@ def main():
     # --- 容器绑定（切容器时必须同步，否则会发到模板里的老容器上）---
     bind_container(b, SPU_ID, ITEM_CO_ID)
 
-    json.dump(b, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with open(OUT, "w", encoding="utf-8") as output:
+        json.dump(b, output, ensure_ascii=False, indent=1)
     print("\n已生成", OUT)
     print("  标题:", title)
     print("  类目:", cate_chain)

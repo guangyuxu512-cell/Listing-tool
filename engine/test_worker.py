@@ -1,9 +1,12 @@
 import json
+import copy
+import hashlib
 import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 class PayloadTest(unittest.TestCase):
@@ -101,7 +104,7 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(value['value'],[])
         self.assertEqual(value['options'],[])
 
-    def test_multi_dimension_sku_combinations_preserve_names_and_prices(self):
+    def use_multiple_dimensions(self):
         self.data['snapshot']['specGroups']=[
             {'name':'颜色','values':[{'id':'r','name':'红','url':''},{'id':'b','name':'蓝','url':''}]},
             {'name':'尺码','values':[{'id':'s','name':'S','url':''},{'id':'m','name':'M','url':''},{'id':'l','name':'L','url':''}]}]
@@ -109,12 +112,56 @@ class PayloadTest(unittest.TestCase):
             'merchantCode':'编号'+str(i),'enabled':True} for i,(color,size) in enumerate(
                 [('b','m'),('r','l'),('r','s'),('b','s'),('r','m'),('b','l')])]
         self.data['requiresSupplier']=False
+
+    def test_multi_dimension_sku_combinations_preserve_names_and_prices(self):
+        self.use_multiple_dimensions()
         code,result=self.run_worker()
         self.assertEqual(code,0,result)
         rows=result['payload']['upsertDouYinData']['skuInfo']['goodsSkuDetail']
         self.assertEqual([(row['itemNo'],[x['v'] for x in row['skus']],row['price']) for row in rows],
             [('编号0',['蓝','M'],10.0),('编号1',['红','L'],11.0),('编号2',['红','S'],12.0),
              ('编号3',['蓝','S'],13.0),('编号4',['红','M'],14.0),('编号5',['蓝','L'],15.0)])
+
+    def test_payload_matches_previous_released_converter(self):
+        # Captured from the 0.3.13 converter with these synthetic fixtures.
+        expected={'supplier':'cae619cd6032167f6f89837aac7297276cc95b9acac1e408bd21d1b52777f163',
+                  'multiple-specs':'94bd3383ecc4ad9a5f55ddd2830c5c7786fe90a3f054c9212ce69d7e1b4e926e',
+                  'optional-attribute':'e6904d65640d87de07b795a3736d1bf92e506613bdf04a5647fe9fbd623ba1b9'}
+        for name in expected:
+            with self.subTest(name=name):
+                self.setUp()
+                if name=='multiple-specs':self.use_multiple_dimensions()
+                if name=='optional-attribute':
+                    self.data['detail']['sourceAttributes'].append({'id':'20','name':'商品尺寸','values':['长25cm×宽19cm']})
+                    self.data['properties'].append({'property_id':20,'property_name':'商品尺寸','type':'measure','required':False,'options':[],
+                        'measure_templates':[{'value_modules':[{'values':[]},{'units':[{'unit_name':'cm','unit_id':'39'}]}]}]})
+                code,result=self.run_worker();self.assertEqual(code,0,result)
+                encoded=json.dumps(result['payload'],sort_keys=True,ensure_ascii=False,separators=(',',':')).encode('utf8')
+                self.assertEqual(hashlib.sha256(encoded).hexdigest(),expected[name])
+
+    def test_repeated_conversions_do_not_leak_previous_shop_or_arguments(self):
+        import build_shelves as legacy
+        import worker
+        original_argv=sys.argv
+        original_loader=legacy.load
+        first=copy.deepcopy(self.data)
+        second=copy.deepcopy(self.data)
+        second['store']['shopId']='100'
+        second['store']['shopName']='另一家店'
+        second['snapshot']['skus'][0]['merchantCode']='另一货号'
+        second['supplierSkus']['另一货号']=second['supplierSkus'].pop('中文-红')
+        first_payload=worker.build(first)
+        second_payload=worker.build(second)
+        self.assertEqual(first_payload['shopReleaseInfo']['shopId'],'99')
+        self.assertEqual(second_payload['shopReleaseInfo']['shopId'],'100')
+        self.assertEqual(second_payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['itemNo'],'另一货号')
+        self.assertIs(sys.argv,original_argv)
+        self.assertIs(legacy.load,original_loader)
+        with patch.object(legacy,'main',side_effect=RuntimeError('模拟转换失败')):
+            with self.assertRaisesRegex(RuntimeError,'模拟转换失败'):worker.build(first)
+        self.assertIs(sys.argv,original_argv)
+        self.assertIs(legacy.load,original_loader)
+        self.assertEqual(worker.build(first)['shopReleaseInfo']['shopId'],'99')
 
 
 if __name__ == '__main__':

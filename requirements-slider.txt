@@ -1,0 +1,4 @@
+-r requirements-engine.txt
+DrissionPage==3.2.35
+numpy==2.4.6
+Pillow==11.3.0

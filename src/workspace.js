@@ -1,12 +1,13 @@
 import fs from 'node:fs';
-import {randomUUID,createHash} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {VendorSession} from './vendor.js';
 import {createVendorAuth} from './vendor-auth.js';
+import {createVendorFetcher} from './vendor-transport.js';
 import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
-import {inspectProduct} from './preflight.js';
 import {inspectProducts} from './preflight-run.js';
+import {ListingInspector} from './listing-inspector.js';
 import {validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
@@ -15,20 +16,18 @@ import {recoverPrevious} from './recovery.js';
 import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
-import {verificationRequired} from './verification-wait.js';
 import {journalRevision,retryBackupJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {RemoteAgent} from './remote-agent.js';
 import {verificationProgress} from './remote-progress.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
-import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from './listing-feedback.js';
-import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
+import {checkReports,publishReports} from './listing-feedback.js';
+import {FeedbackDelivery} from './feedback-delivery.js';
+import {safeMessage} from './safe-message.js';
 import path from 'node:path';
 
-export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
-  .replace(/pdc_[A-Za-z0-9_-]+/g, '[已隐藏]').replace(/Bearer\s+\S+/gi, '[已隐藏]')
-  .replace(/https:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\/\S+/g, '[已隐藏]').slice(0, 180);
+export {safeMessage} from './safe-message.js';
 
 function profileName(window) {
   return (window.seq != null ? window.seq + ' 号' : '比特窗口') + (window.name ? ' · ' + window.name : '');
@@ -40,7 +39,6 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   let runner=null;
   let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false;
   let remoteAgent=null,remoteSender=null;
-  let feedbackTail=Promise.resolve(),feedbackRetryTimer=null;
   const vendorPacer=createVendorPacer();
   const handlers = new Map();
   const register = (name, fn) => { handlers.set(name, fn); };
@@ -70,63 +68,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
-  async function platformHistory(cloud,ids){
-    try{return {rows:await readPlatformHistory(cloud,ids,{cancelled:()=>preflightCancelled}),unavailable:false};}
-    catch(error){if(error?.code==='STOPPED')throw error;return {rows:[],unavailable:true};}
-  }
-  function includePlatformHistory(report,history,shopId,groupId,propertyCache){
-    const leaf=report.category?.at(-1)?.id;
-    const properties=leaf?(propertyCache.get(String(shopId)+'|'+String(leaf))||[]):[];
-    applyPlatformHistory(report,history.rows,{shopId,groupId,properties});
-    if(history.unavailable){report.warnings ||= [];report.warnings.push('上次平台缺项暂时无法核对');}
-    return report;
-  }
-  function queueFeedback(cloud,accountKey,reports,sender){
-    if(!accountKey)return;
-    let outbox;
-    try{
-      const key=createHash('sha256').update(cloud.base).digest('hex').slice(0,16);
-      outbox=new FeedbackOutbox(path.join(directoryFor(accountKey),'feedback-'+key));outbox.enqueue(reports);
-      if(!outbox.read().length)return;
-    }
-    catch(error){if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈保存失败'});return;}
-    feedbackTail=feedbackTail.catch(()=>{}).then(()=>outbox.flush(cloud)).then(result=>{
-      clearTimeout(feedbackRetryTimer);feedbackRetryTimer=null;
-      const message=result.cacheUnsupported?'商品库版本不支持复用检查结果':result.clockAdjusted?'电脑时间异常，请校准后重新检查':result.unavailable?'部分商品无权访问或已不存在':
-        result.stale?'部分商品已变化，请重新检查':'';
-      if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:false,attention:!!message,message});
-    }).catch(()=>{
-      if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈待同步'});
-      clearTimeout(feedbackRetryTimer);
-      feedbackRetryTimer=setTimeout(async()=>{try{const next=await cloudClient();
-        if(next.base===cloud.base)queueFeedback(next,accountKey,[],sender);}catch{}},60000);
-      feedbackRetryTimer.unref?.();
-    });
-  }
+  const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient});
+  const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
-  async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
-    const state=await store.read(),id=state.vendor.profileId;
-    const wrap=fetcher=>vendorPacer.wrap(fetcher,{retryReads:typeof onVerification==='function',
-      isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
-    const offline=()=>{
-      if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
-      return {fetcher:wrap(fetch),close:()=>{},live:false};
-    };
-    if(!id)return offline();
-    let ports;
-    try{ports=await (await bitService()).ports();}catch{return offline();}
-    if(!ports[id])return offline();
-    const session=await VendorSession.open(ports[id]);
-    if(auth.accountKey && session.account.key!==auth.accountKey){
-      session.close();throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
-    }
-    session.onVerification=onVerification;
-    session.isCancelled=isCancelled;
-    session.verification=verification;
-    if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
-    session.onVerificationFailure=reason=>notifyVerificationFailure(state.vendor.profileName,reason);
-    return {fetcher:wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
-  }
+  const vendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure});
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -321,12 +266,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
         onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,[shops,groups]=await Promise.all([listShops(auth,fetcher),cloud.groups()]);
-      const pools=new Map(),categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),
-        detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
-      const sourceVendor=new VendorApi(auth,fetcher);
-      const cachedCloud={categoryTree:(...args)=>cloud.categoryTree(...args),
-        detail:id=>{if(!detailCache.has(id))detailCache.set(id,cloud.detail(id));return detailCache.get(id);},
-        edit:id=>{if(!editCache.has(id))editCache.set(id,cloud.edit(id));return editCache.get(id);}};
+      const pools=new Map();
+      const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
+        cancelled:()=>preflightCancelled});
       for(const target of targets){
         if(preflightCancelled)throw new Error('已停止');
         const shop=shops.find(s=>s.enabled&&s.id===String(target.shopId)),groupId=String(target.groupId);
@@ -347,20 +289,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
           pools.set(groupId,pool);
         }
-        const previousPlatform=await platformHistory(cloud,pool);
+        const previousPlatform=await inspector.loadHistory(pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
         let passed=0,failed=0;
         const progress=completed=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:shop.id,shopName:shop.name,completed,total:pool.length,success:passed,failed});};
         progress(0);
-        await inspectProducts(pool,async productId=>{
-          let report;
-          try{report=await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
-            propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;const message=safeMessage(error);
-            report=await failedCheckReport({productId,groupId,message,detailCache,editCache});}
-          return includePlatformHistory(report,previousPlatform,shop.id,groupId,propertyCache);
-        },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
+        await inspectProducts(pool,productId=>inspector.checkFresh({shop,groupId},productId,{past:previousPlatform,notify:false}),
+          {cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
           if(report.issues.length)failed++;else passed++;progress(completed);
           if(unsent.length>=25)flush();
@@ -421,30 +357,20 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           completedTasks:completed,pendingLocks:locks,verification};
         return {planId:prepared.id,results};
       }
-      const categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
-      const sourceVendor=new VendorApi(auth,fetcher);
-      const cachedCloud={
-        categoryTree:(...args)=>cloud.categoryTree(...args),
-        detail:id=>{if(!detailCache.has(id))detailCache.set(id,cloud.detail(id));return detailCache.get(id);},
-        edit:id=>{if(!editCache.has(id))editCache.set(id,cloud.edit(id));return editCache.get(id);}
-      };
+      const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
+        cancelled:()=>preflightCancelled});
       const results=[];
       for(const target of plan){
         ensureRunning();
-        const previousPlatform=await platformHistory(cloud,target.productIds);
+        const previousPlatform=await inspector.loadHistory(target.productIds);
         ensureRunning();
         let passed=0,failed=0;
         const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
           success:passed,failed});};
         progress(0);
-        const reports=await inspectProducts(target.productIds,async productId=>{
-          let report;
-          try {report=await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;report=await failedCheckReport({productId,groupId:target.groupId,
-            message:safeMessage(error),detailCache,editCache});}
-          return includePlatformHistory(report,previousPlatform,target.shop.id,target.groupId,propertyCache);
-        },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
+        const reports=await inspectProducts(target.productIds,productId=>inspector.checkFresh(target,productId,{past:previousPlatform,notify:false}),
+          {cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           if(report.issues.length)failed++;else passed++;
           unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
           if(unsent.length>=25)flush();

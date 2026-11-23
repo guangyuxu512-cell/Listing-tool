@@ -10,7 +10,7 @@ import {PublishingCoordinator} from '../src/coordinator.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 
 const require=createRequire(import.meta.url);
-const depsRoot=process.env.JST_DEPS_ROOT || (fs.existsSync(path.join(process.cwd(),'node_modules','esbuild'))?process.cwd():'D:/店群自动化软件');
+const depsRoot=process.env.JST_DEPS_ROOT || process.cwd();
 const dependencies=createRequire(path.join(depsRoot,'package.json'));
 const group='12345678-1234-1234-1234-123456789012',product='jushuitan:10000001',profile='a'.repeat(32);
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
