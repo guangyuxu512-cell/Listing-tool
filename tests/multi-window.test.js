@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHmac} from 'node:crypto';
 import {PublishingCoordinator} from '../src/coordinator.js';
-import {accountJournal, carrierPendingElsewhere, JOB_FILENAME} from '../src/account-journal.js';
+import {accountJournal, carrierPendingElsewhere, retryBackupJobs, JOB_FILENAME} from '../src/account-journal.js';
 import {completionText, verificationFailureText, sendFeishuNotice, validFeishuWebhook} from '../src/feishu.js';
 
 test('不同账号和店铺可并发，同账号、店铺和比特配置只能有一个任务', () => {
@@ -33,6 +33,7 @@ test('同一聚水潭公司下不同账号和店铺可独立运行',()=>{
 
 test('验证失败通知带对应比特窗口',()=>{
   assert.match(verificationFailureText('14 号 · 店甲'),/14 号 · 店甲[\s\S]*仍需要安全验证/);
+  assert.match(verificationFailureText('14 号 · 店甲','unconfirmed'),/尚未确认[\s\S]*保留页面/);
 });
 
 test('共用货源的写入排队，停止某个窗口可取消其等待', async () => {
@@ -70,6 +71,21 @@ test('迁移旧记录时按账号复制，另一个账号的待确认货源会�
   assert.equal(carrierPendingElsewhere(dir,owner,key),true);
   fs.writeFileSync(path.join(accountB,JOB_FILENAME),JSON.stringify({...read(accountB),pendingTasks:[]}));
   assert.equal(carrierPendingElsewhere(dir,owner,key),false);
+});
+
+test('只导入明确属于当前账号的已备份重试记录',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'jst-backup-test-'));
+  const owner='a'.repeat(64),other='b'.repeat(64);
+  const account=path.join(dir,'account-jobs',owner),backups=path.join(dir,'backups');
+  fs.mkdirSync(account,{recursive:true});fs.mkdirSync(backups,{recursive:true});
+  fs.writeFileSync(path.join(backups,'publisher-job-before-retry-20261120-160000.json'),JSON.stringify({
+    accountKey:owner,tasks:[{shopId:'1',productId:'kept',status:'success'}]}));
+  fs.writeFileSync(path.join(backups,'publisher-job-before-retry-20261120-170000.json'),JSON.stringify({
+    accountKey:other,tasks:[{shopId:'1',productId:'not-owned',status:'success'}]}));
+  fs.writeFileSync(path.join(backups,'unrelated.json'),'not a job');
+  const jobs=retryBackupJobs(account,owner);
+  assert.equal(jobs.length,1);assert.equal(jobs[0].tasks[0].productId,'kept');
+  assert.deepEqual(retryBackupJobs(account,other),[]);
 });
 
 test('飞书通知只带本批次的汇总，签名和发送失败可在本地验证', async () => {

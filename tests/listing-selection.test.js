@@ -1,0 +1,34 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {selectListingPlan,validateListingTargets} from '../src/listing-selection.js';
+
+const groupId='12345678-1234-1234-1234-123456789012';
+const targets=[{shopId:'101',groupId,freightId:'201'},{shopId:'102',groupId,freightId:'202'}];
+const shops=[{id:'101',name:'一店',enabled:true},{id:'102',name:'二店',enabled:true}];
+const ids=['manual:12345678','manual:23456789','manual:34567890'];
+const freight=async shopId=>({items:[{id:shopId==='101'?'201':'202'}]});
+
+test('各店独立排除已成功和未确认商品，共用同一分组的读取结果',async()=>{
+  let reads=0;
+  const cloud={groups:async()=>[{id:groupId}],products:async()=>{reads++;return {items:ids.map(id=>({id})),total:ids.length};}};
+  const plan=await selectListingPlan({targets,shops,cloud,readFreight:freight,
+    completed:[{shopId:'101',productId:ids[0],status:'success'}],
+    relatedPending:[{shopId:'102',productId:ids[1]}],allowRepeat:false});
+  assert.equal(reads,1);
+  assert.deepEqual(new Set(plan[0].productIds),new Set([ids[1],ids[2]]));
+  assert.deepEqual(new Set(plan[1].productIds),new Set([ids[0],ids[2]]));
+});
+
+test('分组分页内容改变时停止，避免上架错品',async()=>{
+  const cloud={groups:async()=>[{id:groupId}],products:async({offset})=>offset===0?
+    {items:ids.slice(0,2).map(id=>({id})),total:3}:{items:[{id:ids[2]}],total:4}};
+  await assert.rejects(selectListingPlan({targets:targets.slice(0,1),shops,cloud,readFreight:freight,
+    completed:[],relatedPending:[]}),/分组内容发生变化/);
+});
+
+test('不能选择重复店铺或其他账号的店铺',async()=>{
+  assert.throws(()=>validateListingTargets([targets[0],targets[0]],{freight:true}),/店铺重复/);
+  const cloud={groups:async()=>[{id:groupId}]};
+  await assert.rejects(selectListingPlan({targets:[{...targets[0],shopId:'999'}],shops,cloud,
+    readFreight:freight,completed:[],relatedPending:[]}),/不在当前聚水潭账号/);
+});

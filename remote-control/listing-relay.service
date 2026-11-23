@@ -1,0 +1,24 @@
+[Unit]
+Description=Independent listing task relay
+After=network-online.target
+
+[Service]
+Type=simple
+User=listing-relay
+Group=listing-relay
+WorkingDirectory=/opt/listing-relay
+EnvironmentFile=/etc/listing-relay/relay.env
+Environment=LISTING_DB=/var/lib/listing-relay/listing.sqlite3
+Environment=LISTING_PORT=18328
+Environment=LISTING_PUBLIC_ORIGIN=https://pdc.mysiyuai.top
+ExecStart=/usr/bin/python3 /opt/listing-relay/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/listing-relay
+
+[Install]
+WantedBy=multi-user.target

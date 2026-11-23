@@ -1,5 +1,6 @@
 import {createHash} from "node:crypto";
-import {DETAIL_PATH, checkStopped, verificationRequired, waitForVerifiedDetail} from './verification-wait.js';
+import {DETAIL_PATH, detailIds, checkStopped, verificationRequired, waitForVerifiedDetail} from './verification-wait.js';
+import {sliderVisible} from './verification-auto.js';
 
 // Only the endpoints used by this app may be sent through the signed-in page.
 const LIVE_GET_PATHS = new Set([
@@ -39,6 +40,8 @@ function sessionError(message, code = "LIVE_CONTEXT") {
 
 async function fetchInPage(input) {
   if (location.origin !== "https://gyl.scm121.com") return {beforeRequest:"聚水潭页面已切换，请重新打开分销商品页"};
+  if (input.expectedDetailPath && location.pathname !== input.expectedDetailPath)
+    return {beforeRequest:"商品验证页已切换"};
   const gwfp = localStorage.getItem("gwfp") || "";
   if (!gwfp) return {beforeRequest:"聚水潭登录状态不可用，请在当前窗口登录"};
   const controller = new AbortController();
@@ -81,7 +84,8 @@ async function currentToken(session) {
 }
 
 function browserResponse({status,body}) {
-  return {ok:status >= 200 && status < 300, status, json:async () => JSON.parse(body)};
+  return {ok:status >= 200 && status < 300, status, json:async () => JSON.parse(body),
+    clone:()=>browserResponse({status,body})};
 }
 
 function needsVerification(body) {
@@ -90,7 +94,85 @@ function needsVerification(body) {
   catch { return false; }
 }
 
-async function fetchFromSession(session, verification, target, method, options, isDetail) {
+async function recoverVerification(session, verification, body, existingPage = null) {
+  if (verification.blocked) throw verificationRequired(verification.blocked);
+  if (verification.used && !verification.confirmed) {
+    verification.blocked = '聚水潭再次要求安全验证，任务已暂停。请在比特打开商品详情，完成验证后重试';
+    throw verificationRequired(verification.blocked);
+  }
+  verification.used = true;
+  verification.confirmed = null;
+  verification.waiting = (async () => {
+    try {
+      const response = await waitForVerifiedDetail(session, body, {existingPage,retryOriginal:async page=>{
+        const ids=detailIds(body);if(!ids)return null;
+        checkStopped(session);
+        const context=Object.create(session);context.cdp=page.cdp;
+        const token=await currentToken(context);
+        const input={path:DETAIL_PATH,method:'POST',token,version:session.env?.version||'',body,timeout:18000,
+          expectedDetailPath:'/channel/goodsDetailNew/'+encodeURIComponent(ids.spu)};
+        const result=await page.cdp.evaluate('('+fetchInPage.toString()+')('+JSON.stringify(input)+')',23000);
+        checkStopped(session);
+        return result;
+      }});
+      await currentToken(session);
+      checkStopped(session);
+      if (verification.blocked) throw verificationRequired(verification.blocked);
+      verification.confirmed = {request:body, response, expiresAt:Date.now() + 60000};
+      session.onVerification('resolved');
+      return browserResponse(response);
+    } catch (error) {
+      if (error.code !== 'STOPPED') verification.blocked ??= error.message;
+      throw error;
+    }
+  })();
+  try { return await verification.waiting; }
+  finally { verification.waiting = null; }
+}
+
+async function detailContext(session, body, signal) {
+  const ids=detailIds(body);
+  if(!ids || typeof session.openVerificationPage!=='function')return null;
+  checkStopped(session);
+  const page=await session.openVerificationPage();
+  try {
+    const url='https://gyl.scm121.com/channel/goodsDetailNew/'+encodeURIComponent(ids.spu)+'?'+new URLSearchParams({itemCoId:ids.co});
+    const navigation=await page.cdp.send('Page.navigate',{url},8000);
+    if(navigation?.errorText)throw sessionError('聚水潭商品详情页打开失败');
+    const sleep=session.detailContextSleep || (ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+    // Let the first-party page initialize its own session before sending the
+    // exact same read from that page. No verification is operated here.
+    for(let i=0;i<10;i++){
+      checkStopped(session);
+      if(signal?.aborted)throw sessionError('请求已取消','STOPPED');
+      await sleep(500);
+    }
+    const ready=await page.cdp.evaluate("({origin:location.origin,path:location.pathname,ready:document.readyState,gwfp:!!localStorage.getItem('gwfp')})");
+    if(ready?.origin!=='https://gyl.scm121.com'||ready.path!=='/channel/goodsDetailNew/'+ids.spu||!ready.gwfp)
+      throw sessionError('聚水潭商品详情页尚未准备好');
+    const context=Object.create(session);context.cdp=page.cdp;
+    return {page,context};
+  } catch(error) {
+    // The page can be showing a challenge even when initialization fails.
+    // Preserve it until a product read has actually been confirmed.
+    page.cdp.close();throw error;
+  }
+}
+
+// A challenge can be mounted just after the detail request returns. Only a
+// visible challenge enters the verification flow; a bare error is not proof.
+async function waitForSlider(session, page) {
+  const sleep=session.challengeDetectionSleep || (ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+  for(let i=0;i<9;i++){
+    checkStopped(session);
+    if(await sliderVisible(page.cdp))return true;
+    if(i<8)await sleep(250);
+  }
+  return false;
+}
+
+async function fetchFromSession(session, verification, target, method, options, isDetail, existingPage=null,
+  onPageOwned=()=>{}, recoverySession=session) {
   if (verification.blocked) throw verificationRequired(verification.blocked);
   if (verification.waiting) await verification.waiting;
   if (isDetail) checkStopped(session);
@@ -116,32 +198,8 @@ async function fetchFromSession(session, verification, target, method, options, 
     verification.blocked ??= verificationRequired().message;
     return browserResponse(result);
   }
-  if (verification.blocked) throw verificationRequired(verification.blocked);
-  // A previous product that was actually read successfully does not prevent a
-  // later product from handling a new challenge. A failed cycle stays blocked.
-  if (verification.used && !verification.confirmed) {
-    verification.blocked = '聚水潭再次要求安全验证，任务已暂停。请在比特打开商品详情，完成验证后重试';
-    throw verificationRequired(verification.blocked);
-  }
-  verification.used = true;
-  verification.confirmed = null;
-  verification.waiting = (async () => {
-    try {
-      const response = await waitForVerifiedDetail(session, options.body);
-      await currentToken(session);
-      checkStopped(session);
-      if (verification.blocked) throw verificationRequired(verification.blocked);
-      // Preflight and publishing share a short-lived read for this exact product.
-      verification.confirmed = {request:options.body, response, expiresAt:Date.now() + 60000};
-      session.onVerification('resolved');
-      return browserResponse(response);
-    } catch (error) {
-      if (error.code !== 'STOPPED') verification.blocked ??= error.message;
-      throw error;
-    }
-  })();
-  try { return await verification.waiting; }
-  finally { verification.waiting = null; }
+  if(existingPage)onPageOwned();
+  return recoverVerification(recoverySession, verification, options.body,existingPage);
 }
 
 export async function liveBrowserFetch(session, url, options = {}) {
@@ -158,7 +216,67 @@ export async function liveBrowserFetch(session, url, options = {}) {
   if (!isDetail) return send();
   // Permit one product-detail read at a time. Other products cannot inherit a
   // successful confirmation while the first product is waiting for the user.
-  const result = (session.detailQueue ?? Promise.resolve()).then(send);
+  const sendDetail=async()=>{
+    let saved=session.productDetailContext,stale=null,candidate=null,response;
+    let needsCurrentPage=false,verified=false,ownedByVerification=false;
+    const validDetail=data=>data?.success===true && data.data && typeof data.data==='object' && !Array.isArray(data.data);
+    try {
+      if(saved){
+        try {response=await fetchFromSession(saved.context,verification,target,method,options,true,null,()=>{},session);}
+        catch(error){
+          session.productDetailContext=null;stale=saved;saved=null;
+          if(error?.code!=='LIVE_CONTEXT')throw error;
+        }
+        if(saved){
+          let data;try{data=await response.clone().json();}catch{
+            session.productDetailContext=null;stale=saved;return response;
+          }
+          if(validDetail(data))return response;
+          // Do not close an unconfirmed page. If this is the specific error,
+          // retry using the current product, never the previous product page.
+          session.productDetailContext=null;stale=saved;
+          if(String(data?.code||'')!=='1020200')return response;
+          needsCurrentPage=true;
+        }
+      }
+      if(!needsCurrentPage){
+        response=await send();
+        let data;try{data=await response.clone().json();}catch{return response;}
+        if(String(data?.code||'')!=='1020200'){verified=!!validDetail(data);return response;}
+      }
+      candidate=await detailContext(session,options.body,options.signal);
+      if(!candidate)return response;
+      const retried=await fetchFromSession(candidate.context,verification,target,method,options,true,candidate.page,
+        ()=>{ownedByVerification=true;},session);
+      let result;try{result=await retried.json();}catch{}
+      if(validDetail(result)){
+        // A verification flow already closed the page after matching the exact
+        // product. Do not cache that closed page as a reusable context.
+        if(!ownedByVerification){session.productDetailContext=candidate;candidate=null;}
+        verified=true;return retried;
+      }
+      // Some accounts return 1020200 even while the detail page visibly asks
+      // for a slider. Only a real challenge, not the code alone, starts it.
+      if(String(result?.code)==='1020200' && typeof session.onVerification==='function' &&
+          ((typeof session.runSliderAttempt==='function' && candidate.page.targetId) ||
+            await waitForSlider(session,candidate.page))) {
+        checkStopped(session);
+        ownedByVerification=true;
+        const confirmed=await recoverVerification(session,verification,options.body,candidate.page);
+        verified=true;return confirmed;
+      }
+      return retried;
+    } finally {
+      // A failed or unconfirmed page stays open for inspection. Releasing the
+      // CDP connection does not close the browser tab.
+      if(candidate)candidate.page.cdp.close();
+      if(stale){
+        if(verified)try{await stale.page.close();}catch{}
+        stale.page.cdp.close();
+      }
+    }
+  };
+  const result = (session.detailQueue ?? Promise.resolve()).then(sendDetail);
   session.detailQueue = result.then(() => {}, () => {});
   return result;
 }

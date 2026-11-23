@@ -1,10 +1,11 @@
-import {checkVendorResult,isVendorFatal} from './vendor-fatal.js';
+import {checkVendorResult,isVendorFatal,vendorRateLimitError} from './vendor-fatal.js';
 const SHOP_API = 'https://gyl.scm121.com/api/company/shop/queryUserAuthShops';
 const checkStatus=response=>{
+  if(response.status===429)throw vendorRateLimitError();
   if(response.status===401 || response.status===403)
     throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:String(response.status)});
 };
-const propagate=error=>{if(isVendorFatal(error))throw error;};
+const propagate=error=>{if(error?.beforeRequest || isVendorFatal(error))throw error;};
 
 export function authHeaders(auth) {
   if (!auth || typeof auth.token !== 'string' || !auth.token || typeof auth.gwfp !== 'string' || !auth.gwfp ||

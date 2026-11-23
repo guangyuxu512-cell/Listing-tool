@@ -1,24 +1,30 @@
 import fs from 'node:fs';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {VendorSession} from './vendor.js';
-import {refreshVendorSession} from './vendor-refresh.js';
+import {createVendorAuth} from './vendor-auth.js';
 import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
 import {inspectProduct} from './preflight.js';
 import {inspectProducts} from './preflight-run.js';
-import {makePlans} from './sampling.js';
+import {validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
 import {PublisherProcess} from './publisher-process.js';
 import {recoverPrevious} from './recovery.js';
-import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedProducts} from './pending.js';
+import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {verificationRequired} from './verification-wait.js';
-import {identity} from './live-fetch.js';
-import {journalRevision} from './account-journal.js';
+import {journalRevision,retryBackupJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
+import {createVendorPacer} from './vendor-pacer.js';
+import {RemoteAgent} from './remote-agent.js';
+import {verificationProgress} from './remote-progress.js';
+import {DEFAULT_REMOTE_BASE} from './remote-client.js';
+import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from './listing-feedback.js';
+import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
+import path from 'node:path';
 
 export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
   .replace(/pdc_[A-Za-z0-9_-]+/g, '[已隐藏]').replace(/Bearer\s+\S+/gi, '[已隐藏]')
@@ -28,10 +34,14 @@ function profileName(window) {
   return (window.seq != null ? window.seq + ' 号' : '比特窗口') + (window.name ? ' · ' + window.name : '');
 }
 
-export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile,
-  claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory}) {
+export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
+  claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
+  remoteAgentOptions={}}) {
   let runner=null;
   let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false;
+  let remoteAgent=null,remoteSender=null;
+  let feedbackTail=Promise.resolve(),feedbackRetryTimer=null;
+  const vendorPacer=createVendorPacer();
   const handlers = new Map();
   const register = (name, fn) => { handlers.set(name, fn); };
   function requireIdle(){
@@ -48,7 +58,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       feishu:{enabled:!!feishu.enabled, configured:!!feishu.webhook, hasSigningSecret:!!feishu.signingSecret},
       accountVersion:state.vendor.revision||'',shopIds:Array.isArray(state.selected.shopIds)?state.selected.shopIds:
         (state.selected.shopId?[state.selected.shopId]:[]),groupId:state.selected.groupId,
-      shopSettings:state.selected.shopSettings || {},freightByShop:state.selected.freightByShop || {}};
+      shopSettings:state.selected.shopSettings || {},freightByShop:state.selected.freightByShop || {},
+      remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:!!state.remote?.workerToken,
+        enabled:!!state.remote?.enabled,status:remoteAgent?.status||'未配对'}};
   }
   async function bitService() {
     const state = await store.read();
@@ -58,36 +70,47 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
-  async function vendorAuth({refresh=false}={}) {
-    const state = await store.read();
-    if (!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id)) throw new Error('请先读取聚水潭登录');
-    let saved;
-    try {
-      saved=JSON.parse(store.decrypt(state.vendor.secret));
-      const who=identity(saved.token);
-      saved={...saved,accountKey:who.key,companyKey:who.companyKey};
-    }
-    catch { throw new Error('聚水潭登录信息无法读取，请重新获取'); }
-    if(!refresh)return saved;
-    const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
-      readPorts:async()=>(await bitService()).ports(),openSession:port=>VendorSession.open(port)});
-    if(synced.live){
-      const encrypted=store.encrypt(JSON.stringify(synced.auth));
-      await store.update(next=>{
-        // Do not overwrite a profile the user selected while the read was running.
-        if(next.vendor.profileId!==state.vendor.profileId || next.vendor.secret!==state.vendor.secret)throw new Error('账号设置已更新，请重试');
-        next.vendor.secret=encrypted;
-        if(synced.changed){next.vendor.revision=randomUUID();next.selected.freightByShop={};next.selected.shopSettings={};next.selected.shopIds=[];}
-        else if(!next.vendor.revision)next.vendor.revision=randomUUID();
-      });
-    }
-    return synced.auth;
+  async function platformHistory(cloud,ids){
+    try{return {rows:await readPlatformHistory(cloud,ids,{cancelled:()=>preflightCancelled}),unavailable:false};}
+    catch(error){if(error?.code==='STOPPED')throw error;return {rows:[],unavailable:true};}
   }
+  function includePlatformHistory(report,history,shopId,groupId,propertyCache){
+    const leaf=report.category?.at(-1)?.id;
+    const properties=leaf?(propertyCache.get(String(shopId)+'|'+String(leaf))||[]):[];
+    applyPlatformHistory(report,history.rows,{shopId,groupId,properties});
+    if(history.unavailable){report.warnings ||= [];report.warnings.push('上次平台缺项暂时无法核对');}
+    return report;
+  }
+  function queueFeedback(cloud,accountKey,reports,sender){
+    if(!accountKey)return;
+    let outbox;
+    try{
+      const key=createHash('sha256').update(cloud.base).digest('hex').slice(0,16);
+      outbox=new FeedbackOutbox(path.join(directoryFor(accountKey),'feedback-'+key));outbox.enqueue(reports);
+      if(!outbox.read().length)return;
+    }
+    catch(error){if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈保存失败'});return;}
+    feedbackTail=feedbackTail.catch(()=>{}).then(()=>outbox.flush(cloud)).then(result=>{
+      clearTimeout(feedbackRetryTimer);feedbackRetryTimer=null;
+      const message=result.cacheUnsupported?'商品库版本不支持复用检查结果':result.clockAdjusted?'电脑时间异常，请校准后重新检查':result.unavailable?'部分商品无权访问或已不存在':
+        result.stale?'部分商品已变化，请重新检查':'';
+      if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:false,attention:!!message,message});
+    }).catch(()=>{
+      if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈待同步'});
+      clearTimeout(feedbackRetryTimer);
+      feedbackRetryTimer=setTimeout(async()=>{try{const next=await cloudClient();
+        if(next.base===cloud.base)queueFeedback(next,accountKey,[],sender);}catch{}},60000);
+      feedbackRetryTimer.unref?.();
+    });
+  }
+  const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
   async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
     const state=await store.read(),id=state.vendor.profileId;
+    const wrap=fetcher=>vendorPacer.wrap(fetcher,{retryReads:typeof onVerification==='function',
+      isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
     const offline=()=>{
       if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
-      return {fetcher:fetch,close:()=>{},live:false};
+      return {fetcher:wrap(fetch),close:()=>{},live:false};
     };
     if(!id)return offline();
     let ports;
@@ -101,19 +124,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     session.isCancelled=isCancelled;
     session.verification=verification;
     if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
-    session.onVerificationFailure=()=>notifyVerificationFailure(state.vendor.profileName);
-    return {fetcher:session.fetch.bind(session),close:()=>session.close(),live:true,port:session.port};
+    session.onVerificationFailure=reason=>notifyVerificationFailure(state.vendor.profileName,reason);
+    return {fetcher:wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
   }
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
   }
 
-  async function notifyVerificationFailure(name) {
+  async function notifyVerificationFailure(name,reason) {
     const settings=(await notificationStore.read()).feishu;
     if(!settings?.enabled)return;
     await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
-      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name)});
+      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name,reason)});
   }
 
   async function notifyCompletion(job, name) {
@@ -135,6 +158,17 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   }
 
   register('config', config);
+  register('open-product', async input => {
+    const id=String(input.productId||'');
+    if(!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id))throw new Error('商品 ID 无效');
+    if(typeof openExternal!=='function')throw new Error('无法打开商品库');
+    const {cloud}=await store.read();let base;
+    try{base=new URL(cloud.base);}catch{throw new Error('商品库地址无效');}
+    if(base.protocol!=='https:'||base.username||base.password||base.search||base.hash)throw new Error('商品库地址无效');
+    base.pathname=base.pathname.replace(/\/+$/,'')+'/';
+    base.hash='/products?productId='+encodeURIComponent(id);
+    await openExternal(base.href);return true;
+  });
   register('windows', async () => {
     const bit = await bitService();
     const [windows, ports] = await Promise.all([bit.listWindows(),bit.ports()]);
@@ -209,7 +243,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       return {shops,profileName:name,config:await config()};
     } finally { session?.close();unclaim?.();connecting=false; }
   });
-  register('shops', async () => {const auth=await vendorAuth({refresh:true});return withVendorFetcher(auth,fetcher=>listShops(auth,fetcher));});
+  register('shops', async (_input,event) => {const auth=await vendorAuth({refresh:true});
+    try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
+    return withVendorFetcher(auth,fetcher=>listShops(auth,fetcher));});
   register('previous', async () => {
     if(runner || preflightRunning || starting)return null;
     const auth=await vendorAuth({refresh:true});
@@ -269,22 +305,90 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     prepared=null;
     return true;
   });
+  register('check-group', async (input,event) => {
+    requireIdle();
+    const targets=Array.isArray(input.targets)?input.targets:[];
+    validateListingTargets(targets);
+    preflightRunning=true;preflightCancelled=false;prepared=null;
+    let transport,release,cloud,auth,unsent=[];
+    const results=[],verification={};
+    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
+    try {
+      cloud=await cloudClient();auth=await vendorAuth({refresh:true});
+      const {vendor}=await store.read();
+      release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
+        shopIds:targets.map(t=>String(t.shopId))});
+      transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
+        onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+      const fetcher=transport.fetcher,[shops,groups]=await Promise.all([listShops(auth,fetcher),cloud.groups()]);
+      const pools=new Map(),categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),
+        detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
+      const sourceVendor=new VendorApi(auth,fetcher);
+      const cachedCloud={categoryTree:(...args)=>cloud.categoryTree(...args),
+        detail:id=>{if(!detailCache.has(id))detailCache.set(id,cloud.detail(id));return detailCache.get(id);},
+        edit:id=>{if(!editCache.has(id))editCache.set(id,cloud.edit(id));return editCache.get(id);}};
+      for(const target of targets){
+        if(preflightCancelled)throw new Error('已停止');
+        const shop=shops.find(s=>s.enabled&&s.id===String(target.shopId)),groupId=String(target.groupId);
+        if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
+        if(!groups.some(group=>group.id===groupId))throw new Error(shop.name+'的商品库分组不可用');
+        let pool=pools.get(groupId);
+        if(!pool){
+          pool=[];let offset=0,total=null;
+          for(;;){
+            if(preflightCancelled)throw new Error('已停止');
+            const page=await cloud.products({groupId,offset,limit:200});
+            if(total===null)total=page.total;
+            else if(total!==page.total)throw new Error('商品库分组内容发生变化，请重新检查');
+            pool.push(...page.items.map(row=>row.id));
+            if(!page.items.length||offset+page.items.length>=total)break;
+            offset+=page.items.length;
+          }
+          if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
+          pools.set(groupId,pool);
+        }
+        const previousPlatform=await platformHistory(cloud,pool);
+        const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
+        let passed=0,failed=0;
+        const progress=completed=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
+          phase:'check',shopId:shop.id,shopName:shop.name,completed,total:pool.length,success:passed,failed});};
+        progress(0);
+        await inspectProducts(pool,async productId=>{
+          let report;
+          try{report=await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
+            propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
+          catch(error){if(isVendorFatal(error))throw error;const message=safeMessage(error);
+            report=await failedCheckReport({productId,groupId,message,detailCache,editCache});}
+          return includePlatformHistory(report,previousPlatform,shop.id,groupId,propertyCache);
+        },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
+          result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
+          if(report.issues.length)failed++;else passed++;progress(completed);
+          if(unsent.length>=25)flush();
+        }});
+      }
+      return {results:results.map(row=>({...row,reports:row.reports.map(({sourceEvidence,...report})=>report)}))};
+    } catch(error) {
+      if(!results.length)throw error;
+      return {results:results.map(row=>({...row,reports:row.reports.map(({sourceEvidence,...report})=>report)})),
+        stopped:preflightCancelled,error:preflightCancelled?'已停止':safeMessage(error)};
+    } finally {flush();transport?.close();release?.();preflightRunning=false;}
+  });
   register('preflight', async (input,event) => {
     requireIdle();
     if(!validSaleType(input.saleType))throw new Error('请选择上架方式');
+    if(input.allowRepeat!==undefined && typeof input.allowRepeat!=='boolean')throw new Error('重复上架设置无效');
+    if(input.stream!==undefined && typeof input.stream!=='boolean')throw new Error('检查模式无效');
     const targets=Array.isArray(input.targets)?input.targets:[];
     const candidates=input.candidates && typeof input.candidates==='object'?input.candidates:{};
-    if(!targets.length || targets.length>100 || targets.some(t=>!/^\d+$/.test(String(t.shopId||'')) ||
-        !/^\d+$/.test(String(t.freightId??'')) || !/^[a-f0-9-]{36}$/i.test(String(t.groupId||''))))
-      throw new Error('请为每家店选择商品库分组和运费模板');
-    if(new Set(targets.map(t=>String(t.shopId))).size!==targets.length)throw new Error('店铺重复');
+    validateListingTargets(targets,{freight:true});
     preflightRunning=true;preflightCancelled=false;
     prepared=null;
-    let transport, release;
+    let transport,release,cloud,auth,unsent=[];
     const verification={};
     const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
+    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
-      const cloud=await cloudClient(),auth=await vendorAuth({refresh:true});
+      cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
@@ -295,64 +399,28 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
       const allPending=pendingTasks(previous),relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
       const previousForAccount=visibleJob(previous,auth.accountKey);
+      const completed=completedHistory([previousForAccount,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
       let locks={unknown:false,keys:[]};
       if(relatedPending.length){
         const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
         locks=await pendingLocks({tasks:relatedPending,cloud,template});
         if(locks.unknown)return {blocked:true,previous:previousForAccount};
       }
-      const groups=await cloud.groups(),groupPools=new Map();
-      ensureRunning();
-      async function groupPool(groupId){
-        if(groupPools.has(groupId))return groupPools.get(groupId);
-        let pool;
-        if(Object.hasOwn(candidates,groupId)){
-          if(!Array.isArray(candidates[groupId]) || !candidates[groupId].length)throw new Error('选择的候选商品为空');
-          pool=[...new Set(candidates[groupId].map(String))];
-          if(pool.length!==candidates[groupId].length || pool.some(id=>!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id)))
-            throw new Error('选择的商品 ID 无效');
-        } else {
-          pool=[];let offset=0,total=null;
-          for(;;){
-            ensureRunning();
-            const page=await cloud.products({groupId,offset,limit:200});
-            ensureRunning();
-            if(total===null)total=page.total;
-            else if(total!==page.total)throw new Error('商品库分组内容发生变化，请重新检查');
-            pool.push(...page.items.map(row=>row.id));
-            if(!page.items.length || offset+page.items.length>=total)break;
-            offset+=page.items.length;
-          }
-          if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
-        }
-        if(!pool.length)throw new Error('商品库分组没有商品');
-        groupPools.set(groupId,pool);return pool;
+      const plan=await selectListingPlan({targets,candidates,shops,cloud,completed,relatedPending,
+        readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,ensureRunning});
+      if(!plan)return {blocked:true,previous:previousForAccount};
+      if(event.remoteTask&&plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)
+        throw new Error('单次远程任务最多处理 10000 条商品，请拆分任务');
+      if(input.stream===true){
+        // Reserve the exact selection, but inspect each item in the worker
+        // immediately before submission instead of waiting for the whole set.
+        const results=plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
+          reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));
+        prepared={id:randomUUID(),plan,results,streamChecks:true,saleType:input.saleType,accountKey:auth.accountKey,
+          profileId:vendor.profileId,journalRevision:journalRevision(directory),pendingTasks:allPending,
+          completedTasks:completed,pendingLocks:locks,verification};
+        return {planId:prepared.id,results};
       }
-      const targetRows=[];
-      for(const target of targets){
-        ensureRunning();
-        const shop=shops.find(s=>s.enabled && s.id===String(target.shopId));
-        if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
-        const groupId=String(target.groupId);
-        if(!groups.some(g=>g.id===groupId))throw new Error(shop.name+'的商品库分组不可用');
-        const freight=await listFreight(auth,shop.id,fetcher);
-        ensureRunning();
-        if(!freight.items.some(f=>f.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
-        const previousSuccess=completedProducts(previousForAccount,shop.id);
-        const waiting=relatedPending.filter(task=>task.shopId===shop.id).map(task=>task.productId);
-        const excluded=new Set([...previousSuccess,...waiting]);
-        const all=await groupPool(groupId),already=all.filter(id=>excluded.has(id)).length;
-        const pool=all.filter(id=>!excluded.has(id)),requested=target.count==null || target.count===''?null:Number(target.count);
-        if(requested!==null && (!Number.isInteger(requested)||requested<1||requested>all.length))throw new Error(shop.name+'的发布数量超过候选商品数');
-        const count=requested===null?null:Math.max(0,requested-already);
-        if(!pool.length || count===0)continue;
-        targetRows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});
-      }
-      if(!targetRows.length){
-        if(relatedPending.length)return {blocked:true,previous:previousForAccount};
-        throw new Error('所选商品在上次任务中已提交');
-      }
-      const plan=makePlans(targetRows);
       const categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
       const sourceVendor=new VendorApi(auth,fetcher);
       const cachedCloud={
@@ -363,24 +431,34 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const results=[];
       for(const target of plan){
         ensureRunning();
+        const previousPlatform=await platformHistory(cloud,target.productIds);
+        ensureRunning();
         let passed=0,failed=0;
         const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
           phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
           success:passed,failed});};
         progress(0);
         const reports=await inspectProducts(target.productIds,async productId=>{
-          try {return await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;return {id:productId,title:'',issues:[safeMessage(error)]};}
+          let report;
+          try {report=await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
+          catch(error){if(isVendorFatal(error))throw error;report=await failedCheckReport({productId,groupId:target.groupId,
+            message:safeMessage(error),detailCache,editCache});}
+          return includePlatformHistory(report,previousPlatform,target.shop.id,target.groupId,propertyCache);
         },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
           if(report.issues.length)failed++;else passed++;
+          unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
+          if(unsent.length>=25)flush();
           progress(completed);
         }});
         results.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports});
       }
       ensureRunning();prepared={id:randomUUID(),plan,results,saleType:input.saleType,accountKey:auth.accountKey,
-        profileId:vendor.profileId,journalRevision:journalRevision(directory),pendingTasks:allPending,pendingLocks:locks,verification};
-      return {planId:prepared.id,results};
-    } finally {transport?.close();release?.();preflightRunning=false;}
+        profileId:vendor.profileId,journalRevision:journalRevision(directory),pendingTasks:allPending,
+        completedTasks:completed,pendingLocks:locks,verification};
+      // Internal lookup evidence is passed to the worker, not the renderer.
+      const publicResults=results.map(result=>({...result,reports:result.reports.map(({sourceEvidence,...report})=>report)}));
+      return {planId:prepared.id,results:publicResults};
+    } finally {flush();transport?.close();release?.();preflightRunning=false;}
   });
   register('start', async (input,event) => {
     requireIdle();
@@ -404,25 +482,28 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const chosen=prepared;prepared=null;
       const sender=event.sender;
       const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
+      const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
+      const onRecover=task=>queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
       const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
       let workerInput=chosen;
       if(publisherScript){
         runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
-          onProgress,onVerification,onVerificationFailure:()=>notifyVerificationFailure(vendor.profileName)});
+          onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
         workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
-          template,prepared:chosen,directory,engineDirectory};
+          template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
       }else{
         runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
-          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress});
+          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress,onCheck,onRecover});
       }
       const current=runner,currentTransport=transport,releaseRun=release;
       const finish=async (job,error)=>{
         try {
           const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
+          queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
           const notification=await notifyCompletion(finished,vendor.profileName);
-          const result=error ? {status:'error',error:safeMessage(error)} : {status:job.status,
-            tasks:[...(job.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...job.tasks].map(t=>({
-              shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}))};
+          const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
+            shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
+          const result=error ? {status:'error',error:safeMessage(error),tasks} : {status:job.status,tasks};
           if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
         } finally {
           currentTransport.close();releaseRun();if(runner===current)runner=null;
@@ -440,6 +521,96 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     return {stopping:!!(runner||preflightRunning||starting)};
   });
 
+  async function remoteCatalog(){
+    const state=await store.read(),auth=await vendorAuth({refresh:true});
+    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化');
+    const cloud=await cloudClient();
+    const [groups,data]=await Promise.all([cloud.groups(),withVendorFetcher(auth,async fetcher=>{
+      const shops=await listShops(auth,fetcher),freights={};
+      for(const shop of shops.filter(item=>item.enabled)){
+        try{const value=await listFreight(auth,shop.id,fetcher);
+          freights[shop.id]=value.items.map(({id,name})=>({id,name}));}
+        catch(error){if(isVendorFatal(error))throw error;}
+      }
+      return {shops,freights};
+    })]);
+    const latest=await store.read();
+    if(latest.remote?.accountKey!==auth.accountKey || latest.vendor?.profileId!==state.remote.profileId)
+      throw new Error('浏览器账号已变化');
+    const selected=(latest.selected.shopIds||[]).map(shopId=>({shopId,...(latest.selected.shopSettings?.[shopId]||{})}))
+      .filter(row=>row.groupId&&row.freightId).map(({shopId,groupId,freightId})=>({shopId,groupId,freightId}));
+    return {...data,groups,selected};
+  }
+
+  async function executeRemote(task,hooks){
+    const state=await store.read(),auth=await vendorAuth({refresh:true});
+    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
+    let finish,started=false,lastProgress={};
+    if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:true});
+    const finished=new Promise(resolve=>{finish=resolve;});
+    const sender={isDestroyed:()=>!remoteSender||remoteSender.isDestroyed(),send:(channel,value)=>{
+      if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);
+      if(channel==='publisher:progress'){lastProgress=value;hooks.onProgress(value);}
+      if(channel==='publisher:verification'){
+        const progress=verificationProgress(lastProgress,value?.state);
+        if(progress)hooks.onProgress(progress);
+      }
+      if(channel==='publisher:finished')finish(value);
+    }};
+    try{
+      const checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true});
+      if(checked.blocked)return {status:'error',error:'上次提交结果待确认',requiresReview:true};
+      const rows=(checked.results||[]).flatMap(result=>result.reports.map(report=>({
+        shopId:result.shopId,shopName:result.shopName,productId:report.id,title:report.title||'',
+        status:'failed',message:(report.issues||[]).join('；')})));
+      if(!checked.results?.some(result=>result.reports.some(report=>!report.issues.length)))
+        return {status:'finished',tasks:rows};
+      if(!prepared||prepared.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
+      prepared.remoteTaskId=task.taskId;
+      const currentIds=new Set(rows.map(row=>JSON.stringify([row.shopId,row.productId])));
+      const result=await handlers.get('start')({planId:checked.planId},{sender});
+      if(!result?.started)return {status:'error',error:'任务未启动'};
+      started=true;
+      const outcome=await finished;
+      return {...outcome,requiresReview:outcome.status==='error',
+        tasks:(outcome.tasks||[]).filter(row=>currentIds.has(JSON.stringify([row.shopId,row.productId])))};
+    } catch(error) {
+      if(started)error.requiresReview=true;
+      throw error;
+    } finally {
+      if(!started&&remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:false});
+    }
+  }
+
+  async function recoverRemote(taskId){
+    const state=await store.read(),auth=await vendorAuth({refresh:false});
+    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)return null;
+    const file=path.join(directoryFor(auth.accountKey),'publisher-job.json');
+    let job;try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}
+    if(job.remoteTaskId!==taskId || !Array.isArray(job.tasks) || !['finished','stopped'].includes(job.status))return null;
+    return {status:job.status,tasks:job.tasks};
+  }
+
+  remoteAgent=new RemoteAgent({store,execute:executeRemote,recover:recoverRemote,catalog:remoteCatalog,
+    busy:()=>!!(runner||preflightRunning||starting||connecting),
+    isReady:async()=>{
+      const state=await store.read();
+      try{return !!(await (await bitService()).ports())[state.vendor?.profileId];}
+      catch{return false;}
+    },...remoteAgentOptions});
+  register('remote-pair',async input=>{
+    requireIdle();
+    if(!await remoteAgent.isReady())throw new Error('请先打开所选比特窗口');
+    await vendorAuth({refresh:true});
+    await remoteAgent.pair(input.base||DEFAULT_REMOTE_BASE,input.pairCode);return config();
+  });
+  register('remote-enable',async input=>{
+    requireIdle();if(typeof input.enabled!=='boolean')throw new Error('远程设置无效');
+    await remoteAgent.setEnabled(input.enabled);return config();
+  });
+  register('remote-status',config);
+
   return {handlers, get busy(){return !!(runner || preflightRunning || starting);},
-    stop:()=>handlers.get('stop')()};
+    stop:()=>handlers.get('stop')(),startRemote:sender=>{remoteSender=sender;remoteAgent.start();},
+    closeRemote:()=>remoteAgent.close()};
 }

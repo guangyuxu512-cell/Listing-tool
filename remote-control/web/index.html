@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>上架接口管理</title><link rel="stylesheet" href="/listing/style.css">
+</head>
+<body>
+  <header><div class="wrap heading"><div class="logo">上</div><strong>上架接口管理</strong><span id="status" class="muted"></span></div></header>
+  <main class="wrap">
+    <section class="panel base"><label for="base">API Base</label><input id="base" readonly><button id="copyBase">复制</button></section>
+    <section class="panel">
+      <div class="section-head"><h2>比特窗口</h2><div class="actions"><input id="workerName" maxlength="80" placeholder="窗口名称"><button id="create" class="primary">创建窗口</button></div></div>
+      <div id="credentials" class="credentials" hidden>
+        <strong id="credentialName"></strong><button id="closeCredentials" class="subtle close">关闭</button>
+        <div class="credential"><label>AI Token</label><input id="aiToken" readonly><button data-copy="aiToken">复制</button></div>
+        <div class="credential"><label>配对码</label><input id="pairCode" readonly><button data-copy="pairCode">复制</button></div>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>窗口</th><th>状态</th><th>操作</th></tr></thead><tbody id="workers"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>上架任务</h2><button id="refresh">刷新</button></div>
+      <div class="table-wrap task-wrap"><table><thead><tr><th>任务</th><th>窗口</th><th>状态</th><th>结果</th><th></th></tr></thead><tbody id="tasks"></tbody></table></div>
+      <div id="details" class="details" hidden><div class="section-head"><strong>商品结果</strong><button id="closeDetails" class="subtle">关闭</button></div><div id="resultList"></div></div>
+    </section>
+  </main>
+  <script src="/listing/app.js" defer></script>
+</body>
+</html>

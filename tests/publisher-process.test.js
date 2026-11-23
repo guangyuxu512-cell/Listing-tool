@@ -30,3 +30,10 @@ test('工作进程退出后释放货源，并保留待确认记录',async()=>{
   assert.equal(worker.job?.tasks?.[0]?.status,'submitting');
   assert.ok(fs.existsSync(path.join(dir,JOB_FILENAME)));
 });
+
+test('工作进程遇到限频时通知对应窗口',async()=>{
+  let notified=0;
+  const worker=new PublisherProcess({script,directory:directory(),acquireCarrier:async()=>()=>{},onRateLimited:()=>{notified++;}});
+  assert.equal((await worker.run({key:'a',limited:true})).status,'finished');
+  assert.equal(notified,1);
+});

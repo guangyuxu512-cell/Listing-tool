@@ -54,10 +54,215 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
 });
 
-test('多件上架保持五秒提交间隔',async()=>{
+test('逐件检查后立即提交，未通过的商品只记录检查失败并继续',async()=>{
+  const f=fixture(),first='manual:123456789',second='manual:987654321',third='manual:111111111',order=[];
+  const base=f.prepared.results[0].reports[0];
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[first,second,third]}];
+  f.prepared.results=[{shopId:'1',reports:[first,second,third].map(id=>({id,issues:[],pendingCheck:true}))}];
+  f.prepared.streamChecks=true;
+  f.runner.inspect=async({productId})=>{order.push('check:'+productId);return {...base,id:productId,
+    issues:productId===second?['缺少规格']:[],issueDetails:[]};};
+  const submit=f.runner.api.submit;f.runner.api.submit=async payload=>{order.push('submit');return submit(payload);};
+  const reports=[];f.runner.onCheck=row=>reports.push(row);
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','failed','success']);
+  assert.equal(job.tasks[1].attempted,undefined);
+  assert.deepEqual(order,['check:'+first,'submit','check:'+second,'check:'+third,'submit']);
+  assert.equal(reports.length,3);assert.equal(f.stats().submits,2);
+});
+
+test('旧引擎和模板中的白底图被清空，主图保留并且写入和提交一致',async()=>{
+  const f=fixture(),originalEngine=f.runner.engine,originalUpsert=f.runner.api.upsert,originalSubmit=f.runner.api.submit;
+  f.prepared.saleType=1;f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.engine=async input=>{const payload=await originalEngine(input);payload.product.whiteGroundImage='https://example.test/main.jpg';
+    payload.product.pic='https://example.test/main.jpg';payload.upsertDouYinData.whiteGroundImage='https://example.test/main.jpg';
+    payload.upsertDouYinData.itemMainImage='https://example.test/main.jpg';return payload;};
+  let update,submitted;f.runner.api.upsert=async value=>{update=structuredClone(value);return originalUpsert(value);};
+  f.runner.api.submit=async value=>{submitted=structuredClone(value);return originalSubmit(value);};
+  const job=await f.runner.run(f.prepared);assert.equal(job.tasks[0].status,'success');
+  assert.equal(update.whiteGroundImage,'');assert.equal(submitted.product.whiteGroundImage,'');
+  assert.equal(submitted.upsertDouYinData.whiteGroundImage,'');
+  assert.equal(submitted.product.pic,'https://example.test/main.jpg');
+  assert.equal(submitted.upsertDouYinData.itemMainImage,'https://example.test/main.jpg');
+});
+
+test('新任务保存之前的成功记录，避免下一次重试丢失',async()=>{
+  const f=fixture();f.prepared.completedTasks=[{shopId:'1',productId:'older',status:'success'}];
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.completedTasks,[{shopId:'1',productId:'older',status:'success'}]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).completedTasks,job.completedTasks);
+});
+
+test('同店同类目在有效期内复用运费、类目属性和品牌',async()=>{
+  const f=fixture(),counts={freight:0,properties:0,brand:0};
+  const fetcher=f.runner.fetcher,brand=f.runner.api.brand;
+  f.runner.fetcher=async(url,options)=>{
+    if(url.includes('queryFreightTemplateList'))counts.freight++;
+    if(url.includes('getCateProperty'))counts.properties++;
+    return fetcher(url,options);
+  };
+  f.runner.api.brand=async(...args)=>{counts.brand++;return brand(...args);};
+  const report=f.prepared.results[0].reports[0],second={...report,id:'manual:987654321'};
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[report.id,second.id]}];
+  f.prepared.results=[{shopId:'1',reports:[report,second]}];
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.deepEqual(counts,{freight:1,properties:1,brand:1});
+});
+
+test('确定等价的属性单位同时用于实际提交转换，商品库原值不变',async()=>{
+  const f=fixture(),originalDetail=f.runner.cloud.detail,originalFetch=f.runner.fetcher,originalEngine=f.runner.engine;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const detail=await originalDetail(...args);
+    detail.sourceAttributes.push({id:'20',name:'容量',values:['500毫升']});return detail;};
+  f.runner.fetcher=async(url,options)=>url.includes('getCateProperty')?{ok:true,json:async()=>({success:true,data:[
+    {property_id:'0',property_name:'品牌',required:true},
+    {property_id:'20',property_name:'容量',type:'select',required:true,options:[{name:'500mL'}]}]})}:originalFetch(url,options);
+  let sentValue;f.runner.engine=async input=>{sentValue=input.detail.targetAttributes.find(item=>item.id==='20').values[0];return originalEngine(input);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.equal(sentValue,'500mL');
+  assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='20').values[0],'500毫升');
+});
+
+test('短时间复用预检货源定位，但仍重新读取 SKU 供货价',async()=>{
+  const f=fixture();let finds=0,details=0;
+  const find=f.runner.api.findSource,detail=f.runner.api.detail;
+  f.runner.api.findSource=async(...args)=>{finds++;return find(...args);};
+  f.runner.api.detail=async(...args)=>{details++;return detail(...args);};
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.results[0].reports[0].sourceEvidence={code:'资料一',carrier:{spu:'source-spu',co:'123'},foundAt:99900};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.equal(finds,0);assert.equal(details,1);
+});
+
+test('预检货源过期或来源编码改变时重新定位货源',async()=>{
+  for(const evidence of [
+    {code:'资料一',carrier:{spu:'old',co:'123'},foundAt:1},
+    {code:'另一件',carrier:{spu:'old',co:'123'},foundAt:99900}
+  ]){
+    const f=fixture();let finds=0;const find=f.runner.api.findSource;
+    f.runner.api.findSource=async(...args)=>{finds++;return find(...args);};
+    f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+    f.prepared.results[0].reports[0].sourceEvidence=evidence;
+    const job=await f.runner.run(f.prepared);
+    assert.equal(job.tasks[0].status,'success');assert.equal(finds,1);
+    assert.equal(job.tasks[0].carrier.spu,'source-spu');
+  }
+});
+
+test('多件上架保持至少十五秒的处理间隔',async()=>{
   const f=fixture(),waits=[];f.runner.sleep=async ms=>{waits.push(ms);};
   await f.runner.run(f.prepared);
-  assert.ok(waits.includes(5000));
+  assert.ok(waits.includes(15000));
+});
+
+test('读取失败也计算间隔，不能连续请求下一件商品',async()=>{
+  const f=fixture(),waits=[];let clock=100000,calls=0;
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{waits.push(ms);clock+=ms;};
+  const detail=f.runner.api.detail;
+  f.runner.api.detail=async(...args)=>{if(++calls===1)throw new Error('读取失败');return detail(...args);};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(row=>row.status),['failed','success']);
+  assert.ok(waits.includes(15000));assert.equal(f.stats().submits,1);
+});
+
+test('货源读取遇到限频后暂停，后续商品保持待处理',async()=>{
+  const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('操作过于频繁'),{code:'VENDOR_PAUSE'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(row=>row.status),['failed','queued']);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('等待下一件商品间隔时可以立即停止并保留未处理记录',async()=>{
+  const f=fixture();let waiting;
+  const entered=new Promise(resolve=>{waiting=resolve;});
+  f.runner.sleep=(_ms,signal)=>new Promise((resolve,reject)=>{
+    waiting();signal.addEventListener('abort',()=>reject(Object.assign(new Error('已停止'),{code:'STOPPED'})),{once:true});
+  });
+  const running=f.runner.run(f.prepared);await entered;f.runner.stop();
+  const job=await running;assert.equal(job.status,'stopped');
+  assert.deepEqual(job.tasks.map(row=>row.status),['success','queued']);assert.equal(f.stats().submits,1);
+});
+
+test('等待上一件结果时只预读下一件，提交仍按顺序进行',async()=>{
+  const f=fixture();let clock=100000,reads=0,signalRead;
+  const secondRead=new Promise(resolve=>{signalRead=resolve;});
+  const report=f.prepared.results[0].reports[0],next={...report,id:'manual:987654321'};
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[report.id,next.id]}];
+  f.prepared.results=[{shopId:'1',reports:[report,next]}];
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};
+  const detail=f.runner.cloud.detail,submit=f.runner.api.submit;
+  f.runner.cloud.detail=async(id,...args)=>{reads++;if(id===next.id)signalRead();return detail(id,...args);};
+  f.runner.api.submit=async(...args)=>{const result=await submit(...args);clock+=15000;return result;};
+  let checks=0;
+  f.runner.api.progress=async()=>{
+    if(++checks===1){await secondRead;assert.equal(f.stats().submits,1);assert.equal(f.stats().writes,1);}
+    return {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.equal(reads,2);assert.equal(f.stats().submits,2);
+});
+
+test('预读之后商品版本变化会阻止后续提交',async()=>{
+  const f=fixture();let clock=100000,edits=0,ready;
+  const secondRead=new Promise(resolve=>{ready=resolve;});
+  const report=f.prepared.results[0].reports[0],next={...report,id:'manual:987654321'};
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[report.id,next.id]}];
+  f.prepared.results=[{shopId:'1',reports:[report,next]}];
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};
+  const detail=f.runner.cloud.detail,edit=f.runner.cloud.edit,submit=f.runner.api.submit;
+  f.runner.cloud.detail=async(id,...args)=>{if(id===next.id)ready();return detail(id,...args);};
+  f.runner.cloud.edit=async(id,...args)=>{const data=await edit(id,...args);
+    if(id===next.id && ++edits>1)data.version='changed';return data;};
+  f.runner.inspect=async()=>({...next,version:'version1',issues:[]});
+  f.runner.api.submit=async(...args)=>{const result=await submit(...args);clock+=15000;return result;};
+  let checks=0;f.runner.api.progress=async()=>{if(++checks===1)await secondRead;
+    return {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','failed']);
+  assert.match(job.tasks[1].message,/商品资料持续变化/);assert.equal(f.stats().submits,1);
+});
+
+test('商品改变后重新检查最新资料，通过且版本稳定时才继续',async()=>{
+  const f=fixture(),original=f.runner.cloud.edit,report=f.prepared.results[0].reports[0];let checked=0;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.edit=async(...args)=>({...await original(...args),version:'version2'});
+  f.runner.inspect=async()=>{checked++;return {...report,version:'version2',issues:[]};};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(checked,1);assert.equal(job.tasks[0].status,'success');assert.equal(job.tasks[0].productVersion,'version2');
+  assert.equal(f.stats().submits,1);
+});
+
+test('商品改变后新资料缺少必填项时不提交，保留准确的商品版本和缺项',async()=>{
+  const f=fixture(),original=f.runner.cloud.edit,report=f.prepared.results[0].reports[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.edit=async(...args)=>({...await original(...args),version:'version2'});
+  f.runner.inspect=async()=>({...report,version:'version2',issues:['缺少必填属性：材质'],
+    issueDetails:[{kind:'product',code:'missing_attribute',message:'缺少必填属性：材质',tab:'attributes',fieldId:'20'}]});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.equal(job.tasks[0].productVersion,'version2');
+  assert.equal(job.tasks[0].issueDetails[0].fieldId,'20');assert.equal(f.stats().submits,0);assert.equal(f.stats().writes,0);
+});
+
+test('上件遇到限频时取消预读，不提交后续商品',async()=>{
+  const f=fixture();let clock=100000,ready,aborted=false;
+  const secondRead=new Promise(resolve=>{ready=resolve;});
+  const report=f.prepared.results[0].reports[0],next={...report,id:'manual:987654321'};
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[report.id,next.id]}];
+  f.prepared.results=[{shopId:'1',reports:[report,next]}];
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};
+  const detail=f.runner.cloud.detail,submit=f.runner.api.submit;
+  f.runner.cloud.detail=async(id,options)=>{
+    if(id!==next.id)return detail(id,options);
+    ready();return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>{
+      aborted=true;reject(Object.assign(new Error('已停止'),{code:'STOPPED'}));},{once:true}));
+  };
+  f.runner.api.submit=async(...args)=>{const result=await submit(...args);clock+=15000;return result;};
+  f.runner.api.progress=async()=>{await secondRead;throw Object.assign(new Error('操作过于频繁'),{code:'VENDOR_PAUSE'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(x=>x.status),['uncertain','queued']);
+  assert.equal(aborted,true);assert.equal(f.stats().submits,1);
 });
 
 test('三种发布方式贯穿资料更新和最终提交',async()=>{
@@ -80,6 +285,29 @@ test('发布结果不明确时保留原记录，暂缓使用相同资料的后�
   const f=fixture({uncertain:true});const job=await f.runner.run(f.prepared);
   assert.equal(job.status,'finished');assert.deepEqual(job.tasks.map(x=>x.status),['uncertain','deferred']);
   assert.equal(f.stats().submits,1);assert.equal(f.stats().writes,1);
+});
+
+test('超时后只查询原任务，确认失败后释放资料并继续后续商品',async()=>{
+  const f=fixture();let clock=100000,queries=0;const recovered=[];
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};f.runner.onRecover=task=>recovered.push(task);
+  f.runner.api.progress=async(_id,shopId)=>shopId==='1'?(++queries<=15?
+    {progressInfo:[{isEnd:false,picMsg:'处理中'}]}:{progressInfo:[{isEnd:true,exceptionStatus:true,errorMsg:'图片审核未通过'}]}):
+    {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['failed','success']);
+  assert.match(job.tasks[0].message,/图片审核未通过/);assert.equal(recovered.length,1);
+  assert.equal(f.stats().submits,2);
+});
+
+test('资料暂缓后再次只读回查，确认成功才自动处理被挡住的商品',async()=>{
+  const f=fixture();let clock=100000,queries=0;
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};
+  f.runner.api.progress=async(_id,shopId)=>shopId==='1'?(++queries<=16?
+    {progressInfo:[{isEnd:false,picMsg:'处理中'}]}:{progressInfo:[{isEnd:true,successInfo:{productId:'first-posted'}}]}):
+    {progressInfo:[{isEnd:true,successInfo:{productId:'second-posted'}}]};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.equal(job.tasks[0].recoveredFromUnknown,true);assert.equal(f.stats().submits,2);
 });
 
 test('旧任务待确认时，使用独立资料的商品仍可上架且保留旧任务',async()=>{

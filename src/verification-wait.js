@@ -11,7 +11,7 @@ export function checkStopped(session) {
   if (session.isCancelled?.()) throw Object.assign(new Error('已停止'), {code:'STOPPED', beforeRequest:true});
 }
 
-function detailIds(body) {
+export function detailIds(body) {
   try {
     const data = JSON.parse(body);
     const spu = String(data?.itemSpuId ?? ''), co = String(data?.itemCoId ?? '');
@@ -22,13 +22,13 @@ function detailIds(body) {
 
 // Observe the read ordinarily made by the platform's product page while the
 // user completes verification in BitBrowser.
-export async function waitForVerifiedDetail(session, body) {
+export async function waitForVerifiedDetail(session, body, {existingPage = null, retryOriginal = null} = {}) {
   const ids = detailIds(body);
   if (!ids) throw verificationRequired();
   let page, unsubscribe, timer, interval, autoTask;
   try {
     checkStopped(session);
-    page = await session.openVerificationPage();
+    page = existingPage || await session.openVerificationPage();
     checkStopped(session);
     const requests = new Map(), providerRequests=new Set();
     let settle,done=false,riskCount=0,latestVerdict={version:0,passed:null};
@@ -77,26 +77,50 @@ export async function waitForVerifiedDetail(session, body) {
     await page.cdp.send('Page.enable');
     await page.activate();
     checkStopped(session);
-    session.onVerification?.(typeof session.runSliderAttempt==='function'?'automatic':'waiting');
+    const canAutomate=typeof session.runSliderAttempt==='function' && !!page.targetId;
+    session.onVerification?.(canAutomate?'checking':'waiting');
     timer = setTimeout(() => settle({error:'等待聚水潭安全验证超时，任务已暂停'}), session.verificationTimeoutMs ?? 180000);
     interval = setInterval(() => { if (session.isCancelled?.()) settle({}); }, 250);
-    const url = ORIGIN + '/channel/goodsDetailNew/' + encodeURIComponent(ids.spu) + '?' + new URLSearchParams({itemCoId:ids.co});
-    const navigation = await page.cdp.send('Page.navigate', {url}, 8000);
-    if (navigation?.errorText) throw verificationRequired('聚水潭验证页加载失败，任务已暂停');
-    if(typeof session.runSliderAttempt==='function' && page.targetId){
+    if (!existingPage) {
+      const url = ORIGIN + '/channel/goodsDetailNew/' + encodeURIComponent(ids.spu) + '?' + new URLSearchParams({itemCoId:ids.co});
+      const navigation = await page.cdp.send('Page.navigate', {url}, 8000);
+      if (navigation?.errorText) throw verificationRequired('聚水潭验证页加载失败，任务已暂停');
+    }
+    if(canAutomate){
       const isStopped=()=>!!session.isCancelled?.();
+      let shown=false;
       autoTask=autoVerificationFlow({page,session,isDone:()=>done,isStopped,
         ...(typeof session.verificationSleep==='function'?{sleep:session.verificationSleep}:{}),
-        hasChallenge:()=>sliderVisible(page.cdp),
+        hasChallenge:async()=>{
+          const visible=await sliderVisible(page.cdp);
+          if(visible&&!shown){shown=true;session.onVerification?.('automatic');}
+          return visible;
+        },
         refresh:()=>refreshSlider(page.cdp,{isDone:()=>done,isStopped}),
         runAttempt:()=>session.runSliderAttempt(page),verdict:()=>latestVerdict,risks:()=>riskCount,
         reload:()=>page.cdp.send('Page.reload',{},8000),
+        recheckOriginal:async()=>{
+          if(done||isStopped()||typeof retryOriginal!=='function')return;
+          const response=await retryOriginal(page);
+          if(done||isStopped()||!(response?.status>=200&&response.status<300))return;
+          let data;try{data=JSON.parse(response.body);}catch{return;}
+          if(data?.success===true && data.data && typeof data.data==='object' && !Array.isArray(data.data))
+            settle({status:response.status,body:response.body});
+        },
         onBlocked:async()=>{
           if(done||isStopped())return;
-          try{await session.onVerificationFailure?.();}catch{}
+          try{await session.onVerificationFailure?.('blocked');}catch{}
           if(!done&&!isStopped())settle({error:'自动验证后仍被聚水潭拦截，任务已暂停'});
-        },onUnconfirmed:async()=>{if(!done&&!isStopped())settle({error:'验证状态暂无法确认，任务已暂停'});}
-      }).catch(()=>{if(!done&&!isStopped())session.onVerification?.('waiting');});
+        },onUnconfirmed:async()=>{
+          if(done||isStopped())return;
+          try{await session.onVerificationFailure?.('unconfirmed');}catch{}
+          if(!done&&!isStopped())settle({error:'验证状态暂无法确认，已保留详情页，任务已暂停'});
+        }
+      }).catch(async()=>{
+        if(done||isStopped())return;
+        try{await session.onVerificationFailure?.('unconfirmed');}catch{}
+        if(!done&&!isStopped())settle({error:'自动验证过程异常，已保留详情页，任务已暂停'});
+      });
     }
     const response = await completed;
     await autoTask;

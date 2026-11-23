@@ -58,7 +58,7 @@ export async function sourcePlatformData(vendor,code,cache=new Map()){
   const key=text(code);
   if(!cache.has(key))cache.set(key,(async()=>{
     try{
-      const carrier=await vendor.findSource(key);
+      const carrier=await vendor.findSource(key),foundAt=Date.now();
       // 品牌有时只保存在原商品详情中，不在抖音平台资料里。
       // Check the original detail first so a verification is resolved before
       // requesting the remaining platform data for the same product.
@@ -73,8 +73,9 @@ export async function sourcePlatformData(vendor,code,cache=new Map()){
       if(!records.length)return null;
       let merged={targetAttributes:[]};
       for(const record of records)merged=mergePlatformAttributes(merged,platformAttributes(record));
-      return {carrier,attributes:merged.targetAttributes,categoryIds:records.map(platformCategoryIds).find(ids=>ids.length)||[]};
-    }catch(error){if(isVendorFatal(error))throw error;return null;}
+      return {carrier,sourceEvidence:{code:key,carrier:{spu:carrier.spu,co:carrier.co},foundAt},
+        attributes:merged.targetAttributes,categoryIds:records.map(platformCategoryIds).find(ids=>ids.length)||[]};
+    }catch(error){if(isVendorFatal(error)||error?.code==='SOURCE_FORBIDDEN')throw error;return null;}
   })());
   return cache.get(key);
 }

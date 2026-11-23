@@ -82,6 +82,15 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(payload['upsertDouYinData']['skuInfo']['goodsSku'][0]['value'][1]['pic'],None)
         self.assertEqual(json.dumps(self.data,ensure_ascii=False,sort_keys=True),before)
 
+    def test_white_background_does_not_inherit_template_or_main_image(self):
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        payload=result['payload']
+        self.assertEqual(payload['product']['whiteGroundImage'],'')
+        self.assertEqual(payload['upsertDouYinData']['whiteGroundImage'],'')
+        self.assertEqual(len(payload['product']['pic'].split('|')),3)
+        self.assertEqual(len(payload['upsertDouYinData']['itemMainImage'].split('|')),3)
+
     def test_optional_unconvertible_measure_is_left_blank(self):
         self.data['detail']['sourceAttributes'].append({'id':'20','name':'商品尺寸','values':['长25cm×宽19cm']})
         self.data['properties'].append({'property_id':20,'property_name':'商品尺寸','type':'measure','required':False,'options':[],

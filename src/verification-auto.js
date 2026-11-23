@@ -36,7 +36,7 @@ export async function refreshSlider(cdp,{sleep=delay,isDone=()=>false,isStopped=
 // Only a successful response for the original product marks the operation done.
 // After three attempts, reload once and alert only if the block remains visible.
 export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refresh,runAttempt,
-  verdict,risks,reload,onBlocked,onUnconfirmed=()=>{},sleep=delay}){
+  verdict,risks,reload,recheckOriginal=async()=>{},onBlocked,onUnconfirmed=()=>{},sleep=delay}){
   const stopped=()=>isDone()||isStopped();
   async function waitFor(predicate,ms){
     for(let remaining=ms;remaining>0;remaining-=250){
@@ -44,6 +44,18 @@ export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refres
       await sleep(Math.min(250,remaining));
     }
     return stopped()||await predicate();
+  }
+  async function reloadAndCheck(){
+    const oldRisks=risks();
+    await reload();
+    await waitFor(()=>false,8000);
+    if(stopped())return;
+    // Some successful validations do not cause the page to replay its own
+    // request. Re-read the exact original product before deciding it failed.
+    try{await recheckOriginal();}catch{}
+    if(stopped())return;
+    if(risks()>oldRisks||await hasChallenge())await onBlocked();
+    else await onUnconfirmed();
   }
   if(!await waitFor(hasChallenge,12000)){if(!stopped())await onUnconfirmed();return;}
   if(stopped())return;
@@ -66,25 +78,15 @@ export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refres
     if(outcome===true){
       await waitFor(()=>false,2000);
       if(stopped())return;
-      const oldRisks=risks();
-      await reload();
-      await waitFor(()=>false,8000);
-      if(stopped())return;
-      if(risks()>oldRisks||await hasChallenge())await onBlocked();
-      else await onUnconfirmed();
+      await reloadAndCheck();
       return;
     }
     if(attempt<AUTO_ATTEMPTS){
       await waitFor(()=>false,RETRY_DELAY_MS);
       if(stopped())return;
-      if(!await waitFor(hasChallenge,6000)){if(!stopped())await onUnconfirmed();return;}
+      if(!await waitFor(hasChallenge,6000)){if(!stopped())await reloadAndCheck();return;}
     }
   }
   if(stopped())return;
-  const oldRisks=risks();
-  await reload();
-  await waitFor(()=>false,8000);
-  if(stopped())return;
-  if(risks()>oldRisks||await hasChallenge())await onBlocked();
-  else await onUnconfirmed();
+  await reloadAndCheck();
 }

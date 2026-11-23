@@ -19,6 +19,24 @@ test('平台返回包含链接的失败原因时显示清晰文本',async()=>{
   });
 });
 
+test('平台明确提示频繁时暂停，不继续把商品逐件记为失败',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,status:200,json:async()=>({
+    success:false,code:'test',message:'检测到您的操作过于频繁，请降低操作频率,稍后重试'})}));
+  await assert.rejects(api.findSource('A-1'),error=>error.code==='VENDOR_PAUSE'&&/频繁/.test(error.message));
+});
+
+test('后台详情页仍失败时保留异常编号并暂停，不把编号当成原因',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,status:200,json:async()=>({
+    success:false,code:'1020200',message:'6d1518cd7636ee76a865d4ccb30458b9'})}));
+  await assert.rejects(api.detail({spu:'a',co:'1'}),error=>error.code==='VENDOR_PAUSE'&&
+    error.vendorCode==='1020200'&&/详情读取失败/.test(error.message)&&!/6d1518/.test(error.message));
+});
+
+test('写入时收到 HTTP 429 暂停并保留结果待确认',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:false,status:429}));
+  await assert.rejects(api.submit({}),error=>error.code==='VENDOR_PAUSE'&&error.uncertain===true);
+});
+
 test('进度卡住时用同任务、同店铺且单商品的铺货日志确认结果',async()=>{
   let row={id:'task',shelvesGoodsQty:1,shelvesShopQty:1,shelvesQty:1,shelvesStatus:'fail',failQty:1,successQty:0};
   let item={shelvesBatchId:'task',shelvesMode:'SINGLE',shelvesQty:1,shopList:[{shopId:'123'}],

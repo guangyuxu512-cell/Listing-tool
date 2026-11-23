@@ -6,8 +6,8 @@ import {JOB_FILENAME} from './account-journal.js';
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
 export class PublisherProcess {
-  constructor({script,directory,acquireCarrier,onProgress,onVerification,onVerificationFailure}){
-    Object.assign(this,{script,directory,acquireCarrier,onProgress,onVerification,onVerificationFailure});
+  constructor({script,directory,acquireCarrier,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited}){
+    Object.assign(this,{script,directory,acquireCarrier,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited});
     this.stopRequested=false;this.job=null;this.child=null;
     this.pending=new Map();this.leases=new Map();
   }
@@ -45,9 +45,12 @@ export class PublisherProcess {
       };
       child.on('message',message=>{
         if(message?.type==='progress')this.onProgress?.(message.data);
+        else if(message?.type==='check')this.onCheck?.(message.row);
+        else if(message?.type==='recover')this.onRecover?.(message.task);
         else if(message?.type==='verification')this.onVerification?.(message.state);
+        else if(message?.type==='vendor-rate-limited')this.onRateLimited?.();
         else if(message?.type==='verification-failed'){
-          Promise.resolve().then(()=>this.onVerificationFailure?.()).catch(()=>{}).finally(()=>reply(message.id,true));
+          Promise.resolve().then(()=>this.onVerificationFailure?.(message.reason)).catch(()=>{}).finally(()=>reply(message.id,true));
         } else if(message?.type==='acquire-carrier'){
           const controller=new AbortController();this.pending.set(message.id,controller);
           Promise.resolve().then(()=>this.acquireCarrier(message.key,controller.signal)).then(release=>{

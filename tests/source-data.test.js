@@ -55,3 +55,12 @@ test('商品详情要求安全验证时停止预检，不忽略错误继续请�
   await assert.rejects(sourcePlatformData(vendor,'资料编码'),error=>error===risk);
   assert.equal(otherRequests,0);
 });
+
+test('原货源读取遇到限频时停止预检，不吞掉错误',async()=>{
+  const limited=Object.assign(new Error('操作过于频繁'),{code:'VENDOR_PAUSE'});
+  let otherRequests=0;
+  const vendor={findSource:async()=>({spu:'s',co:'c'}),detail:async()=>{throw limited;},
+    supplier:async()=>{otherRequests++;return {};},platform:async()=>{otherRequests++;return {};}};
+  await assert.rejects(sourcePlatformData(vendor,'资料编码'),error=>error===limited);
+  assert.equal(otherRequests,0);
+});

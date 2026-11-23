@@ -1,4 +1,4 @@
-import {app, BrowserWindow, ipcMain, safeStorage, dialog} from 'electron';
+import {app, BrowserWindow, ipcMain, safeStorage, dialog, shell} from 'electron';
 import path from 'node:path';
 import {StateStore} from './state.js';
 import {createWorkspace, safeMessage} from './workspace.js';
@@ -74,7 +74,7 @@ function createWindow(store, boundProfile = null) {
   else rootWindow = win;
   const senderId = win.webContents.id;
   const workspace = createWorkspace({
-    store, notificationStore:rootStore, boundProfile, openProfile, claimProfile:id => claimProfile(id, win),
+    store, notificationStore:rootStore, boundProfile, openProfile, openExternal:url=>shell.openExternal(url), claimProfile:id => claimProfile(id, win),
     directoryFor:key => accountJournal(dataRoot, key, legacyOwner), publishCoordinator, templatePath, buildPayload,
     carrierPending:(accountKey,key) => carrierPendingElsewhere(dataRoot, accountKey, key, legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
@@ -110,10 +110,12 @@ function createWindow(store, boundProfile = null) {
     }).catch(() => {}).finally(() => { confirmingClose = false; });
   });
   win.on('closed', () => {
+    workspace.closeRemote();
     workspaces.delete(senderId);
     if (boundProfile) profileWindows.delete(profileKey(boundProfile.id));
     else if (rootWindow === win) rootWindow = null;
   });
+  win.webContents.once('did-finish-load',()=>workspace.startRemote(win.webContents));
   win.loadFile(path.join(__dirname, 'ui', 'index.html')).catch(error => {
     console.error(safeMessage(error));
     if (!win.isDestroyed()) win.destroy();

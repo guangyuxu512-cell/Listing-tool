@@ -24,6 +24,7 @@ button:disabled{color:#aab8c9;cursor:not-allowed;background:#f7f9fc}
 .progress-line{display:flex;align-items:center;gap:10px;margin:6px 0 2px;font-size:12px;color:#7f91ad}.progress-line progress{height:8px;min-width:60px;flex:1;accent-color:#3869ed}.progress-line span{white-space:nowrap}
 .actions{margin-top:18px;padding-top:15px;border-top:1px solid #eef2f8}.actions .primary{min-width:126px}.action-buttons{align-items:center}
 .sale-mode{display:flex;align-items:center;gap:8px;white-space:nowrap;color:#536b90}.sale-mode select{width:172px}
+.sale-mode input[type=checkbox]{width:16px;height:16px;padding:0;accent-color:#3768ee}
 dialog{border:1px solid #dce6f4;border-radius:14px;width:min(780px,85vw);max-height:75vh;box-shadow:0 18px 60px #21375942}dialog::backdrop{background:#1e314d55}
 .result-body{max-height:56vh;overflow:auto}.result-body h3{font-size:14px;color:#35547c}.result-body p{font-size:13px;line-height:1.55;color:#b6503c}.result-body .warning{color:#936527}
 @media(max-width:1000px){main{padding:14px}.connections{grid-template-columns:1fr}}

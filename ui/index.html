@@ -24,6 +24,9 @@
       <details id="feishuSettings" class="api"><summary>飞书通知 <span id="feishuStatus"></span></summary>
         <div class="line"><input id="feishuWebhook" type="password" autocomplete="new-password" aria-label="飞书机器人 Webhook" placeholder="飞书机器人 Webhook"><input id="feishuSecret" type="password" autocomplete="new-password" aria-label="飞书签名密钥" placeholder="签名密钥（可选）"><button id="saveFeishu">保存并启用</button><button id="disableFeishu">停用</button></div>
       </details>
+      <details id="remoteSettings" class="api"><summary>远程调用 <span id="remoteStatus"></span></summary>
+        <div class="line"><input id="remoteBase" aria-label="远程接口地址" placeholder="接口地址"><input id="remotePairCode" type="password" autocomplete="new-password" placeholder="输入配对码"><button id="remotePair">配对</button><button id="remoteToggle" hidden>停用</button></div>
+      </details>
     </details>
     <section class="card shops">
       <div class="toolbar"><h2>抖音店铺 <span id="shopCount" class="subtle"></span></h2>
@@ -33,7 +36,8 @@
       <div class="actions"><span class="subtle">每店随机选品</span><div class="action-buttons">
         <label class="sale-mode"><span>上架方式</span><select id="saleType" aria-label="上架方式">
           <option value="">请选择</option><option value="0">立即上架</option><option value="1">放入草稿箱</option><option value="2">放入仓库（不上架）</option>
-        </select></label>
+        </select></label><label class="sale-mode"><input id="allowRepeat" type="checkbox">允许重复</label>
+        <span id="feedbackStatus" hidden></span><button id="checkGroup">检查分组</button>
         <button id="showResults" hidden>查看结果</button><button id="start" class="primary">开始执行</button><button id="stop" hidden>停止</button>
       </div></div>
     </section>
