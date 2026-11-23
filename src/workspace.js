@@ -7,12 +7,12 @@ import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
 import {inspectProduct} from './preflight.js';
 import {inspectProducts} from './preflight-run.js';
-import {makePlans,availableSelection} from './sampling.js';
+import {validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
 import {PublisherProcess} from './publisher-process.js';
 import {recoverPrevious} from './recovery.js';
-import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory,excludedProducts} from './pending.js';
+import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {verificationRequired} from './verification-wait.js';
@@ -92,7 +92,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     catch(error){if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈保存失败'});return;}
     feedbackTail=feedbackTail.catch(()=>{}).then(()=>outbox.flush(cloud)).then(result=>{
       clearTimeout(feedbackRetryTimer);feedbackRetryTimer=null;
-      const message=result.clockAdjusted?'电脑时间异常，请校准后重新检查':result.unavailable?'部分商品无权访问或已不存在':
+      const message=result.cacheUnsupported?'商品库版本不支持复用检查结果':result.clockAdjusted?'电脑时间异常，请校准后重新检查':result.unavailable?'部分商品无权访问或已不存在':
         result.stale?'部分商品已变化，请重新检查':'';
       if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:false,attention:!!message,message});
     }).catch(()=>{
@@ -308,13 +308,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   register('check-group', async (input,event) => {
     requireIdle();
     const targets=Array.isArray(input.targets)?input.targets:[];
-    if(!targets.length || targets.length>100 || targets.some(t=>!/^\d+$/.test(String(t.shopId||'')) ||
-      !/^[a-f0-9-]{36}$/i.test(String(t.groupId||''))))throw new Error('请为每家店选择商品库分组');
-    if(new Set(targets.map(t=>String(t.shopId))).size!==targets.length)throw new Error('店铺重复');
+    validateListingTargets(targets);
     preflightRunning=true;preflightCancelled=false;prepared=null;
     let transport,release,cloud,auth,unsent=[];
     const results=[],verification={};
-    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent),event.sender);unsent=[];}};
+    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
       cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
@@ -379,18 +377,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     requireIdle();
     if(!validSaleType(input.saleType))throw new Error('请选择上架方式');
     if(input.allowRepeat!==undefined && typeof input.allowRepeat!=='boolean')throw new Error('重复上架设置无效');
+    if(input.stream!==undefined && typeof input.stream!=='boolean')throw new Error('检查模式无效');
     const targets=Array.isArray(input.targets)?input.targets:[];
     const candidates=input.candidates && typeof input.candidates==='object'?input.candidates:{};
-    if(!targets.length || targets.length>100 || targets.some(t=>!/^\d+$/.test(String(t.shopId||'')) ||
-        !/^\d+$/.test(String(t.freightId??'')) || !/^[a-f0-9-]{36}$/i.test(String(t.groupId||''))))
-      throw new Error('请为每家店选择商品库分组和运费模板');
-    if(new Set(targets.map(t=>String(t.shopId))).size!==targets.length)throw new Error('店铺重复');
+    validateListingTargets(targets,{freight:true});
     preflightRunning=true;preflightCancelled=false;
     prepared=null;
     let transport,release,cloud,auth,unsent=[];
     const verification={};
     const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
-    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent),event.sender);unsent=[];}};
+    const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
       cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
@@ -410,56 +406,21 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         locks=await pendingLocks({tasks:relatedPending,cloud,template});
         if(locks.unknown)return {blocked:true,previous:previousForAccount};
       }
-      const groups=await cloud.groups(),groupPools=new Map();
-      ensureRunning();
-      async function groupPool(groupId){
-        if(groupPools.has(groupId))return groupPools.get(groupId);
-        let pool;
-        if(Object.hasOwn(candidates,groupId)){
-          if(!Array.isArray(candidates[groupId]) || !candidates[groupId].length)throw new Error('选择的候选商品为空');
-          pool=[...new Set(candidates[groupId].map(String))];
-          if(pool.length!==candidates[groupId].length || pool.some(id=>!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id)))
-            throw new Error('选择的商品 ID 无效');
-        } else {
-          pool=[];let offset=0,total=null;
-          for(;;){
-            ensureRunning();
-            const page=await cloud.products({groupId,offset,limit:200});
-            ensureRunning();
-            if(total===null)total=page.total;
-            else if(total!==page.total)throw new Error('商品库分组内容发生变化，请重新检查');
-            pool.push(...page.items.map(row=>row.id));
-            if(!page.items.length || offset+page.items.length>=total)break;
-            offset+=page.items.length;
-          }
-          if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
-        }
-        if(!pool.length)throw new Error('商品库分组没有商品');
-        groupPools.set(groupId,pool);return pool;
-      }
-      const targetRows=[];
-      for(const target of targets){
-        ensureRunning();
-        const shop=shops.find(s=>s.enabled && s.id===String(target.shopId));
-        if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
-        const groupId=String(target.groupId);
-        if(!groups.some(g=>g.id===groupId))throw new Error(shop.name+'的商品库分组不可用');
-        const freight=await listFreight(auth,shop.id,fetcher);
-        ensureRunning();
-        if(!freight.items.some(f=>f.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
-        const excluded=excludedProducts(completed,relatedPending,shop.id,input.allowRepeat===true);
-        const all=await groupPool(groupId);
-        const {pool,count}=availableSelection(all,excluded,target.count,shop.name);
-        if(!pool.length || count===0)continue;
-        targetRows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});
-      }
-      if(!targetRows.length){
-        if(relatedPending.length)return {blocked:true,previous:previousForAccount};
-        throw new Error('所选商品在上次任务中已提交');
-      }
-      const plan=makePlans(targetRows);
+      const plan=await selectListingPlan({targets,candidates,shops,cloud,completed,relatedPending,
+        readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,ensureRunning});
+      if(!plan)return {blocked:true,previous:previousForAccount};
       if(event.remoteTask&&plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)
         throw new Error('单次远程任务最多处理 10000 条商品，请拆分任务');
+      if(input.stream===true){
+        // Reserve the exact selection, but inspect each item in the worker
+        // immediately before submission instead of waiting for the whole set.
+        const results=plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
+          reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));
+        prepared={id:randomUUID(),plan,results,streamChecks:true,saleType:input.saleType,accountKey:auth.accountKey,
+          profileId:vendor.profileId,journalRevision:journalRevision(directory),pendingTasks:allPending,
+          completedTasks:completed,pendingLocks:locks,verification};
+        return {planId:prepared.id,results};
+      }
       const categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
       const sourceVendor=new VendorApi(auth,fetcher);
       const cachedCloud={
@@ -521,16 +482,18 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const chosen=prepared;prepared=null;
       const sender=event.sender;
       const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
+      const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
+      const onRecover=task=>queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
       const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
       let workerInput=chosen;
       if(publisherScript){
         runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
-          onProgress,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
+          onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
         workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
           template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
       }else{
         runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
-          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress});
+          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress,onCheck,onRecover});
       }
       const current=runner,currentTransport=transport,releaseRun=release;
       const finish=async (job,error)=>{
@@ -595,7 +558,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(channel==='publisher:finished')finish(value);
     }};
     try{
-      const checked=await handlers.get('preflight')(task.payload,{sender,remoteTask:true});
+      const checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true});
       if(checked.blocked)return {status:'error',error:'上次提交结果待确认',requiresReview:true};
       const rows=(checked.results||[]).flatMap(result=>result.reports.map(report=>({
         shopId:result.shopId,shopName:result.shopName,productId:report.id,title:report.title||'',

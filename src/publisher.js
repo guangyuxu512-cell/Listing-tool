@@ -3,8 +3,10 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {categoryProperties,listFreight} from './shops.js';
 import {checkProduct,inspectProduct} from './preflight.js';
+import {ListingInspector} from './listing-inspector.js';
 import {safeId} from './vendor-api.js';
 import {readProgress} from './progress.js';
+import {queryTaskOutcome} from './task-outcome.js';
 import {carrierKey} from './pending.js';
 import {mergePlatformAttributes} from './source-data.js';
 import {prepareProductImages,clearWhiteGroundImage} from './product-images.js';
@@ -121,8 +123,8 @@ export function validatePayload(payload,{shopId,freightId,carrier,category,snaps
 }
 
 export class PublisherRunner {
-  constructor({cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct}){
-    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,acquireCarrier,fetcher,sleep,now,inspect});
+  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},acquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct}){
+    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,acquireCarrier,fetcher,sleep,now,inspect});
     this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
     this.mediaCache=mediaCache();
     this.metadataCache=new BatchCache({now});
@@ -137,15 +139,29 @@ export class PublisherRunner {
   stop(){this.stopRequested=true;this.stopSignal.abort();}
   update(target){
     const tasks=this.job.tasks.filter(x=>x.shopId===target.shop.id),done=tasks.filter(x=>['success','failed','uncertain','deferred'].includes(x.status));
-    const current=tasks.find(x=>x.status==='watching');
+    const current=tasks.find(x=>['watching','checking','preparing'].includes(x.status));
     this.onProgress?.({phase:'publish',shopId:target.shop.id,shopName:target.shop.name,completed:done.length,total:tasks.length,
       success:done.filter(x=>x.status==='success').length,failed:done.filter(x=>x.status==='failed').length,
-      uncertain:done.filter(x=>x.status==='uncertain').length,deferred:done.filter(x=>x.status==='deferred').length,current:current?.progressMessage||''});
+      uncertain:done.filter(x=>x.status==='uncertain').length,deferred:done.filter(x=>x.status==='deferred').length,
+      current:current?.progressMessage||(current?.status==='checking'?'正在检查商品…':current?.status==='preparing'?'正在准备商品…':'')});
   }
   async readCloud(report){
     const options={signal:this.stopSignal.signal};
     const [detail,snapshot]=await Promise.all([this.cloud.detail(report.id,options),this.cloud.edit(report.id,options)]);
     return {detail,snapshot,loadedAt:this.now()};
+  }
+  async reconcileCarrier(key){
+    const waiting=(this.job?.tasks||[]).filter(task=>task.status==='uncertain'&&task.progressId&&task.carrier&&carrierKey(task.carrier)===key);
+    for(const task of waiting){
+      const {result}=await queryTaskOutcome(this.api,task);
+      if(!['success','failed'].includes(result?.state))continue;
+      task.status=result.state;task.message=result.state==='failed'?String(result.message||'平台返回失败').slice(0,240):'';
+      if(result.state==='success')task.result=result.result||{verifiedByLog:true};
+      task.recoveredFromUnknown=true;this.save();await this.onRecover({...task});
+    }
+    const stillWaiting=[...(this.job?.pendingTasks||[]),...(this.job?.tasks||[])].some(task=>
+      ['uncertain','watching','submitting','upserting'].includes(task.status)&&task.carrier&&carrierKey(task.carrier)===key);
+    if(!stillWaiting&&waiting.length)this.pendingLocks.keys=this.pendingLocks.keys.filter(value=>value!==key);
   }
   async one(target,report,record,saleType,lease,prefetch,onWatching){
     let data=prefetch?await prefetch:null;
@@ -163,6 +179,7 @@ export class PublisherRunner {
         productId:report.id,vendor:this.api,fetcher:this.fetcher});
       if(!latest?.version||!Array.isArray(latest.issues))throw new Error('商品已更改，重新检查未取得完整结果');
       record.productVersion=latest.version;record.issueDetails=latest.issueDetails||[];record.title=latest.title||record.title;
+      await this.onCheck({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[latest]});
       if(latest.issues?.length)throw new Error(latest.issues.join('；'));
       data=await this.readCloud(latest);
       if(data.snapshot?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
@@ -190,10 +207,14 @@ export class PublisherRunner {
     }
     if(!requiresSupplier)carrier={spu:safeId(this.template.shopShelvesParams?.[0]?.itemParam?.[0]?.itemSpuId,'原上架资料'),
       co:safeId(this.template.coId,'原上架供应商')};
-    if(this.pendingLocks?.unknown || this.pendingLocks?.keys?.includes(carrierKey(carrier))){
+    const key=carrierKey(carrier);
+    if(this.pendingLocks?.keys?.includes(key))await this.reconcileCarrier(key);
+    if(this.pendingLocks?.unknown || this.pendingLocks?.keys?.includes(key)){
+      record.blockedCarrier={spu:carrier.spu,co:carrier.co};
       const error=new Error('这件商品使用的资料仍有上次任务待确认');error.code='CARRIER_WAITING';throw error;
     }
-    lease.release=await this.acquireCarrier?.(carrierKey(carrier),this.stopSignal.signal);
+    delete record.blockedCarrier;
+    lease.release=await this.acquireCarrier?.(key,this.stopSignal.signal);
     if (this.stopRequested) throw Object.assign(new Error('已停止'),{code:'STOPPED'});
     return this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,onWatching});
   }
@@ -289,20 +310,54 @@ export class PublisherRunner {
       pendingTasks:prepared.pendingTasks||[],completedTasks:prepared.completedTasks||[],tasks:[]};
     for(const target of plan){
       const reports=results.find(x=>x.shopId===target.shop.id)?.reports||[];
-      for(const report of reports)this.job.tasks.push({shopId:target.shop.id,shopName:target.shop.name,productId:report.id,
+      for(const report of reports)this.job.tasks.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,productId:report.id,
         title:report.title,productVersion:report.version||'',status:'queued',message:''});
     }
     this.save();for(const target of plan)this.update(target);
+    const inspector=prepared.streamChecks?new ListingInspector({cloud:this.cloud,auth:this.auth,vendor:this.api,
+      fetcher:this.fetcher,cancelled:()=>this.stopRequested,inspect:this.inspect,onCheck:this.onCheck}):null;
     const max=Math.max(...plan.map(x=>x.productIds.length)),entries=[];
     for(let index=0;index<max;index++)for(const target of plan){
       const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];
       if(report)entries.push({target,report});
     }
-    let queuedPrefetch=null;
-    for(let index=0;index<entries.length;index++){
+    let queuedPrefetch=null,revisited=false;
+    for(let index=0;index<entries.length||!revisited;index++){
       if(this.stopRequested)break;
-      const {target,report}=entries[index];
+      if(index===entries.length){
+        revisited=true;
+        const deferred=entries.filter(entry=>this.job.tasks.some(task=>task.shopId===entry.target.shop.id&&
+          task.productId===entry.report.id&&task.status==='deferred'&&task.blockedCarrier));
+        const keys=[...new Set(deferred.map(entry=>{
+          const task=this.job.tasks.find(x=>x.shopId===entry.target.shop.id&&x.productId===entry.report.id);
+          return carrierKey(task.blockedCarrier);
+        }))];
+        const canRecover=keys.some(key=>this.job.tasks.some(task=>task.status==='uncertain'&&task.progressId&&
+          task.carrier&&carrierKey(task.carrier)===key));
+        if(!canRecover)break;
+        try{await this.sleep(30000,this.stopSignal.signal);}catch(error){if(this.stopRequested||error?.code==='STOPPED')break;throw error;}
+        for(const key of keys)await this.reconcileCarrier(key);
+        const ready=deferred.filter(entry=>{
+          const task=this.job.tasks.find(x=>x.shopId===entry.target.shop.id&&x.productId===entry.report.id);
+          return !this.pendingLocks.keys.includes(carrierKey(task.blockedCarrier));
+        });
+        if(!ready.length)break;
+        entries.push(...ready);
+      }
+      const {target}=entries[index];let {report}=entries[index];
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
+      if(report.pendingCheck){
+        record.status='checking';this.save();this.update(target);
+        try{
+          report=await inspector.check(target,report.id);entries[index].report=report;
+          record.title=report.title||record.title;record.productVersion=report.version||'';
+          record.issueDetails=report.issueDetails||[];
+        }catch(error){
+          record.status=error?.code==='STOPPED'?'queued':'failed';record.message=String(error?.message||'检查失败').slice(0,240);
+          if(isVendorFatal(error)||error?.code==='VENDOR_PAUSE'){this.stopRequested=true;this.stopSignal.abort();}
+          this.save();this.update(target);if(this.stopRequested)break;continue;
+        }
+      }
       if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);continue;}
       const remaining=this.lastAttemptAt===null?0:15000-(this.now()-this.lastAttemptAt);
       if(remaining>0){

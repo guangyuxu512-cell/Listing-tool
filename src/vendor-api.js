@@ -57,7 +57,7 @@ export class VendorApi {
       if(!matched.length)error.code='SOURCE_NOT_FOUND';
       throw error;
     }
-    if(matched[0].partnerCanSee===false)throw new Error('供应商已禁止分销该商品');
+    if(matched[0].partnerCanSee===false)throw Object.assign(new Error('供应商已禁止分销该商品'),{code:'SOURCE_FORBIDDEN'});
     return {spu:safeId(matched[0].itemSpuId||matched[0].spuId,'货源商品 ID'),
       co:safeId(matched[0].itemCoId||matched[0].supplierCoId,'货源供应商 ID')};
   }

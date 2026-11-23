@@ -22,6 +22,18 @@ test('原样检查商品的 SKU 和库存，未把零库存当成缺失',()=>{
   assert.deepEqual(checkProduct(sample(),bad,groupId).issues,['SKU 规格组合不完整','存在无效的 SKU 库存']);
 });
 
+test('供应商已禁止分销时预检明确阻止，而不是吞掉错误后继续',async()=>{
+  const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='资料一';
+  const vendor={findSource:async()=>{throw Object.assign(new Error('供应商已禁止分销该商品'),{code:'SOURCE_FORBIDDEN'});}};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
+    return {ok:true,json:async()=>({success:true,data:[]})};};
+  const report=await inspectProduct({cloud:{...cloud,detail:async()=>detail},vendor,auth:{token:'x',gwfp:'y'},
+    shopId:'123',groupId,productId:'manual:123456789',fetcher});
+  assert.ok(report.issues.includes('供应商已禁止分销该商品'));
+  assert.ok(report.issueDetails.some(issue=>issue.code==='supplier_forbidden'));
+});
+
 test('规格分隔符按旧工具转换并提示，转换后重复则拦截',()=>{
   const data=snapshot();data.specGroups[0].values[0].name='保暖|亲肤';
   let report=checkProduct(sample(),data,groupId);

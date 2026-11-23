@@ -54,6 +54,23 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
 });
 
+test('逐件检查后立即提交，未通过的商品只记录检查失败并继续',async()=>{
+  const f=fixture(),first='manual:123456789',second='manual:987654321',third='manual:111111111',order=[];
+  const base=f.prepared.results[0].reports[0];
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[first,second,third]}];
+  f.prepared.results=[{shopId:'1',reports:[first,second,third].map(id=>({id,issues:[],pendingCheck:true}))}];
+  f.prepared.streamChecks=true;
+  f.runner.inspect=async({productId})=>{order.push('check:'+productId);return {...base,id:productId,
+    issues:productId===second?['缺少规格']:[],issueDetails:[]};};
+  const submit=f.runner.api.submit;f.runner.api.submit=async payload=>{order.push('submit');return submit(payload);};
+  const reports=[];f.runner.onCheck=row=>reports.push(row);
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','failed','success']);
+  assert.equal(job.tasks[1].attempted,undefined);
+  assert.deepEqual(order,['check:'+first,'submit','check:'+second,'check:'+third,'submit']);
+  assert.equal(reports.length,3);assert.equal(f.stats().submits,2);
+});
+
 test('旧引擎和模板中的白底图被清空，主图保留并且写入和提交一致',async()=>{
   const f=fixture(),originalEngine=f.runner.engine,originalUpsert=f.runner.api.upsert,originalSubmit=f.runner.api.submit;
   f.prepared.saleType=1;f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
@@ -268,6 +285,29 @@ test('发布结果不明确时保留原记录，暂缓使用相同资料的后�
   const f=fixture({uncertain:true});const job=await f.runner.run(f.prepared);
   assert.equal(job.status,'finished');assert.deepEqual(job.tasks.map(x=>x.status),['uncertain','deferred']);
   assert.equal(f.stats().submits,1);assert.equal(f.stats().writes,1);
+});
+
+test('超时后只查询原任务，确认失败后释放资料并继续后续商品',async()=>{
+  const f=fixture();let clock=100000,queries=0;const recovered=[];
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};f.runner.onRecover=task=>recovered.push(task);
+  f.runner.api.progress=async(_id,shopId)=>shopId==='1'?(++queries<=15?
+    {progressInfo:[{isEnd:false,picMsg:'处理中'}]}:{progressInfo:[{isEnd:true,exceptionStatus:true,errorMsg:'图片审核未通过'}]}):
+    {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['failed','success']);
+  assert.match(job.tasks[0].message,/图片审核未通过/);assert.equal(recovered.length,1);
+  assert.equal(f.stats().submits,2);
+});
+
+test('资料暂缓后再次只读回查，确认成功才自动处理被挡住的商品',async()=>{
+  const f=fixture();let clock=100000,queries=0;
+  f.runner.now=()=>clock;f.runner.sleep=async ms=>{clock+=ms;};
+  f.runner.api.progress=async(_id,shopId)=>shopId==='1'?(++queries<=16?
+    {progressInfo:[{isEnd:false,picMsg:'处理中'}]}:{progressInfo:[{isEnd:true,successInfo:{productId:'first-posted'}}]}):
+    {progressInfo:[{isEnd:true,successInfo:{productId:'second-posted'}}]};
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
+  assert.equal(job.tasks[0].recoveredFromUnknown,true);assert.equal(f.stats().submits,2);
 });
 
 test('旧任务待确认时，使用独立资料的商品仍可上架且保留旧任务',async()=>{

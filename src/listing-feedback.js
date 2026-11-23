@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {makeCheckCache} from './check-cache.js';
 
 const clean=value=>String(value??'').replace(/https?:\/\/\S+/gi,'[链接已隐藏]')
   .replace(/pdc_[A-Za-z0-9_-]+|Bearer\s+\S+/gi,'[凭据已隐藏]')
@@ -7,7 +8,7 @@ const clean=value=>String(value??'').replace(/https?:\/\/\S+/gi,'[链接已隐�
 
 export function classifyListingIssue(value){
   const message=clean(value)||'结果待确认';
-  if(/尺码模板|运费模板/.test(message))return {kind:'shop',code:'shop_template',message};
+  if(/尺码模板|运费模板|安装服务模板/.test(message))return {kind:'shop',code:'shop_template',message};
   if(/售后服务|保修/.test(message))return {kind:'compatibility',code:'after_sale',message};
   if(/缺少必填属性|类目属性需完善|类目属性填写不完整\s*[，,]?\s*请补充/.test(message))
     return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
@@ -51,13 +52,14 @@ function base(productId,version,groupId,shopId,shopName,stage,observedAt){
     shopName:clean(shopName).slice(0,100)||'店铺 '+shopId,stage,observedAt};
 }
 
-export function checkReports(results,observedAt=new Date().toISOString()){
+export function checkReports(results,observedAt=new Date().toISOString(),{accountKey}={}){
   return (results||[]).flatMap(row=>(row.reports||[]).flatMap(report=>{
     const entry=base(report.id,report.version,row.groupId,row.shopId,row.shopName,'check',observedAt);
     if(!entry)return [];
     const issues=Array.isArray(report.issueDetails)&&report.issueDetails.length?report.issueDetails.map(fromDetail):
       (report.issues||[]).map(classifyListingIssue);
-    return [{...entry,status:issues.length?'blocked':'ready',issues:issues.slice(0,100)}];
+    const checkCache=makeCheckCache({...report,issueDetails:issues},accountKey);
+    return [{...entry,status:issues.length?'blocked':'ready',issues:issues.slice(0,100),...(checkCache?{checkCache}:{})}];
   }));
 }
 
@@ -94,10 +96,19 @@ export class FeedbackOutbox{
     this.save([...byKey.values()]);
   }
   async flush(cloud){
-    let items=this.read(),stale=0,unavailable=0,clockAdjusted=0;
+    let items=this.read(),stale=0,unavailable=0,clockAdjusted=0,cacheUnsupported=0;
     while(items.length){
       const batch=items.slice(0,100);
-      const response=await cloud.request('/api/v1/listing-readiness/reports',{reports:batch});
+      let response;
+      try{response=await cloud.request('/api/v1/listing-readiness/reports',{reports:batch});}
+      catch(error){
+        // Older product-library servers reject unknown fields. Keep reporting
+        // statuses even when they cannot yet store reusable check details.
+        if(error?.status!==422||!batch.some(item=>item.checkCache))throw error;
+        response=await cloud.request('/api/v1/listing-readiness/reports',{
+          reports:batch.map(({checkCache,...item})=>item)});
+        cacheUnsupported+=batch.filter(item=>item.checkCache).length;
+      }
       stale+=Array.isArray(response?.stale)?response.stale.length:0;
       unavailable+=Array.isArray(response?.unavailable)?response.unavailable.length:0;
       clockAdjusted+=Array.isArray(response?.clockAdjusted)?response.clockAdjusted.length:0;
@@ -106,6 +117,6 @@ export class FeedbackOutbox{
       items=this.read().filter(item=>acknowledged.get(JSON.stringify([item.productId,item.shopId,item.stage]))!==JSON.stringify(item));
       this.save(items);
     }
-    return {stale,unavailable,clockAdjusted};
+    return {stale,unavailable,clockAdjusted,cacheUnsupported};
   }
 }

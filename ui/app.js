@@ -318,7 +318,7 @@ $('start').onclick=async()=>{
     progress.clear();lastResults=[];$('showResults').hidden=true;title('准备上架…');
     await pendingSaves;
     if(stopRequested)throw new Error('已停止');
-    const result=await call(publisher.preflight,{targets,candidates:{},saleType:Number(saleType),allowRepeat:$('allowRepeat').checked});
+    const result=await call(publisher.preflight,{targets,candidates:{},saleType:Number(saleType),allowRepeat:$('allowRepeat').checked,stream:true});
     if(result.blocked && result.previous){finishResult(result.previous,true);showResults();return;}
     lastResults=result.results;
     if(stopRequested)throw new Error('已停止');

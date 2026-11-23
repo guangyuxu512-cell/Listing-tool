@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from '../src/listing-feedback.js';
+import {FeedbackOutbox,checkReports,publishReports,failedCheckReport,classifyListingIssue} from '../src/listing-feedback.js';
 
 const groupId='12345678-1234-1234-1234-123456789012',version='a'.repeat(64),at='2026-11-22T00:00:00.000Z';
 const results=[{shopId:'101',shopName:'测试店',groupId,reports:[{id:'manual:12345678',version,
   issues:['缺少必填属性：材质'],issueDetails:[{kind:'product',code:'missing_attribute',
     message:'缺少必填属性：材质',tab:'attributes',fieldId:'10'}]}]}];
+
+test('安装服务模板缺失归为店铺设置，保留真实原因',()=>{
+  assert.deepEqual(classifyListingIssue('未绑定安装服务模板'),
+    {kind:'shop',code:'shop_template',message:'未绑定安装服务模板'});
+});
 
 test('检查记录包括商品版本、店铺和可定位的缺项，不包含源码上下文',()=>{
   const [record]=checkReports(results,at);
@@ -52,6 +57,21 @@ test('断网保留反馈；同步期间的新结果不会被旧批次删除',asy
       else assert.equal(reports[0].status,'ready');
       return {saved:1,stale:[],unavailable:[]};
     }});
-    assert.deepEqual(reply,{stale:0,unavailable:0,clockAdjusted:0});assert.equal(calls,2);assert.deepEqual(outbox.read(),[]);
+    assert.deepEqual(reply,{stale:0,unavailable:0,clockAdjusted:0,cacheUnsupported:0});assert.equal(calls,2);assert.deepEqual(outbox.read(),[]);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('旧商品库不支持缓存时仍保存状态，并提示升级',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-feedback-legacy-'));
+  try{
+    const outbox=new FeedbackOutbox(dir),account='a'.repeat(64);
+    const [record]=checkReports([{...results[0],reports:[{id:'manual:12345678',version,issues:[],issueDetails:[],
+      title:'测试',category:[{id:'11',name:'家居'}]}]}],at,{accountKey:account});
+    assert.ok(record.checkCache);outbox.enqueue([record]);let calls=0;
+    const result=await outbox.flush({request:async(_path,{reports})=>{
+      calls++;if(calls===1)throw Object.assign(new Error('旧版服务器'),{status:422});
+      assert.equal(Object.hasOwn(reports[0],'checkCache'),false);return {saved:1,stale:[],unavailable:[]};
+    }});
+    assert.equal(result.cacheUnsupported,1);assert.deepEqual(outbox.read(),[]);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

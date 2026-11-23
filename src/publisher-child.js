@@ -53,7 +53,8 @@ async function start(input){
   if(stopped)throw stoppedError();
   const engine=async value=>applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType);
   runner=new PublisherRunner({cloud,api:new VendorApi(auth,fetcher),auth,template,engine,directory,fetcher,acquireCarrier,
-    onProgress:data=>send({type:'progress',data})});
+    onProgress:data=>send({type:'progress',data}),onCheck:row=>send({type:'check',row}),
+    onRecover:task=>send({type:'recover',task})});
   const job=await runner.run(prepared);
   send({type:'result',job});
 }

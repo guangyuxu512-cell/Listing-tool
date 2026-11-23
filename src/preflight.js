@@ -92,8 +92,11 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
   ruleCache=new Map(),sizeTemplateCache=new Map(),
   vendor=null,sourceCache=new Map(),fetcher=fetch}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
-  const source=detail?.product?.source_platform==='jushuitan'?
-    await sourcePlatformData(vendor,detail.product.source_product_id,sourceCache):null;
+  let source=null,sourceIssue=null;
+  if(detail?.product?.source_platform==='jushuitan'){
+    try{source=await sourcePlatformData(vendor,detail.product.source_product_id,sourceCache);}
+    catch(error){if(error?.code!=='SOURCE_FORBIDDEN')throw error;sourceIssue=String(error.message||'供应商已禁止分销该商品');}
+  }
   const additional=[...(source?.attributes||[])];
   detail=mergePlatformAttributes(detail,additional);
   const attrs=detail.targetAttributes?.length?detail.targetAttributes:(detail.sourceAttributes||[]);
@@ -105,6 +108,7 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
     additional.push(fallback);detail=mergePlatformAttributes(detail,[fallback]);
   }
   const report=checkProduct(detail,snapshot,groupId);
+  if(sourceIssue){report.issues.push(sourceIssue);report.issueDetails.push({kind:'platform',code:'supplier_forbidden',message:sourceIssue});}
   if(source?.sourceEvidence)report.sourceEvidence=source.sourceEvidence;
   if(additional.length)report.supplierAttributes=additional;
   if(!brandFilled)report.warnings.push('品牌为空，本次上架使用无品牌');

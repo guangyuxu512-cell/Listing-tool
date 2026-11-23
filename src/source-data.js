@@ -75,7 +75,7 @@ export async function sourcePlatformData(vendor,code,cache=new Map()){
       for(const record of records)merged=mergePlatformAttributes(merged,platformAttributes(record));
       return {carrier,sourceEvidence:{code:key,carrier:{spu:carrier.spu,co:carrier.co},foundAt},
         attributes:merged.targetAttributes,categoryIds:records.map(platformCategoryIds).find(ids=>ids.length)||[]};
-    }catch(error){if(isVendorFatal(error))throw error;return null;}
+    }catch(error){if(isVendorFatal(error)||error?.code==='SOURCE_FORBIDDEN')throw error;return null;}
   })());
   return cache.get(key);
 }

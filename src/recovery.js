@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {readProgress} from './progress.js';
+import {queryTaskOutcome} from './task-outcome.js';
 import {sameAccount} from './pending.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
@@ -36,14 +36,8 @@ async function readAndRecover({directory,api,accountKey}){
     task.status='uncertain';
     if(!task.progressId){task.message='上次提交结果待确认';continue;}
     let result=null,progressError=null;
-    try{result=readProgress(await api.progress(task.progressId,task.shopId));}
+    try{({result,error:progressError}=await queryTaskOutcome(api,task));}
     catch(error){progressError=error;}
-    if(!isVendorFatal(progressError)&&(!result||!['success','failed'].includes(result.state))&&typeof api.batchResult==='function'){
-      try{
-        const log=await api.batchResult(task.progressId,task.shopId);
-        if(['success','failed'].includes(log?.state))result=log;
-      }catch(error){if(isVendorFatal(error))progressError=error;}
-    }
     if(isVendorFatal(progressError)){task.message='上次结果待确认：'+safeReason(progressError);break;}
     if(!result){task.message='上次结果查询失败：'+safeReason(progressError);continue;}
     if(result.state==='success'){
