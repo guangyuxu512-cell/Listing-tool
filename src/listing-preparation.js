@@ -57,8 +57,8 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   let sizeTemplate=report.sizeTemplate;
   const otherShop=report.sizeTemplateShopId && String(report.sizeTemplateShopId)!==String(target.shop.id);
   const sizeDimension=(snapshot.specGroups||[]).some(group=>/尺码|鞋码|码数/.test(String(group.name||'')));
-  if(report.reusedCheck && ((sizeTemplate && (otherShop || report.sizeTemplateAccountMatches===false)) ||
-      (report.templateStateUnknown && sizeDimension))){
+  const needsTargetRule=otherShop || report.sizeTemplateAccountMatches===false || report.templateStateUnknown;
+  if(report.reusedCheck && needsTargetRule && (sizeTemplate || sizeDimension)){
     if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺尺码模板');
     const rule=await metadataCache.get(['rule',target.shop.id,leaf],()=>api.productRule(target.shop.id,leaf));
     const requires=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;

@@ -29,11 +29,14 @@ test('跨店复用商品检查时，为目标店匹配自己的尺码模板',asy
       skuInfo:{goodsSku:[{name:1,label:'尺码',value:[{value:2,label:'M',pic:null}]}],
         goodsSkuDetail:[{price:10,quantity:4,itemNo:'code',douYinSkuDetailExtra:{skuStatus:true},
           skus:[{kid:1,k:'尺码',vid:2,v:'M'}]}]}}});
-  const result=await prepareListing({api,auth:{token:'x',gwfp:'y'},fetcher,engine,template:{},
-    metadataCache:new BatchCache(),mediaCache:mediaCache(),isStopped:()=>false,
-    target:{shop:{id:'102'},freightId:'77'},report:{category,reusedCheck:true,sizeTemplate:{id:'source-template'},
-      sizeTemplateShopId:'101',sizeTemplateAccountMatches:true},detail,snapshot,carrier,supplierSkus:{},
-    requiresSupplier:false,saleType:1,usingPool:false});
-  assert.deepEqual(calls,[['rule','102'],['templates','102']]);
-  assert.equal(result.payload.shopShelvesParams[0].itemParam[0].sizeInfoTemplateId,'target-template');
+  for(const sizeTemplate of [{id:'source-template'},null]){
+    calls.length=0;
+    const result=await prepareListing({api,auth:{token:'x',gwfp:'y'},fetcher,engine,template:{},
+      metadataCache:new BatchCache(),mediaCache:mediaCache(),isStopped:()=>false,
+      target:{shop:{id:'102'},freightId:'77'},report:{category,reusedCheck:true,sizeTemplate,
+        sizeTemplateShopId:'101',sizeTemplateAccountMatches:true},detail,snapshot,carrier,supplierSkus:{},
+      requiresSupplier:false,saleType:1,usingPool:false});
+    assert.deepEqual(calls,[['rule','102'],['templates','102']]);
+    assert.equal(result.payload.shopShelvesParams[0].itemParam[0].sizeInfoTemplateId,'target-template');
+  }
 });
