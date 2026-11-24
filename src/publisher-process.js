@@ -4,6 +4,7 @@ import {fork} from 'node:child_process';
 import {JOB_FILENAME} from './account-journal.js';
 import {safeMessage} from './safe-message.js';
 import {mergeStoreJournals} from './recovery.js';
+import {writeJournal} from './journal-store.js';
 
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
@@ -47,7 +48,7 @@ export class PublisherProcess {
             if(fs.statSync(file).mtimeMs>=started-1000){
               this.job=JSON.parse(fs.readFileSync(file,'utf8'));
               if(mergeStoreJournals(this.directory,this.job,this.job.accountKey)){
-                const temp=file+'.tmp';fs.writeFileSync(temp,JSON.stringify(this.job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);
+                writeJournal(file,this.job);
               }
             }
           }catch(error){
@@ -63,8 +64,8 @@ export class PublisherProcess {
                   if(!task.carrier?.spu||!task.carrier?.co)task.carrierUnknown=true;
                 }
                 try{
-                  const file=path.join(this.directory,JOB_FILENAME),temp=file+'.tmp';
-                  fs.writeFileSync(temp,JSON.stringify(this.job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);
+                  const file=path.join(this.directory,JOB_FILENAME);
+                  writeJournal(file,this.job);
                 }catch{}
               }
             }

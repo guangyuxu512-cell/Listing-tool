@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -157,11 +158,37 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(second_payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['itemNo'],'另一货号')
         self.assertIs(sys.argv,original_argv)
         self.assertIs(legacy.load,original_loader)
-        with patch.object(legacy,'main',side_effect=RuntimeError('模拟转换失败')):
+        # Conversion no longer invokes or mutates the old CLI entry point.
+        with patch.object(legacy,'main',side_effect=RuntimeError('CLI 不应被调用')):
+            self.assertEqual(worker.build(first)['shopReleaseInfo']['shopId'],'99')
+        with patch('legacy_adapter.assemble_payload',side_effect=RuntimeError('模拟转换失败')):
             with self.assertRaisesRegex(RuntimeError,'模拟转换失败'):worker.build(first)
         self.assertIs(sys.argv,original_argv)
         self.assertIs(legacy.load,original_loader)
         self.assertEqual(worker.build(first)['shopReleaseInfo']['shopId'],'99')
+
+    def test_concurrent_conversions_keep_store_and_sku_inputs_isolated(self):
+        import build_shelves as legacy
+        import worker
+        original_argv=sys.argv
+        original_globals=(legacy.SHOP_ID,legacy.PT_SHOP_ID,legacy.SUPPLY_CO,legacy.OFF_SKUS)
+        inputs=[]
+        for number in range(50):
+            data=copy.deepcopy(self.data)
+            data['store']['shopId']=str(number+100)
+            data['store']['shopName']='店铺'+str(number)
+            data['store']['supplierId']=str(number+300)
+            data['snapshot']['skus'][0]['merchantCode']='SKU-'+str(number)
+            data['supplierSkus']['SKU-'+str(number)]=data['supplierSkus'].pop('中文-红')
+            inputs.append(data)
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results=list(pool.map(worker.build,inputs))
+        for number,payload in enumerate(results):
+            self.assertEqual(payload['shopReleaseInfo']['shopId'],str(number+100))
+            self.assertEqual(payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['itemNo'],'SKU-'+str(number))
+            self.assertEqual(payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['coId'],str(number+300))
+        self.assertIs(sys.argv,original_argv)
+        self.assertEqual((legacy.SHOP_ID,legacy.PT_SHOP_ID,legacy.SUPPLY_CO,legacy.OFF_SKUS),original_globals)
 
 
 if __name__ == '__main__':

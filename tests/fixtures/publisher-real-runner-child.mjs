@@ -1,7 +1,7 @@
 import {PublisherRunner} from '../../src/publisher.js';
 import {VendorApi} from '../../src/vendor-api.js';
 import {ParallelStoreRunner} from '../../src/parallel-store-runner.js';
-import {Semaphore} from '../../src/semaphore.js';
+import {ConversionQueue} from '../../src/conversion-queue.js';
 
 let sequence=0,runner;
 const pending=new Map();
@@ -42,12 +42,11 @@ const engine=async input=>({coId:input.carrier.co,categoryData:['11'],saleType:i
         skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
 
 async function start(input){
-  const auth=input.auth,slots=new Semaphore(4),dataCloud=cloud();let manager;
+  const auth=input.auth,slots=new ConversionQueue(4),dataCloud=cloud();let manager;
   const workerFactory=options=>{
     let storeRunner,adapter;
-    const limitedEngine=async value=>{const release=await slots.acquire(storeRunner.stopSignal.signal);
-      try{send({type:'progress',data:{pid:process.pid,engineActive:slots.active}});
-        await new Promise(resolve=>setTimeout(resolve,3));return engine(value);}finally{release();}};
+    const limitedEngine=value=>slots.run(async()=>{send({type:'progress',data:{pid:process.pid,engineActive:slots.active}});
+      await new Promise(resolve=>setTimeout(resolve,3));return engine(value);},storeRunner.stopSignal.signal);
     storeRunner=new PublisherRunner({cloud:dataCloud,api:new VendorApi(auth,fetcher),auth,template:input.template,
       engine:limitedEngine,directory:options.directory,fetcher,sleep:async()=>{},now:()=>100000,
       acquireCarrier:(key,signal)=>acquire('acquire-carrier',key,signal),

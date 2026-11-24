@@ -6,7 +6,7 @@ import {createVendorAuth} from './vendor-auth.js';
 import {createVendorFetcher} from './vendor-transport.js';
 import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
-import {inspectProducts} from './preflight-run.js';
+import {inspectListingSet} from './listing-checks.js';
 import {ListingInspector} from './listing-inspector.js';
 import {validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
@@ -15,12 +15,10 @@ import {PublisherProcess} from './publisher-process.js';
 import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
 import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
-import {isVendorFatal} from './vendor-fatal.js';
 import {journalRevision,retryBackupJobs,carrierPendingInAccount} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
-import {RemoteAgent} from './remote-agent.js';
-import {verificationProgress} from './remote-progress.js';
+import {createWorkspaceRemoteAgent} from './workspace-remote.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {checkReports,publishReports} from './listing-feedback.js';
 import {FeedbackDelivery} from './feedback-delivery.js';
@@ -28,7 +26,6 @@ import {safeMessage} from './safe-message.js';
 import {CarrierPreparation} from './carrier-preparation.js';
 import {RemoteCarrierLock} from './remote-carrier-lock.js';
 import {BatchCache} from './batch-cache.js';
-import path from 'node:path';
 
 export {safeMessage} from './safe-message.js';
 
@@ -340,16 +337,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
           pools.set(groupId,pool);
         }
-        const previousPlatform=await inspector.loadHistory(pool);
+        const history=await inspector.loadHistory(pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
-        let passed=0,failed=0;
-        const progress=completed=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
-          phase:'check',shopId:shop.id,shopName:shop.name,completed,total:pool.length,success:passed,failed});};
-        progress(0);
-        await inspectProducts(pool,productId=>inspector.checkFresh({shop,groupId},productId,{past:previousPlatform,notify:false}),
-          {cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
+        await inspectListingSet({inspector,target:{shop,groupId},productIds:pool,history,cancelled:()=>preflightCancelled,
+          onProgress:value=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',value);},
+          onResult:report=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
-          if(report.issues.length)failed++;else passed++;progress(completed);
           if(unsent.length>=25)flush();
         }});
       }
@@ -418,19 +411,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const results=[];
       for(const target of plan){
         ensureRunning();
-        const previousPlatform=await inspector.loadHistory(target.productIds);
-        ensureRunning();
-        let passed=0,failed=0;
-        const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
-          phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
-          success:passed,failed});};
-        progress(0);
-        const reports=await inspectProducts(target.productIds,productId=>inspector.checkFresh(target,productId,{past:previousPlatform,notify:false}),
-          {cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
-          if(report.issues.length)failed++;else passed++;
+        const reports=await inspectListingSet({inspector,target,productIds:target.productIds,cancelled:()=>preflightCancelled,
+          onProgress:value=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',value);},
+          onResult:report=>{
           unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
           if(unsent.length>=25)flush();
-          progress(completed);
         }});
         results.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports});
       }
@@ -516,83 +501,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     return {stopping:!!(runner||preflightRunning||starting)};
   });
 
-  async function remoteCatalog(){
-    const state=await store.read(),auth=await vendorAuth({refresh:true});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化');
-    const cloud=await cloudClient();
-    const [groups,data]=await Promise.all([cloud.groups(),withVendorFetcher(auth,async fetcher=>{
-      const shops=await listShops(auth,fetcher),freights={};
-      for(const shop of shops.filter(item=>item.enabled)){
-        try{const value=await listFreight(auth,shop.id,fetcher);
-          freights[shop.id]=value.items.map(({id,name})=>({id,name}));}
-        catch(error){if(isVendorFatal(error))throw error;}
-      }
-      return {shops,freights};
-    })]);
-    const latest=await store.read();
-    if(latest.remote?.accountKey!==auth.accountKey || latest.vendor?.profileId!==state.remote.profileId)
-      throw new Error('浏览器账号已变化');
-    const selected=(latest.selected.shopIds||[]).map(shopId=>({shopId,...(latest.selected.shopSettings?.[shopId]||{})}))
-      .filter(row=>row.groupId&&row.freightId).map(({shopId,groupId,freightId})=>({shopId,groupId,freightId}));
-    return {...data,groups,selected};
-  }
-
-  async function executeRemote(task,hooks){
-    const state=await store.read(),auth=await vendorAuth({refresh:true});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
-    let finish,started=false,lastProgress={};
-    if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:true});
-    const finished=new Promise(resolve=>{finish=resolve;});
-    const sender={isDestroyed:()=>!remoteSender||remoteSender.isDestroyed(),send:(channel,value)=>{
-      if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);
-      if(channel==='publisher:progress'){lastProgress=value;hooks.onProgress(value);}
-      if(channel==='publisher:verification'){
-        const progress=verificationProgress(lastProgress,value?.state);
-        if(progress)hooks.onProgress(progress);
-      }
-      if(channel==='publisher:finished')finish(value);
-    }};
-    try{
-      const checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true});
-      if(checked.blocked)return {status:'error',error:'上次提交结果待确认',requiresReview:true};
-      const rows=(checked.results||[]).flatMap(result=>result.reports.map(report=>({
-        shopId:result.shopId,shopName:result.shopName,productId:report.id,title:report.title||'',
-        status:'failed',message:(report.issues||[]).join('；')})));
-      if(!checked.results?.some(result=>result.reports.some(report=>!report.issues.length)))
-        return {status:'finished',tasks:rows};
-      if(!prepared||prepared.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
-      prepared.remoteTaskId=task.taskId;
-      const currentIds=new Set(rows.map(row=>JSON.stringify([row.shopId,row.productId])));
-      const result=await handlers.get('start')({planId:checked.planId},{sender});
-      if(!result?.started)return {status:'error',error:'任务未启动'};
-      started=true;
-      const outcome=await finished;
-      return {...outcome,requiresReview:outcome.status==='error',
-        tasks:(outcome.tasks||[]).filter(row=>currentIds.has(JSON.stringify([row.shopId,row.productId])))};
-    } catch(error) {
-      if(started)error.requiresReview=true;
-      throw error;
-    } finally {
-      if(!started&&remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:false});
-    }
-  }
-
-  async function recoverRemote(taskId){
-    const state=await store.read(),auth=await vendorAuth({refresh:false});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)return null;
-    const file=path.join(directoryFor(auth.accountKey),'publisher-job.json');
-    let job;try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}
-    if(job.remoteTaskId!==taskId || !Array.isArray(job.tasks) || !['finished','stopped'].includes(job.status))return null;
-    return {status:job.status,tasks:job.tasks};
-  }
-
-  remoteAgent=new RemoteAgent({store,execute:executeRemote,recover:recoverRemote,catalog:remoteCatalog,
-    busy:()=>!!(runner||preflightRunning||starting||connecting),
-    isReady:async()=>{
-      const state=await store.read();
-      try{return !!(await (await bitService()).ports())[state.vendor?.profileId];}
-      catch{return false;}
-    },...remoteAgentOptions});
+  remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
+    directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,
+    isBusy:()=>!!(runner||preflightRunning||starting||connecting),options:remoteAgentOptions});
   register('remote-pair',async input=>{
     requireIdle();
     if(!await remoteAgent.isReady())throw new Error('请先打开所选比特窗口');

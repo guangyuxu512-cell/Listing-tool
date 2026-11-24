@@ -1,0 +1,57 @@
+import {categoryProperties,listFreight} from './shops.js';
+import {safeId} from './identifiers.js';
+import {prepareProductMedia} from './product-media.js';
+import {clearWhiteGroundImage} from './product-images.js';
+import {applySizeTemplate} from './size-template.js';
+import {adaptAttributes} from './attribute-adapter.js';
+import {validatePayload} from './listing-payload.js';
+
+const clone=value=>JSON.parse(JSON.stringify(value));
+const text=value=>String(value??'').trim();
+
+function brandName(detail){
+  const attrs=detail.targetAttributes?.length?detail.targetAttributes:(detail.sourceAttributes||[]);
+  const brand=attrs.find(item=>text(item.name)==='品牌');
+  const values=(brand?.values||[]).map(text).filter(Boolean);
+  if(!values.length && Array.isArray(brand?.valueItems))values.push(...brand.valueItems.map(item=>text(item.name)).filter(Boolean));
+  if(new Set(values).size!==1)throw new Error('商品品牌未填写或不唯一');
+  return values[0];
+}
+
+// Resolve shop-specific metadata and build a checked payload. This module does
+// not submit a product or write to the product library.
+export async function prepareListing({api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
+  target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool}){
+  const [store,freightData,channel]=await Promise.all([api.store(carrier,target.shop.id),
+    metadataCache.get(['freight',target.shop.id],()=>listFreight(auth,target.shop.id,fetcher)),
+    api.platform(carrier)]);
+  const freight=freightData.items.find(item=>item.id===target.freightId);
+  if(!freight)throw new Error('运费模板已不可用');
+  if(channel && ((channel.itemSpuId!=null&&String(channel.itemSpuId)!==carrier.spu)||
+    (channel.itemCoId!=null&&String(channel.itemCoId)!==carrier.co)))
+    throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:usingPool?'CARRIER_INVALID':''});
+  let sourceBase=channel;
+  if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;}}
+  if(!sourceBase || typeof sourceBase!=='object'||Array.isArray(sourceBase))
+    throw Object.assign(new Error('聚水潭商品资料不可用'),{code:usingPool?'CARRIER_INVALID':''});
+  carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
+  const category=report.category;
+  if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
+  ({detail,snapshot}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal}));
+  if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
+  const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
+    .sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
+  if(!firstImage)throw new Error('商品主图缺失');
+  const leaf=category.at(-1).id,name=brandName(detail);
+  const [properties,brand,forecast]=await Promise.all([
+    metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher)),
+    metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
+    api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
+  ]);
+  detail=adaptAttributes(detail,properties);
+  const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,store,freight,brand,carrier,
+    forecast,supplierSkus,requiresSupplier,saleType}));
+  applySizeTemplate(payload,report.sizeTemplate);
+  validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
+  return {sourceBase,payload,category,brand};
+}

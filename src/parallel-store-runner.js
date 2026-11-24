@@ -3,6 +3,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {JOB_FILENAME} from './account-journal.js';
 import {validSaleType} from './sale-mode.js';
+import {writeJournal} from './journal-store.js';
 
 const idPattern=/^\d{1,32}$/;
 const taskKey=task=>JSON.stringify([String(task.shopId),String(task.productId)]);
@@ -26,9 +27,9 @@ export class ParallelStoreRunner {
   stopOthers(origin){this.stopRequested=true;this.stopSignal.abort();for(const worker of this.workers)if(worker!==origin)worker.stop();}
 
   save(){
-    const file=path.join(this.directory,JOB_FILENAME),tmp=file+'.tmp';
+    const file=path.join(this.directory,JOB_FILENAME);
     fs.mkdirSync(this.directory,{recursive:true});
-    fs.writeFileSync(tmp,JSON.stringify(this.job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(tmp,file);
+    writeJournal(file,this.job);
     this.persistedStates=new Map(this.job.tasks.map(task=>[taskKey(task),task.status]));
   }
 
