@@ -11,7 +11,7 @@ import {createVendorPacer} from '../src/vendor-pacer.js';
 const script=fileURLToPath(new URL('./fixtures/publisher-real-runner-child.mjs',import.meta.url));
 const success=data=>new Response(JSON.stringify({success:true,data}),{status:200,headers:{'content-type':'application/json'}});
 
-async function stress(t,shopCount,perShop){
+async function stress(t,shopCount,perShop,candidateCount=1000){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-real-runner-'));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   const shops=Array.from({length:shopCount},(_,i)=>String(i+1));
@@ -19,7 +19,7 @@ async function stress(t,shopCount,perShop){
     productIds:Array.from({length:perShop},(_,i)=>`product-${id}-${i}`)}));
   const results=plan.map(target=>({shopId:target.shop.id,reports:target.productIds.map(id=>({id,title:id,version:'v1',
     category:[{id:'11',name:'类目'}],issues:[]}))}));
-  const candidates=Array.from({length:1000},(_,i)=>({spu:'carrier-'+i,co:'88'}));
+  const candidates=Array.from({length:candidateCount},(_,i)=>({spu:'carrier-'+i,co:'88'}));
   const coordinator=new PublishingCoordinator(),saved=new Map(),progress=new Map(),submitted=[];
   const pids=new Set(),startedShops=new Set();let counter=0,inFlight=0,maxInFlight=0,firstSuccessStarted=0,maxEngines=0;
   const vendor=async(address,options={})=>{
@@ -82,4 +82,4 @@ async function stress(t,shopCount,perShop){
 }
 
 test('一个比特 Worker 并发 20 家店、1000 件模拟商品，资料和结果不串用', {timeout:180000},t=>stress(t,20,50));
-test('一个比特 Worker 并发 50 家店、1000 件模拟商品，资料和结果不串用', {timeout:180000},t=>stress(t,50,20));
+test('一个比特 Worker 用 5000 条候选资料并发 50 店、1000 件模拟商品', {timeout:180000},t=>stress(t,50,20,5000));

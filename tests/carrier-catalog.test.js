@@ -66,7 +66,7 @@ test('认证或平台限频错误会停止准备，不会当成单个货源不�
   assert.ok(f.catalog.read().every(row=>row.checkedAt===0));
 });
 
-test('缓存 1000 条只需分页读取和少量后台核验，不保存图片或完整商品',async t=>{
+test('缓存 5000 条只需分页读取和少量后台核验，不保存图片或完整商品',async t=>{
   const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
   let pages=0,checks=0;
   const api={listSources:async page=>{pages++;return Array.from({length:20},(_,i)=>({
@@ -74,7 +74,20 @@ test('缓存 1000 条只需分页读取和少量后台核验，不保存图片�
     image:'https://example.test/never-save.jpg'}));},
     platform:async()=>{checks++;return {id:'verified'};},supplier:async()=>null};
   const rows=await f.catalog.refresh(api);
-  assert.equal(rows.length,1000);assert.equal(pages,50);assert.equal(checks,20);
+  assert.equal(rows.length,5000);assert.equal(pages,250);assert.equal(checks,20);
   const file=path.join(f.directory,'carrier-catalog.json'),bytes=fs.readFileSync(file);
-  assert.ok(bytes.length<300_000);assert.doesNotMatch(bytes.toString(),/never-save|https:/);
+  assert.ok(bytes.length<750_000);assert.doesNotMatch(bytes.toString(),/never-save|https:/);
+  t.diagnostic('5000 条模拟候选标识占用 '+bytes.length+' 字节');
+});
+
+test('旧容量缓存升级后重新扫描，新容量完成后短期内复用',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.catalog.save([{spu:'old',co:'11',listedAt:1_000_000,checkedAt:0}],1_000_000);
+  let pages=0;
+  const api={listSources:async page=>{pages++;return Array.from({length:20},(_,i)=>({
+    itemSpuId:String((page-1)*20+i+1),itemCoId:'11'}));},platform:async()=>({id:'ok'}),supplier:async()=>null};
+  assert.equal((await f.catalog.refresh(api,{targetCount:60,maxPages:3})).length,60);
+  assert.equal(pages,3);
+  assert.equal((await f.catalog.refresh(api,{targetCount:60,maxPages:3})).length,60);
+  assert.equal(pages,3);
 });

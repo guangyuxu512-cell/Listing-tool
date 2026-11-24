@@ -30,3 +30,11 @@ test('资料全部占用时等待释放，停止任务可以取消等待',async(
   stop.abort();await assert.rejects(waiting,{code:'STOPPED'});
   a();b();assert.equal(c.carriers.size,0);
 });
+
+test('5000 条候选只抽一次随机起点，并避开占用记录',async()=>{
+  const candidates=Array.from({length:5000},(_,index)=>({spu:'source-'+index,co:'1'}));
+  let randomCalls=0,attempts=0;
+  const selected=await reservePreparedCarrier({candidates,pick:size=>{randomCalls++;assert.equal(size,5000);return 4999;},
+    tryAcquire:async()=>{attempts++;return attempts===1?null:()=>{};}});
+  assert.equal(randomCalls,1);assert.equal(attempts,2);assert.equal(selected.carrier.spu,'source-0');selected.release();
+});

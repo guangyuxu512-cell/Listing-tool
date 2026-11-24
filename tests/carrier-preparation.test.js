@@ -30,7 +30,7 @@ test('已关闭窗口的准备器不会重新开始，离线登录不会发起�
   await worker.close();worker.start();assert.equal(worker.active,null);
 });
 
-test('首次上架只等待第一页候选资料，不等待完整 1000 条扫描',async t=>{
+test('首次上架只等待第一页候选资料，不等待完整资料扫描',async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'first-carrier-page-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   const worker=new CarrierPreparation({getAuth:async()=>null,openTransport:async()=>null,directoryFor:()=>directory});
   let pages=0,checks=0;

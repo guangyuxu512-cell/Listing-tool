@@ -14,7 +14,7 @@ export class CarrierPreparation {
   snapshot(accountKey) { return this.makeCatalog(accountKey).snapshot(); }
 
   // A first-time user can start after the first usable list page. The rest of
-  // the 1000-item scan continues in the background after the batch.
+  // the larger catalogue scan continues in the background after the batch.
   async ensureFirstPage(accountKey,api,signal){
     const catalog=this.makeCatalog(accountKey),cached=catalog.snapshot();
     if(cached.length)return cached;

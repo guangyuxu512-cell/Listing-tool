@@ -60,7 +60,7 @@ export class VendorApi {
       co:safeId(matched[0].itemCoId||matched[0].supplierCoId,'货源供应商 ID')};
   }
   async listSources(pageNum,{signal}={}){
-    if(!Number.isInteger(pageNum)||pageNum<1||pageNum>100)throw new Error('分销列表页码无效');
+    if(!Number.isInteger(pageNum)||pageNum<1||pageNum>250)throw new Error('分销列表页码无效');
     return this.request('/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList',{method:'POST',signal,
       body:{pageNum,pageSize:20,searchType:1,sort:'partnerSpu.SHELVES_TIME DESC, partnerSpu.ID ASC'}});
   }

@@ -2,6 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {VendorApi} from '../src/vendor-api.js';
 
+test('资料池可读取至第 250 页，拒绝越界页码',async()=>{
+  let body;
+  const api=new VendorApi({token:'test',gwfp:'test'},async(_url,options)=>{
+    body=JSON.parse(options.body);return {ok:true,json:async()=>({success:true,data:[]})};
+  });
+  assert.deepEqual(await api.listSources(250),[]);
+  assert.equal(body.pageNum,250);assert.equal(body.pageSize,20);
+  await assert.rejects(api.listSources(251),/页码无效/);
+});
+
 test('预测未命中时沿用商品库的类目，不强制改成别的类目',async()=>{
   const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,json:async()=>({success:true,data:[
     {categoryForecastList:[{forecastCategory:[{categoryId:'99',categoryRecommendId:'rec'}]}]}]})}));
