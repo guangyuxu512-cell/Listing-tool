@@ -78,6 +78,7 @@ function createWindow(store, boundProfile = null) {
     directoryFor:key => accountJournal(dataRoot, key, legacyOwner), publishCoordinator, templatePath, buildPayload,
     carrierPending:(accountKey,key) => carrierPendingElsewhere(dataRoot, accountKey, key, legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
+    carrierPreparationEnabled:true,
     publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory
   });
   workspaces.set(senderId, workspace);

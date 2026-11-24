@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from carrier_registry import CarrierRegistry, create_tables
 
 API = '/listing-api/v1'
 ADMIN = '/listing/admin'
@@ -138,6 +139,7 @@ class Store:
                   update_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                   UNIQUE(worker_id,request_id));
             ''')
+            create_tables(db)
 
     @contextmanager
     def connection(self):
@@ -430,6 +432,7 @@ class Store:
 
 
 def make_handler(store,admin_key,public_origin):
+    carriers=CarrierRegistry(store,ApiError)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*_):
             pass  # Never log bearer tokens, pairing codes or product payloads.
@@ -499,6 +502,10 @@ def make_handler(store,admin_key,public_origin):
             if self.command=='POST' and path==API+'/worker/pair':return 200,store.pair(self.body()),None
             if self.command=='POST' and path==API+'/worker/heartbeat':return 200,store.heartbeat(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/claim':return 200,carriers.claim(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/touch':return 200,carriers.touch(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/writing':return 200,carriers.mark_writing(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/release':return 200,carriers.release(self.auth('worker'),self.body()),None
             match=re.fullmatch(re.escape(API)+r'/worker/tasks/([a-f0-9]{32})',path)
             if self.command=='POST' and match:return 200,store.update(self.auth('worker'),match.group(1),self.body(MAX_RESULT_BODY)),None
             if self.command=='POST' and path==API+'/tasks':

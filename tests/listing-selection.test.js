@@ -32,3 +32,14 @@ test('不能选择重复店铺或其他账号的店铺',async()=>{
   await assert.rejects(selectListingPlan({targets:[{...targets[0],shopId:'999'}],shops,cloud,
     readFreight:freight,completed:[],relatedPending:[]}),/不在当前聚水潭账号/);
 });
+
+test('边检查边上架时不等待 50 家店的运费查询，保留每店选择供执行时核实',async()=>{
+  const manyTargets=Array.from({length:50},(_,i)=>({shopId:String(i+1),groupId,freightId:String(1000+i)}));
+  const manyShops=manyTargets.map(row=>({id:row.shopId,name:'店'+row.shopId,enabled:true}));
+  const cloud={groups:async()=>[{id:groupId}],products:async()=>({items:ids.map(id=>({id})),total:ids.length})};
+  let freightReads=0;
+  const plan=await selectListingPlan({targets:manyTargets,shops:manyShops,cloud,completed:[],relatedPending:[],deferFreight:true,
+    readFreight:async()=>{freightReads++;throw new Error('不应提前查询');}});
+  assert.equal(plan.length,50);assert.equal(freightReads,0);
+  for(const row of plan)assert.equal(row.freightId,manyTargets.find(x=>x.shopId===row.shop.id).freightId);
+});

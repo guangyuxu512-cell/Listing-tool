@@ -13,7 +13,7 @@
     <details id="settings" class="card settings">
       <summary>连接设置 <span id="connectionStatus"></span></summary>
       <div class="connections">
-        <section><h2>聚水潭账号 <span id="vendorStatus" class="subtle"></span></h2>
+        <section><h2>聚水潭账号 <span id="vendorStatus" class="subtle"></span> <span id="carrierStatus" class="subtle"></span></h2>
           <div class="line"><select id="window" aria-label="比特窗口"><option value="">选择比特窗口</option></select><button id="windows">刷新</button><button id="vendorConnect" class="primary">读取登录</button></div>
           <details class="api"><summary>比特 API 设置</summary><div class="line"><input id="bitPort" type="number" min="1024" max="65535" aria-label="比特 API 端口" placeholder="端口"><input id="bitKey" type="password" autocomplete="new-password" placeholder="API 密钥（可选）"><button id="bitSave">保存</button></div></details>
         </section>
@@ -46,6 +46,7 @@
   <dialog id="workspaceDialog"><div class="toolbar"><h2>另开上架窗口</h2><button id="closeWorkspace">关闭</button></div>
     <div class="line"><select id="workspaceProfile" aria-label="选择另一个比特窗口"></select><button id="workspaceOpen" class="primary">打开</button></div><p id="workspaceStatus" class="subtle" role="status" hidden></p>
   </dialog>
+  <script src="progress-view.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -63,6 +63,7 @@ export async function pendingLocks({tasks,cloud,template}){
   const fallback={spu:String(template?.shopShelvesParams?.[0]?.itemParam?.[0]?.itemSpuId||''),co:String(template?.coId||'')};
   const keys=new Set();let unknown=false;
   for(const task of tasks){
+    if(task.carrierUnknown===true){unknown=true;continue;}
     if(task.carrier?.spu && task.carrier?.co){keys.add(carrierKey(task.carrier));continue;}
     if(!fallback.spu||!fallback.co){unknown=true;continue;}
     // Older versions did not save the carrier. Non-JST products always used

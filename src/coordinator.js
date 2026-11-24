@@ -40,6 +40,12 @@ export class PublishingCoordinator {
   async acquireCarrier(key, signal) {
     while (this.carriers.has(key)) await waitForCarrier(this.carriers.get(key), signal);
     checkStopped(signal);
+    return this.tryAcquireCarrier(key,signal);
+  }
+
+  tryAcquireCarrier(key, signal) {
+    checkStopped(signal);
+    if(this.carriers.has(key))return null;
     let releaseWaiting;
     const released = new Promise(resolve => { releaseWaiting = resolve; });
     this.carriers.set(key, released);

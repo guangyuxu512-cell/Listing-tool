@@ -113,7 +113,7 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
   if(additional.length)report.supplierAttributes=additional;
   if(!brandFilled)report.warnings.push('品牌为空，本次上架使用无品牌');
   if(detail.product?.source_platform!=='jushuitan')
-    report.warnings.push('非聚水潭商品沿用固定资料，提交会改写该资料；请核对实际货源');
+    report.warnings.push('非聚水潭商品会更新聚水潭承载资料，请核对实际货源');
   try {
     const tree={categoryTree:parentId=>categoryTree(auth,shopId,parentId,fetcher)};
     const hasCloudCategory=(Array.isArray(detail.targetCategory)&&detail.targetCategory.length)||String(detail.product?.category_path||'').trim();

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {recoverPrevious} from '../src/recovery.js';
+import {recoverPrevious,releaseResolvedCarrierLeases} from '../src/recovery.js';
 import {visibleJob} from '../src/pending.js';
 
 function job(status='uncertain'){
@@ -48,4 +48,52 @@ test('进度仍显示处理中时，用铺货日志恢复真实失败原因',asy
       assert.equal(id,'p1');assert.equal(shop,'1');return {state:'failed',message:'上架失败：请选择尺码模板'};
     }}});
   assert.equal(recovered.tasks[0].status,'failed');assert.match(recovered.tasks[0].message,/尺码模板/);
+});
+
+test('恢复时只释放已经确认结果的原占用，未确认记录继续保留',async()=>{
+  const directory=job(),file=path.join(directory,'publisher-job.json');
+  const data=JSON.parse(fs.readFileSync(file,'utf8'));
+  data.tasks=[{shopId:'1',productId:'done',status:'success',carrierLeaseId:'lease-done'},
+    {shopId:'1',productId:'waiting',status:'uncertain',carrierLeaseId:'lease-waiting'}];
+  fs.writeFileSync(file,JSON.stringify(data));const released=[];
+  await releaseResolvedCarrierLeases({directory,job:data,accountKey:'account-a',releaseConfirmed:async id=>released.push(id)});
+  assert.deepEqual(released,['lease-done']);
+  const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.equal(saved.tasks[0].carrierLeaseId,undefined);assert.equal(saved.tasks[1].carrierLeaseId,'lease-waiting');
+});
+
+test('协调服务断线时保留占用编号，不覆盖可恢复记录',async()=>{
+  const directory=job(),file=path.join(directory,'publisher-job.json');
+  const data=JSON.parse(fs.readFileSync(file,'utf8'));data.tasks[0].status='success';data.tasks[0].carrierLeaseId='lease-done';
+  fs.writeFileSync(file,JSON.stringify(data));
+  await assert.rejects(releaseResolvedCarrierLeases({directory,job:data,accountKey:'account-a',
+    releaseConfirmed:async()=>{throw new Error('断线');}}),/断线/);
+  assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).tasks[0].carrierLeaseId,'lease-done');
+});
+
+test('主进程中断时合并各店独立记录，已确认结果不会被旧记录覆盖',async()=>{
+  const directory=job(),file=path.join(directory,'publisher-job.json'),data=JSON.parse(fs.readFileSync(file,'utf8'));
+  data.id='12345678-1234-1234-1234-123456789012';data.status='running';data.workerShops=['1','2'];
+  data.tasks=[{shopId:'1',productId:'item1',status:'queued'},{shopId:'2',productId:'item2',status:'queued'}];
+  fs.writeFileSync(file,JSON.stringify(data));
+  for(const [shopId,status] of [['1','watching'],['2','success']]){
+    const folder=path.join(directory,'store-workers',data.id,shopId);fs.mkdirSync(folder,{recursive:true});
+    fs.writeFileSync(path.join(folder,'publisher-job.json'),JSON.stringify({parentJobId:data.id,accountKey:'account-a',
+      tasks:[{shopId,productId:shopId==='1'?'item1':'item2',status,progressId:'p-'+shopId}]}));
+  }
+  let checks=0;
+  const api={progress:async()=>{checks++;return {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};}};
+  const first=await recoverPrevious({directory,accountKey:'account-a',api});
+  assert.equal(first.status,'stopped');assert.deepEqual(first.tasks.map(row=>row.status),['success','success']);assert.equal(checks,1);
+  const second=await recoverPrevious({directory,accountKey:'account-a',api});
+  assert.deepEqual(second.tasks.map(row=>row.status),['success','success']);assert.equal(checks,1);
+});
+
+test('店铺记录包含未知商品时停止恢复，避免跨店覆盖结果',async()=>{
+  const directory=job(),file=path.join(directory,'publisher-job.json'),data=JSON.parse(fs.readFileSync(file,'utf8'));
+  data.id='12345678-1234-1234-1234-123456789012';data.workerShops=['1'];fs.writeFileSync(file,JSON.stringify(data));
+  const folder=path.join(directory,'store-workers',data.id,'1');fs.mkdirSync(folder,{recursive:true});
+  fs.writeFileSync(path.join(folder,'publisher-job.json'),JSON.stringify({parentJobId:data.id,accountKey:'account-a',
+    tasks:[{shopId:'2',productId:'other',status:'success'}]}));
+  await assert.rejects(recoverPrevious({directory,accountKey:'account-a',api:{}}),/未知商品/);
 });

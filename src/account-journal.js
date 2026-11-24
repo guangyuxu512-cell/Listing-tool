@@ -80,3 +80,14 @@ export function carrierPendingElsewhere(root, accountKey, carrierKey, legacyOwne
   return (legacy.tasks || []).some(task => holds(task, owner)) ||
     (legacy.pendingTasks || []).some(task => holds(task, task.accountKey || owner));
 }
+
+// Other workers for the same account have their current state merged into
+// this journal before releasing a carrier.
+export function carrierPendingInAccount(directory,carrierKey) {
+  const file=path.join(directory,JOB_FILENAME);
+  let job;
+  try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch(error){if(error.code==='ENOENT')return false;throw error;}
+  const states=new Set(['upserting','submitting','watching','uncertain']);
+  return [...(job.tasks||[]),...(job.pendingTasks||[])].some(task=>states.has(task.status)&&task.carrier?.spu&&task.carrier?.co&&
+    JSON.stringify([String(task.carrier.spu),String(task.carrier.co)])===carrierKey);
+}

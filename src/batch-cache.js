@@ -19,4 +19,5 @@ export class BatchCache {
     this.entries.set(key,entry);
     return structuredClone(await entry.value);
   }
+  delete(parts) { this.entries.delete(JSON.stringify(parts)); }
 }

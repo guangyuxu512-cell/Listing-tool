@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 let config={},shops=[],groups=[],busy=false,stopRequested=false,lastResults=[],pendingSaves=Promise.resolve(),statusVersion=0;
 const shopSelections=new Set(),freightLists=new Map(),shopOptions=new Map(),progress=new Map();
+const progressView=createProgressView(document);
 
 const title=(text,type='')=>{statusVersion++;$('status').textContent=text;$('status').className='status '+type;return statusVersion;};
 async function call(fn,input){const result=await fn(input);if(!result?.ok)throw new Error(result?.error||'操作失败');return result.data;}
@@ -11,11 +12,16 @@ async function task(text,fn){
 }
 function persist(fn){const result=pendingSaves.then(fn);pendingSaves=result.catch(()=>{});return result;}
 function option(select,label,value){const x=document.createElement('option');x.textContent=label;x.value=value;select.append(x);}
+function showCarrierStatus(state){
+  $('carrierStatus').textContent=state?.preparing?'· 准备候选资料'+(state.ready?' '+state.ready+' 条':''):
+    state?.error?'· 资料准备暂不可用':state?.ready?'· 候选资料 '+state.ready+' 条':'';
+}
 function applyConfig(c){
   config=c;$('cloudBase').value=c.cloudBase;$('bitPort').value=c.bitPort;
   $('cloudToken').value='';$('cloudToken').placeholder=c.hasCloudToken?'已保存':'商品库 Token';
   $('bitKey').value='';$('bitKey').placeholder=c.hasBitKey?'已保存':'API 密钥（可选）';
   $('vendorStatus').textContent=c.hasVendor?c.profileName+' · 已保存':'';
+  showCarrierStatus(c.hasVendor?c.carrierPreparation:null);
   $('activeProfile').textContent=c.profileName||'';$('activeProfile').hidden=!c.profileName;
   $('cloudStatus').textContent=c.hasCloudToken?'已保存':'';
   $('remoteBase').value=c.remote?.base||'';$('remoteStatus').textContent=c.remote?.status||'未配对';
@@ -44,9 +50,9 @@ function fillShops(items,keep=[]){
   for(const id of keep)if(items.some(x=>x.id===id&&x.enabled))shopSelections.add(id);
   drawShops();
 }
-async function loadShops(){
+async function loadShops(force=false){
   try{
-    const items=await call(publisher.shops),latest=await call(publisher.config);
+    const items=await call(publisher.shops,{force}),latest=await call(publisher.config);
     if(latest.accountVersion!==config.accountVersion){shopOptions.clear();freightLists.clear();progress.clear();lastResults=[];$('showResults').hidden=true;}
     applyConfig(latest);fillShops(items,latest.shopIds||[]);
   }
@@ -84,6 +90,7 @@ async function saveShopSettings(shopId){
 }
 function drawShops(){
   const holder=$('shops');holder.replaceChildren();
+  progressView.reset();
   $('shopCount').textContent=shops.length?'已选 '+shopSelections.size+' / '+shops.length+' 家':'';
   if(!shops.length){const empty=document.createElement('span');empty.className='subtle';empty.textContent='请先连接聚水潭';holder.append(empty);return;}
   const headings=document.createElement('div');headings.className='shop-head';
@@ -118,14 +125,7 @@ function drawShops(){
     count.oninput=()=>{settings.count=count.value;};
     count.onchange=()=>task('保存数量…',()=>persist(()=>saveShopSettings(shop.id)));
     top.append(group,freight,count);row.append(top);
-    const p=progress.get(shop.id);
-    if(p){const line=document.createElement('div');line.className='progress-line';
-      const bar=document.createElement('progress');bar.max=p.total||1;bar.value=p.completed||0;
-      const text=document.createElement('span');text.textContent=(p.phase==='check'?'准备 ':'提交 ')+p.completed+'/'+p.total+
-        (p.phase==='check'?'':'　已提交 '+p.success+'　失败 '+p.failed+(p.uncertain?'　待确认 '+p.uncertain:'')+
-          (p.deferred?'　暂缓 '+p.deferred:'')+(p.current?'　'+p.current:''));
-      line.append(bar,text);row.append(line);
-    }
+    progressView.bind(shop.id,row,progress.get(shop.id));
     holder.append(row);
   }
 }
@@ -181,6 +181,7 @@ async function connectVendor(profileId){
   applyConfig(x.config);fillShops(x.shops,x.config.shopIds||[]);await loadSelectedFreights();await loadPrevious();
 }
 $('vendorConnect').onclick=()=>task('读取聚水潭店铺…',()=>connectVendor($('window').value));
+publisher.onCarrierPreparation(showCarrierStatus);
 $('openWorkspace').onclick=async()=>{
   const dialog=$('workspaceDialog'),select=$('workspaceProfile'),status=$('workspaceStatus');
   if(dialog.open)return;
@@ -227,7 +228,7 @@ $('cloudConnect').onclick=()=>task('连接商品库…',async()=>{
   applyConfig(x.config);groups=x.groups;drawShops();
 });
 $('refreshData').onclick=()=>task('刷新中…',async()=>{
-  await pendingSaves;freightLists.clear();await Promise.all([loadShops(),loadGroups()]);await loadSelectedFreights();
+  await pendingSaves;freightLists.clear();await Promise.all([loadShops(true),loadGroups()]);await loadSelectedFreights();
 });
 $('selectShops').onclick=()=>task('读取运费模板…',async()=>{
   for(const shop of shops)if(shop.enabled)shopSelections.add(shop.id);
@@ -246,7 +247,7 @@ $('showResults').onclick=async()=>{
 $('saleType').onchange=()=>{
   $('start').textContent=({'0':'开始上架','1':'存入草稿','2':'放入仓库'})[$('saleType').value]||'开始执行';
 };
-publisher.onProgress(data=>{progress.set(data.shopId,data);drawShops();});
+publisher.onProgress(data=>{progress.set(data.shopId,data);progressView.update(data.shopId,data);});
 publisher.onFeedback(data=>{$('feedbackStatus').hidden=!data.pending&&!data.attention;$('feedbackStatus').textContent=data.message||'';});
 publisher.onRemoteState(data=>{
   if(data.busy){stopRequested=false;setBusy(true);title('远程任务处理中…');}

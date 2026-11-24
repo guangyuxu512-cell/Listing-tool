@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createVendorPacer,VENDOR_REQUEST_GAP_MS,VENDOR_COOLDOWN_MS} from '../src/vendor-pacer.js';
+import {requestTiming} from '../src/network-timeout.js';
 
 const url='https://gyl.scm121.com/api/test';
 const reply=body=>({ok:true,status:200,clone:()=>({json:async()=>body}),json:async()=>body});
@@ -11,6 +12,21 @@ test('同一窗口的平台请求串行且至少间隔两秒',async()=>{
   const fetcher=gate.wrap(async()=>{starts.push(clock);return reply({success:true});});
   await Promise.all([fetcher(url,{}),fetcher(url,{}),fetcher(url,{})]);
   assert.deepEqual(starts,[1000,1000+VENDOR_REQUEST_GAP_MS,1000+2*VENDOR_REQUEST_GAP_MS]);
+});
+
+test('多店请求排队超过网络超时时间也不会提前超时，网络计时从发送开始',async()=>{
+  const gate=createVendorPacer({minGap:2});let sent=0;
+  const fetcher=gate.wrap(async(_url,options)=>{sent++;assert.equal(options.signal.aborted,false);return reply({success:true});});
+  const values=await Promise.all(Array.from({length:50},()=>fetcher(url,requestTiming(fetcher,20))));
+  assert.equal(values.length,50);assert.equal(sent,50);
+});
+
+test('网络请求真正发出后仍受超时限制',async()=>{
+  const fetcher=createVendorPacer({minGap:0}).wrap((_url,options)=>new Promise((_,reject)=>{
+    options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+  }));
+  await assert.rejects(Promise.race([fetcher(url,requestTiming(fetcher,10)),
+    new Promise((_,reject)=>setTimeout(()=>reject(new Error('超时没有触发')),100))]),{name:'TimeoutError'});
 });
 
 test('收到平台限频后停止队列并通知工作区，冷却后才允许再次发送',async()=>{
