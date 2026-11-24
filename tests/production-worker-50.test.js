@@ -80,3 +80,66 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
   assert.equal(new Set(submitted).size,50);assert.equal(coordinator.carriers.size,0);
   for(const row of job.tasks)assert.equal(row.result.productId,'posted-'+row.shopId);
 });
+
+test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
+  {timeout:180000,skip:process.platform!=='win32'},async t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'production-worker-shared-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const script=path.join(directory,'publisher-child.cjs');
+  esbuild.buildSync({entryPoints:['src/publisher-child.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+    external:['electron','bufferutil','utf-8-validate'],outfile:script,logLevel:'silent'});
+  const productId='manual:12345678',shops=Array.from({length:50},(_,i)=>String(i+1));
+  const plan=shops.map(id=>({shop:{id,name:'店'+id},groupId:'group',freightId:String(Number(id)+700),productIds:[productId]}));
+  const results=plan.map(target=>({shopId:target.shop.id,reports:[{id:productId,issues:[],pendingCheck:true}]}));
+  const candidates=Array.from({length:1000},(_,i)=>({spu:'carrier-'+i,co:'88'}));
+  const coordinator=new PublishingCoordinator(),saved=new Map(),progress=new Map(),submitted=[];
+  let historyReads=0,counter=0;
+  const vendor=async(address,options={})=>{
+    const url=new URL(address),body=options.body?JSON.parse(options.body):null,endpoint=url.pathname.split('/').at(-1);
+    switch(endpoint){
+      case 'queryFreightTemplateList':{
+        const freight=String(Number(url.searchParams.get('shopId'))+700);
+        return success({expressTemplateDetailVOS:[{id:freight,templateName:'运费'}]});
+      }
+      case 'getCateProperty':return success([{property_id:'0',property_name:'品牌',required:true}]);
+      case 'selectStoresInfo':return success(shops.map(shopId=>({shopId,shopName:'店'+shopId,enabled:true,supplierId:'88',sessionStatus:2})));
+      case 'queryPlatformData':return success(saved.get(body.itemSpuId)||{id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+      case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
+      case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true,categoryRecommendId:'rec'}]}]}]);
+      case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));
+      case 'upsertPlatformData':saved.set(body.itemSpuId,{...body,id:'321'});return success({});
+      case 'singleShelvesDouDian':{
+        const shop=String(body.shopReleaseInfo.shopId),freight=String(Number(shop)+700);
+        assert.equal(body.shopShelvesParams[0].costTemplateId,freight);
+        assert.equal(body.upsertDouYinData.shopShelvesFreights[0].data.id,freight);
+        const id='p'+(++counter);progress.set(id,shop);submitted.push(shop);return success({progressId:id});
+      }
+      case 'queryShelvesProgres':{
+        const shop=progress.get(url.searchParams.get('progresId'));assert.equal(shop,url.searchParams.get('shopId'));
+        return success({progressInfo:[{isEnd:true,successInfo:{productId:'posted-'+shop}}]});
+      }
+      default:throw new Error('不应进行重复预检: '+endpoint);
+    }
+  };
+  const runner=new PublisherProcess({script,directory,
+    acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
+    tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),
+    vendorFetch:createVendorPacer({minGap:0}).wrap(vendor),onProgress:value=>{if(value.historyRead)historyReads++;}});
+  const priorOptions=process.env.NODE_OPTIONS,priorShared=process.env.JST_TEST_SHARED_CHECK;
+  process.env.NODE_OPTIONS=(priorOptions?priorOptions+' ':'')+'--require='+preload;
+  process.env.JST_TEST_SHARED_CHECK='1';
+  let job;
+  try{
+    job=await runner.run({directory,engineDirectory:path.resolve('runtime'),useParentVendor:true,
+      auth:{accountKey:'a'.repeat(64),token:'test',gwfp:'test'},cloud:{base:'https://example.test',token:'test'},
+      prepared:{saleType:1,plan,results,streamChecks:true,carrierCandidates:candidates},
+      template:JSON.parse(fs.readFileSync('engine/shelves_target.json','utf8'))});
+  }finally{
+    if(priorOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=priorOptions;
+    if(priorShared===undefined)delete process.env.JST_TEST_SHARED_CHECK;else process.env.JST_TEST_SHARED_CHECK=priorShared;
+  }
+  assert.equal(job.status,'finished');assert.equal(historyReads,1);assert.equal(submitted.length,50);
+  assert.equal(new Set(submitted).size,50);
+  assert.deepEqual(job.tasks.filter(row=>row.status!=='success').map(row=>({shop:row.shopId,message:row.message})),[]);
+  for(const row of job.tasks)assert.equal(row.result.productId,'posted-'+row.shopId);
+});

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {ListingInspector} from '../src/listing-inspector.js';
 import {makeCheckCache} from '../src/check-cache.js';
 import {checkReports} from '../src/listing-feedback.js';
+import {SharedProductChecks} from '../src/shared-product-checks.js';
 
 const group='12345678-1234-1234-1234-123456789012',accountKey='a'.repeat(64),version='b'.repeat(64);
 const ids=['manual:12345678','manual:23456789'],target={shop:{id:'101',name:'测试店'},groupId:group,productIds:ids};
@@ -19,6 +20,75 @@ test('复用商品库的记录，只对未命中商品执行实时检查和回�
   assert.equal((await service.check(target,ids[0])).reusedCheck,true);
   assert.equal((await service.check(target,ids[1])).id,ids[1]);
   assert.equal(queries,1);assert.equal(checks,1);assert.equal(written.length,1);
+});
+
+test('旧的商品库通过记录在 50 家店并发时只读取一次，不请求平台预检',async()=>{
+  const sharedChecks=new SharedProductChecks();let checks=0,queries=0,edits=0;
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[]};
+  const sharedCloud={...cloud,edit:async()=>{edits++;return {version,category:[{id:'10',name:'家居'}]};}};
+  const inspectors=Array.from({length:50},()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey},vendor:{},sharedChecks,
+    history:async()=>{queries++;await new Promise(resolve=>setTimeout(resolve,10));return [row];},
+    inspect:async()=>{checks++;throw new Error('不应重新预检');}}));
+  const results=await Promise.all(inspectors.map((inspector,index)=>
+    inspector.check({...target,shop:{id:String(101+index),name:'店'+index}},ids[0])));
+  assert.equal(queries,1);assert.equal(edits,1);assert.equal(checks,0);
+  assert.equal(results.length,50);assert.ok(results.every(item=>item.reusedCheck&&item.version===version));
+  assert.ok(results.every(item=>item.reusedFromShopId==='101'));
+});
+
+test('没有历史记录时，50 家店同时检查同商品只执行一次',async()=>{
+  const sharedChecks=new SharedProductChecks();let checks=0;
+  const inspectors=Array.from({length:50},()=>new ListingInspector({cloud,auth:{accountKey},vendor:{},sharedChecks,
+    history:async()=>[],inspect:async({productId})=>{checks++;await new Promise(resolve=>setTimeout(resolve,10));return report(productId);}}));
+  const results=await Promise.all(inspectors.map((inspector,index)=>
+    inspector.check({...target,shop:{id:String(101+index),name:'店'+index}},ids[0])));
+  assert.equal(checks,1);assert.equal(results.length,50);
+  assert.equal(results.filter(item=>item.reusedCheck).length,49);
+});
+
+test('共用商品通过记录时，各店历史失败各自判断，不污染其他店',async()=>{
+  for(const first of ['101','102']){
+    const sharedChecks=new SharedProductChecks();let checks=0,queries=0;
+    const ready={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+      observedAt:new Date().toISOString(),issues:[]};
+    const failed={productId:ids[0],shopId:'101',groupId:group,version,stage:'publish',status:'failed',stale:false,
+      issues:[{kind:'platform',message:'类目属性填写不完整，请补充：生产企业名称'}]};
+    const sharedCloud={...cloud,edit:async()=>({version,category:[{id:'10',name:'家居'}]})};
+    const makeInspector=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey},vendor:{},sharedChecks,
+      history:async()=>{queries++;await new Promise(resolve=>setTimeout(resolve,10));return [ready,failed];},
+      inspect:async()=>{checks++;throw new Error('不应重新预检');}});
+    const shops=first==='101'?['101','102']:['102','101'];
+    const results=await Promise.all(shops.map(shopId=>makeInspector().check({...target,shop:{id:shopId,name:shopId}},ids[0])));
+    const byShop=Object.fromEntries(shops.map((shopId,index)=>[shopId,results[index]]));
+    assert.match(byShop['101'].issues.join(''),/生产企业名称/);
+    assert.deepEqual(byShop['102'].issues,[]);
+    assert.equal(queries,1);assert.equal(checks,0);
+    assert.ok(results.every(item=>!Object.hasOwn(item,'_productHistory')));
+  }
+});
+
+test('只共用明确的商品资料问题，店铺或类目属性失败分别检查',async()=>{
+  for(const [kind,code,expected] of [['product','images',1],['shop','size_template',2],['product','missing_attribute',2]]){
+    const sharedChecks=new SharedProductChecks();let checks=0;
+    const makeInspector=()=>new ListingInspector({cloud,auth:{accountKey},vendor:{},sharedChecks,history:async()=>[],
+      inspect:async({productId})=>{checks++;await new Promise(resolve=>setTimeout(resolve,10));
+        return {...report(productId),issues:['测试问题'],issueDetails:[{kind,code,message:'测试问题'}]};}});
+    const results=await Promise.all(['101','102'].map(shopId=>
+      makeInspector().check({...target,shop:{id:shopId,name:shopId}},ids[0])));
+    assert.equal(checks,expected,code);assert.ok(results.every(item=>item.issues.length===1));
+  }
+});
+
+test('商品修改后不复用旧记录，重新检查最新版本',async()=>{
+  let checks=0;
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:true,
+    observedAt:new Date().toISOString(),issues:[]};
+  const changed='c'.repeat(64);
+  const service=new ListingInspector({cloud:{...cloud,edit:async()=>({version:changed,category:[{id:'10',name:'家居'}]})},
+    auth:{accountKey},vendor:{},history:async()=>[row],inspect:async({productId})=>{checks++;return {...report(productId),version:changed};}});
+  const result=await service.check(target,ids[0]);
+  assert.equal(checks,1);assert.equal(result.version,changed);assert.notEqual(result.reusedCheck,true);
 });
 test('商品库历史不可用时实时检查，但不能把不完整结果作为可复用缓存',async()=>{
   const written=[];const service=new ListingInspector({cloud,auth:{accountKey},vendor:{},fetcher:async()=>{},

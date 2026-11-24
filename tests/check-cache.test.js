@@ -15,13 +15,33 @@ test('另一台设备可复用同账号、同店铺、同版本的完整转换�
   assert.equal(result.version,version);assert.deepEqual(result.category,ready.category);
   assert.deepEqual(result.supplierAttributes,ready.supplierAttributes);assert.deepEqual(result.issues,[]);
 });
-test('账号、店铺、分组、商品变更、规则过期或平台后续失败时不复用',()=>{
-  assert.equal(cachedCheck([history()],{...context,accountKey:'c'.repeat(64)}),null);
-  assert.equal(cachedCheck([history()],{...context,shopId:'101'}),null);
-  assert.equal(cachedCheck([history()],{...context,groupId:'12345678-1234-1234-1234-123456789013'}),null);
+test('商品未变时跨店、跨账号和跨设备复用，不因时间重复预检',()=>{
+  const row=history({observedAt:new Date(now-CHECK_CACHE_MAX_AGE_MS-1).toISOString()});
+  const sameAccount=cachedCheck([row],{...context,shopId:'101'});
+  assert.equal(sameAccount.reusedFromShopId,shop);
+  assert.deepEqual(sameAccount.category,ready.category);
+  const otherAccount=cachedCheck([row],{...context,shopId:'101',accountKey:'c'.repeat(64)});
+  assert.deepEqual(otherAccount.category,ready.category);
+  assert.deepEqual(otherAccount.supplierAttributes,[]);
+  assert.equal(otherAccount.sizeTemplate,null);
+});
+test('旧通过标记可结合商品库快照跨店复用，变更和异常时间不能复用',()=>{
+  const old=history({checkCache:undefined,groupId:'12345678-1234-1234-1234-123456789013',stale:true});
+  const snapshot={version,category:ready.category};
+  const shared=cachedCheck([old],{...context,shopId:'101',snapshot});
+  assert.deepEqual(shared.category,ready.category);
+  assert.equal(shared.templateStateUnknown,true);
+  assert.equal(cachedCheck([old],{...context,snapshot:{...snapshot,version:'c'.repeat(64)}}),null);
+  assert.equal(cachedCheck([old],{...context,snapshot:{...snapshot,category:[]}}),null);
+  assert.equal(cachedCheck([{...old,clockAdjusted:true}],{...context,snapshot}),null);
   assert.equal(cachedCheck([history({stale:true})],context),null);
-  assert.equal(cachedCheck([history({observedAt:new Date(now-CHECK_CACHE_MAX_AGE_MS-1).toISOString()})],context),null);
-  assert.equal(cachedCheck([history(),{...history(),stage:'publish',status:'failed',observedAt:new Date(now).toISOString()}],context),null);
+});
+test('旧缓存损坏时仍可使用同版本商品库快照，不沿用损坏字段',()=>{
+  const broken=history({checkCache:{...makeCheckCache(ready,account),category:[{id:'11',name:'https://bad'}]}});
+  const result=cachedCheck([broken],{...context,snapshot:{version,category:ready.category}});
+  assert.deepEqual(result.category,ready.category);
+  assert.deepEqual(result.supplierAttributes,[]);
+  assert.equal(result.templateStateUnknown,true);
 });
 test('明确缺失的商品资料可复用，平台或网络暂时错误不能缓存',()=>{
   const issue={kind:'product',code:'missing_attribute',message:'缺少必填属性：材质',tab:'attributes',fieldId:'12'};

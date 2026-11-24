@@ -9,6 +9,7 @@ import {applySaleType} from './sale-mode.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {ParallelStoreRunner} from './parallel-store-runner.js';
 import {ConversionQueue} from './conversion-queue.js';
+import {SharedProductChecks} from './shared-product-checks.js';
 
 let runner=null,session=null,stopped=false,started=false,nextRequest=0;
 const pending=new Map();
@@ -76,6 +77,7 @@ async function start(input){
     onCooldown:()=>send({type:'verification',state:'cooldown'})});
   if(stopped)throw stoppedError();
   const conversionQueue=new ConversionQueue(4);
+  const sharedChecks=new SharedProductChecks();
   let manager;
   const workerFactory=options=>{
     let storeRunner,adapter;
@@ -89,7 +91,7 @@ async function start(input){
       storeRunner.stopSignal.signal);
     storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher),auth,template,engine,directory:options.directory,
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
-      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:()=>manager.stopOthers(adapter)});
+      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:()=>manager.stopOthers(adapter),sharedChecks});
     adapter={run:value=>storeRunner.run(value.prepared),stop:()=>storeRunner.stop()};
     return adapter;
   };

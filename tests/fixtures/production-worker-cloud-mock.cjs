@@ -4,7 +4,14 @@ global.fetch=async(address)=>{
   if(url.origin!=='https://example.test')throw new Error('unexpected external request');
   const pieces=url.pathname.split('/'),id=decodeURIComponent(pieces[pieces.indexOf('products')+1]||'');
   const shop=id.slice('manual:'.length),reply=data=>({ok:true,status:200,json:async()=>data});
-  if(url.pathname.endsWith('/edit'))return reply({version:'v1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
+  const shared=process.env.JST_TEST_SHARED_CHECK==='1';
+  if(shared&&url.pathname==='/api/v1/listing-readiness/query'){
+    if(process.connected)process.send({type:'progress',data:{historyRead:1}});
+    return reply({reports:[{productId:'manual:12345678',shopId:'1',groupId:'group',version:'a'.repeat(64),
+      stage:'check',status:'ready',stale:false,observedAt:new Date().toISOString(),issues:[]}]});
+  }
+  if(url.pathname.endsWith('/edit'))return reply({version:shared?'a'.repeat(64):'v1',
+    ...(shared?{category:[{id:'11',name:'类目'}]}:{}),specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
     skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号',enabled:true}]});
   return reply({product:{product_id:id,source_platform:'douyin',source_product_id:id,group_id:'group',title:'商品-'+shop},
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://images.sursung.com/'+shop+'-'+i+'.jpg'})),
