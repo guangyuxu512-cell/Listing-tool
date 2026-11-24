@@ -339,7 +339,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         }
         const history=await inspector.loadHistory(pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
-        await inspectListingSet({inspector,target:{shop,groupId},productIds:pool,history,cancelled:()=>preflightCancelled,
+        await inspectListingSet({inspector,target:{shop,groupId,productIds:pool},productIds:pool,history,cancelled:()=>preflightCancelled,
           onProgress:value=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',value);},
           onResult:report=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});

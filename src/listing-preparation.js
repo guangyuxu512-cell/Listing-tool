@@ -2,9 +2,10 @@ import {categoryProperties,listFreight} from './shops.js';
 import {safeId} from './identifiers.js';
 import {prepareProductMedia} from './product-media.js';
 import {clearWhiteGroundImage} from './product-images.js';
-import {applySizeTemplate} from './size-template.js';
+import {applySizeTemplate,chooseSizeTemplate} from './size-template.js';
 import {adaptAttributes} from './attribute-adapter.js';
 import {validatePayload} from './listing-payload.js';
+import {mergePlatformAttributes,platformAttributes} from './source-data.js';
 
 const clone=value=>JSON.parse(JSON.stringify(value));
 const text=value=>String(value??'').trim();
@@ -34,6 +35,8 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;}}
   if(!sourceBase || typeof sourceBase!=='object'||Array.isArray(sourceBase))
     throw Object.assign(new Error('聚水潭商品资料不可用'),{code:usingPool?'CARRIER_INVALID':''});
+  if(requiresSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
+  detail=mergePlatformAttributes(detail,[{id:'0',name:'品牌',values:['无品牌']}]);
   carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
   const category=report.category;
   if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
@@ -51,7 +54,18 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   detail=adaptAttributes(detail,properties);
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
-  applySizeTemplate(payload,report.sizeTemplate);
+  let sizeTemplate=report.sizeTemplate;
+  const otherShop=report.sizeTemplateShopId && String(report.sizeTemplateShopId)!==String(target.shop.id);
+  const sizeDimension=(snapshot.specGroups||[]).some(group=>/尺码|鞋码|码数/.test(String(group.name||'')));
+  const needsTargetRule=otherShop || report.sizeTemplateAccountMatches===false || report.templateStateUnknown;
+  if(report.reusedCheck && needsTargetRule && (sizeTemplate || sizeDimension)){
+    if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺尺码模板');
+    const rule=await metadataCache.get(['rule',target.shop.id,leaf],()=>api.productRule(target.shop.id,leaf));
+    const requires=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
+    sizeTemplate=requires?chooseSizeTemplate(rule,await metadataCache.get(['size-templates',target.shop.id],
+      ()=>api.sizeTemplates(target.shop.id)),snapshot):null;
+  }
+  applySizeTemplate(payload,sizeTemplate);
   validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
   return {sourceBase,payload,category,brand};
 }

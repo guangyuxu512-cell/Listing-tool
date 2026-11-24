@@ -1,9 +1,9 @@
 # 聚水潭抖音上架工具
 
-本仓库是 0.3.14 源码。使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)。
+本仓库是 0.3.15 源码。使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)。
 
 - `src`、`ui`：桌面程序与界面。
-- `src/listing-selection.js`、`src/listing-inspector.js`、`src/publisher.js`：分别负责选品、检查和执行；`src/check-cache.js` 管理可跨设备复用的检查记录。完整边界和待整理部分见 [模块边界](docs/architecture.md)。
+- `src/listing-selection.js`、`src/listing-inspector.js`、`src/publisher.js`：分别负责选品、检查和执行；`src/check-cache.js` 管理可跨店铺、跨设备复用的检查记录。完整边界和待整理部分见 [模块边界](docs/architecture.md)。
 - `engine`：上架资料转换。`runtime` 保留该版本已编译的转换和验证组件。
 - `experiments/rpa_aliyun_slider`：聚水潭验证适配。`vendor/rpa` 是使用到的原 RPA 代码和 489 条轨迹库。
 - `tests`：自动化测试。

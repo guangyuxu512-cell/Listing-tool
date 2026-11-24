@@ -2,6 +2,7 @@ import {PublisherRunner} from '../../src/publisher.js';
 import {VendorApi} from '../../src/vendor-api.js';
 import {ParallelStoreRunner} from '../../src/parallel-store-runner.js';
 import {ConversionQueue} from '../../src/conversion-queue.js';
+import {SharedProductChecks} from '../../src/shared-product-checks.js';
 
 let sequence=0,runner;
 const pending=new Map();
@@ -42,7 +43,7 @@ const engine=async input=>({coId:input.carrier.co,categoryData:['11'],saleType:i
         skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
 
 async function start(input){
-  const auth=input.auth,slots=new ConversionQueue(4),dataCloud=cloud();let manager;
+  const auth=input.auth,slots=new ConversionQueue(4),dataCloud=cloud(),sharedChecks=new SharedProductChecks();let manager;
   const workerFactory=options=>{
     let storeRunner,adapter;
     const limitedEngine=value=>slots.run(async()=>{send({type:'progress',data:{pid:process.pid,engineActive:slots.active}});
@@ -51,7 +52,7 @@ async function start(input){
       engine:limitedEngine,directory:options.directory,fetcher,sleep:async()=>{},now:()=>100000,
       acquireCarrier:(key,signal)=>acquire('acquire-carrier',key,signal),
       tryAcquireCarrier:(key,signal)=>acquire('try-acquire-carrier',key,signal),
-      onJournal:options.onJournal,onProgress:options.onProgress,onAccountFatal:()=>manager.stopOthers(adapter)});
+      onJournal:options.onJournal,onProgress:options.onProgress,onAccountFatal:()=>manager.stopOthers(adapter),sharedChecks});
     adapter={run:value=>storeRunner.run(value.prepared),stop:()=>storeRunner.stop()};return adapter;
   };
   manager=new ParallelStoreRunner({directory:input.directory,workerFactory,

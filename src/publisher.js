@@ -30,8 +30,8 @@ const wait=(ms,signal)=>new Promise((resolve,reject)=>{
 
 
 export class PublisherRunner {
-  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct}){
-    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,onJournal,onAccountFatal,acquireCarrier,tryAcquireCarrier,fetcher,sleep,now,inspect});
+  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks}){
+    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,onJournal,onAccountFatal,acquireCarrier,tryAcquireCarrier,fetcher,sleep,now,inspect,sharedChecks});
     this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
     this.mediaCache=mediaCache();
     this.metadataCache=new BatchCache({now});
@@ -69,9 +69,14 @@ export class PublisherRunner {
       ['uncertain','watching','submitting','upserting'].includes(task.status)&&task.carrier&&carrierKey(task.carrier)===key);
     if(!stillWaiting&&waiting.length)this.pendingLocks.keys=this.pendingLocks.keys.filter(value=>value!==key);
   }
+  async inspectChangedProduct(args){
+    if(!this.sharedChecks)return this.inspect(args);
+    const key=JSON.stringify(['version',String(args.groupId),String(args.productId),String(args.expectedVersion||'')]);
+    return this.sharedChecks.run(key,args.shopId,()=>this.inspect(args));
+  }
   async one(target,report,record,saleType,lease,prefetch,onWatching){
     const checked=await loadCheckedProduct({cloud:this.cloud,auth:this.auth,api:this.api,fetcher:this.fetcher,
-      inspect:this.inspect,now:()=>this.now(),signal:this.stopSignal.signal,onCheck:this.onCheck,
+      inspect:args=>this.inspectChangedProduct(args),now:()=>this.now(),signal:this.stopSignal.signal,onCheck:this.onCheck,
       target,report,record,prefetch});
     let {detail,snapshot}=checked;report=checked.report;
     const source=await resolveSupplierSource({detail,snapshot,evidence:report.sourceEvidence,api:this.api,now:()=>this.now()});
@@ -139,7 +144,8 @@ export class PublisherRunner {
     }
     this.save();for(const target of plan)this.update(target);
     const inspector=prepared.streamChecks?new ListingInspector({cloud:this.cloud,auth:this.auth,vendor:this.api,
-      fetcher:this.fetcher,cancelled:()=>this.stopRequested,inspect:this.inspect,onCheck:this.onCheck}):null;
+      fetcher:this.fetcher,cancelled:()=>this.stopRequested,inspect:this.inspect,onCheck:this.onCheck,
+      ...(this.sharedChecks?{sharedChecks:this.sharedChecks}:{})}):null;
     const max=Math.max(...plan.map(x=>x.productIds.length)),entries=[];
     for(let index=0;index<max;index++)for(const target of plan){
       const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];

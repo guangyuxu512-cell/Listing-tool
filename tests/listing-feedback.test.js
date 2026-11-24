@@ -22,6 +22,12 @@ test('检查记录包括商品版本、店铺和可定位的缺项，不包含�
   assert.equal(checkReports([{...results[0],reports:[{...results[0].reports[0],version:''}]}]).length,0);
 });
 
+test('跨店复用已有通过标记时，不伪造目标店做过一次新的预检',()=>{
+  const report={id:'manual:12345678',version,issues:[],issueDetails:[],reusedCheck:true,reusedFromShopId:'100',
+    category:[{id:'11',name:'家居'}]};
+  assert.deepEqual(checkReports([{shopId:'101',shopName:'目标店',groupId,reports:[report]}],at,{accountKey:'b'.repeat(64)}),[]);
+});
+
 test('检查异常使用已经读取的正确商品版本，无法确认时提醒且不伪造反馈',async()=>{
   const id='manual:12345678',detailCache=new Map([[id,Promise.resolve({product:{product_id:id,group_id:groupId,title:'商品'}})]]);
   const editCache=new Map([[id,Promise.resolve({version})]]);
