@@ -13,7 +13,7 @@ export function validateListingTargets(targets,{freight=false}={}){
 }
 
 // Owns selection and duplicate exclusion. It does not inspect or publish.
-export async function selectListingPlan({targets,candidates={},shops,cloud,readFreight,completed,relatedPending,allowRepeat,ensureRunning=()=>{}}){
+export async function selectListingPlan({targets,candidates={},shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,ensureRunning=()=>{}}){
   const groups=await cloud.groups(),pools=new Map();ensureRunning();
   async function groupPool(groupId){
     if(pools.has(groupId))return pools.get(groupId);
@@ -42,8 +42,10 @@ export async function selectListingPlan({targets,candidates={},shops,cloud,readF
     if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
     const groupId=String(target.groupId);
     if(!groups.some(item=>item.id===groupId))throw new Error(shop.name+'的商品库分组不可用');
-    const freight=await readFreight(shop.id);ensureRunning();
-    if(!freight.items.some(item=>item.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
+    if(!deferFreight){
+      const freight=await readFreight(shop.id);ensureRunning();
+      if(!freight.items.some(item=>item.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
+    }
     const excluded=excludedProducts(completed,relatedPending,shop.id,allowRepeat===true);
     const {pool,count}=availableSelection(await groupPool(groupId),excluded,target.count,shop.name);
     if(pool.length&&count!==0)rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});

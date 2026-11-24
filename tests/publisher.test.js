@@ -6,6 +6,7 @@ import path from 'node:path';
 import {PublisherRunner,validatePayload} from '../src/publisher.js';
 import {carrierKey} from '../src/pending.js';
 import {recoverPrevious} from '../src/recovery.js';
+import {PublishingCoordinator} from '../src/coordinator.js';
 
 function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false}={}){
   const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
@@ -52,6 +53,82 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
   assert.equal(f.progress.filter(p=>p.completed===1).length,2);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
+});
+
+test('执行时逐店核实运费，失效模板的店不写入，其他店继续',async()=>{
+  const f=fixture(),original=f.runner.fetcher;
+  f.runner.fetcher=async(url,options)=>{
+    if(url.includes('queryFreightTemplateList')&&new URL(url).searchParams.get('shopId')==='1')
+      return {ok:true,json:async()=>({success:true,data:{defaultExpressId:'88',expressTemplateDetailVOS:[{id:'88',templateName:'其他模板'}]}})};
+    return original(url,options);
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(row=>row.status),['failed','success']);
+  assert.match(job.tasks[0].message,/运费模板已不可用/);assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);
+});
+
+test('抖音来源从已准备资料中分配空闲资料，首次没有平台记录时使用基础资料',async()=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  let saved=false,baseReads=0,update;
+  f.runner.api.platform=async carrier=>saved?{id:'new-id',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}:null;
+  f.runner.api.supplier=async()=>{baseReads++;return {id:'supplier-id'};};
+  f.runner.api.upsert=async value=>{update=structuredClone(value);saved=true;};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.deepEqual(job.tasks[0].carrier,{spu:'prepared',co:'987'});
+  assert.equal(update.id,null);assert.equal(baseReads,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('资料池只有待确认的记录时暂缓，不能改写资料或提交',async()=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  f.prepared.pendingLocks={unknown:false,keys:[carrierKey(f.prepared.carrierCandidates[0])]};
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('启用资料池但当前没有候选时暂缓，不悄悄改写旧固定资料',async()=>{
+  const f=fixture();f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;f.prepared.carrierCandidates=[];
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.match(job.tasks[0].message,/没有可用的上架资料/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('候选资料已失效时在写入前换一条，不把商品记为失败',async()=>{
+  const f=fixture(),coordinator=new PublishingCoordinator(),seen=[];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'one',co:'11'},{spu:'two',co:'22'}];
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  let bad='';const platform=f.runner.api.platform;
+  f.runner.api.platform=async carrier=>{
+    seen.push(carrier.spu);if(!bad)bad=carrier.spu;
+    return carrier.spu===bad?null:platform(carrier);
+  };
+  f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.notEqual(job.tasks[0].carrier.spu,bad);
+  assert.equal(new Set(seen).size,2);assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);
+  assert.equal(coordinator.carriers.size,0);
 });
 
 test('逐件检查后立即提交，未通过的商品只记录检查失败并继续',async()=>{
@@ -202,6 +279,26 @@ test('等待上一件结果时只预读下一件，提交仍按顺序进行',asy
   const job=await f.runner.run(f.prepared);
   assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
   assert.equal(reads,2);assert.equal(f.stats().submits,2);
+});
+
+test('上一件刚提交后即可预读下一件商品库资料，不提前请求聚水潭',async()=>{
+  const f=fixture();let ready;
+  const secondRead=new Promise(resolve=>{ready=resolve;});
+  const first=f.prepared.results[0].reports[0],next={...first,id:'manual:987654321'};
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[first.id,next.id]}];
+  f.prepared.results=[{shopId:'1',reports:[first,next]}];
+  const read=f.runner.cloud.detail;
+  f.runner.cloud.detail=async(id,...args)=>{if(id===next.id)ready();return read(id,...args);};
+  let checks=0;
+  f.runner.api.progress=async()=>{
+    if(++checks===1){
+      await Promise.race([secondRead,new Promise((_,reject)=>setTimeout(()=>reject(new Error('没有预读')),1000))]);
+      assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);
+    }
+    return {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(row=>row.status),['success','success']);
 });
 
 test('预读之后商品版本变化会阻止后续提交',async()=>{

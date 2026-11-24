@@ -27,6 +27,10 @@ export class RemoteClient {
   pair(pairCode,profileId){return this.request('/worker/pair',{body:{pairCode,profileId}});}
   heartbeat(token,body){return this.request('/worker/heartbeat',{token,body});}
   claim(token,profileId){return this.request('/worker/claim',{token,body:{profileId}});}
+  claimCarrier(token,body){return this.request('/worker/carriers/claim',{token,body});}
+  touchCarrier(token,body){return this.request('/worker/carriers/touch',{token,body});}
+  markCarrierWriting(token,body){return this.request('/worker/carriers/writing',{token,body});}
+  releaseCarrier(token,body){return this.request('/worker/carriers/release',{token,body});}
   update(token,taskId,body){return this.request('/worker/tasks/'+encodeURIComponent(taskId),
     {token,body,timeoutMs:body.status==='running'?15000:120000});}
 }

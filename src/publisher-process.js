@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {fork} from 'node:child_process';
 import {JOB_FILENAME} from './account-journal.js';
+import {safeMessage} from './safe-message.js';
+import {mergeStoreJournals} from './recovery.js';
 
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
 export class PublisherProcess {
-  constructor({script,directory,acquireCarrier,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited}){
-    Object.assign(this,{script,directory,acquireCarrier,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited});
+  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
+    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
     this.stopRequested=false;this.job=null;this.child=null;
     this.pending=new Map();this.leases=new Map();
   }
@@ -21,53 +23,117 @@ export class PublisherProcess {
     const started=Date.now();
     return new Promise((resolve,reject)=>{
       let outcome=null,finished=false;
-      const child=fork(this.script,[],{execPath:process.execPath,windowsHide:true,
+      const child=this.forkChild(this.script,[],{execPath:process.execPath,windowsHide:true,
         env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},stdio:['ignore','ignore','ignore','ipc']});
       this.child=child;
       const reply=(id,value,error)=>{
         if(!child.connected)return;
         try{child.send({type:'response',id,value,error},()=>{});}catch{}
       };
-      const releaseAll=()=>{
+      const releaseAll=async()=>{
         for(const controller of this.pending.values())controller.abort();
         this.pending.clear();
-        for(const release of this.leases.values())try{release();}catch{}
+        const releases=[...this.leases.values()];
         this.leases.clear();
+        await Promise.allSettled(releases.map(release=>Promise.resolve().then(()=>release({hold:true}))));
       };
       const finish=()=>{
-        if(finished)return;finished=true;releaseAll();this.child=null;
-        if(outcome?.job){this.job=outcome.job;return resolve(outcome.job);}
-        try{
-          const file=path.join(this.directory,JOB_FILENAME);
-          if(fs.statSync(file).mtimeMs>=started-1000)this.job=JSON.parse(fs.readFileSync(file,'utf8'));
-        }catch{}
-        reject(Object.assign(new Error(outcome?.error?.message||'上架工作进程意外退出，请核对待确认商品'),{code:outcome?.error?.code||''}));
+        if(finished)return;finished=true;this.child=null;
+        void releaseAll().finally(()=>{
+          if(outcome?.job){this.job=outcome.job;return resolve(outcome.job);}
+          let recoveryFailed=false;
+          try{
+            const file=path.join(this.directory,JOB_FILENAME);
+            if(fs.statSync(file).mtimeMs>=started-1000){
+              this.job=JSON.parse(fs.readFileSync(file,'utf8'));
+              if(mergeStoreJournals(this.directory,this.job,this.job.accountKey)){
+                const temp=file+'.tmp';fs.writeFileSync(temp,JSON.stringify(this.job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);
+              }
+            }
+          }catch(error){
+            if(error?.code!=='ENOENT'){
+              recoveryFailed=true;
+              // An unreadable store journal must never make an in-flight
+              // request look unsubmitted. Keep unknown carrier IDs unknown.
+              if(Array.isArray(this.job?.tasks)){
+                this.job.status='stopped';
+                for(const task of this.job.tasks){
+                  if(['success','failed'].includes(task.status))continue;
+                  task.status='uncertain';task.message='上架记录恢复失败，结果待确认';
+                  if(!task.carrier?.spu||!task.carrier?.co)task.carrierUnknown=true;
+                }
+                try{
+                  const file=path.join(this.directory,JOB_FILENAME),temp=file+'.tmp';
+                  fs.writeFileSync(temp,JSON.stringify(this.job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);
+                }catch{}
+              }
+            }
+          }
+          const message=recoveryFailed?'上架记录恢复失败，结果待确认，请核对店铺':
+            (outcome?.error?.message||'上架工作进程意外退出，请核对待确认商品');
+          reject(Object.assign(new Error(message),{code:outcome?.error?.code||''}));
+        });
       };
       child.on('message',message=>{
         if(message?.type==='progress')this.onProgress?.(message.data);
+        else if(message?.type==='journal')this.onJournal?.();
         else if(message?.type==='check')this.onCheck?.(message.row);
-        else if(message?.type==='recover')this.onRecover?.(message.task);
+        else if(message?.type==='recover'){
+          Promise.resolve().then(()=>this.onRecover?.(message.task)).then(value=>reply(message.id,value===true),()=>reply(message.id,false));
+        }
         else if(message?.type==='verification')this.onVerification?.(message.state);
         else if(message?.type==='vendor-rate-limited')this.onRateLimited?.();
         else if(message?.type==='verification-failed'){
           Promise.resolve().then(()=>this.onVerificationFailure?.(message.reason)).catch(()=>{}).finally(()=>reply(message.id,true));
-        } else if(message?.type==='acquire-carrier'){
+        } else if(message?.type==='vendor-fetch'){
           const controller=new AbortController();this.pending.set(message.id,controller);
-          Promise.resolve().then(()=>this.acquireCarrier(message.key,controller.signal)).then(release=>{
+          Promise.resolve().then(async()=>{
+            if(typeof this.vendorFetch!=='function')throw new Error('聚水潭连接不可用');
+            const response=await this.vendorFetch(message.url,{...message.options,signal:controller.signal});
+            let body,invalid=false;try{body=await response.json();}catch{invalid=true;}
+            const status=Number(response.status)||(response.ok?200:500);
+            return {status,body,invalid};
+          }).then(value=>{this.pending.delete(message.id);reply(message.id,value);},error=>{
             this.pending.delete(message.id);
-            if(this.stopRequested||!child.connected){release();return reply(message.id,null,{code:'STOPPED',message:'已停止'});}
-            this.leases.set(message.id,release);reply(message.id,message.id);
+            reply(message.id,null,{code:error?.code||'',message:safeMessage(error).slice(0,120),
+              uncertain:!!error?.uncertain,beforeRequest:!!error?.beforeRequest,rateLimited:!!error?.rateLimited});
+            if(error?.rateLimited)this.onRateLimited?.();
+          });
+        } else if(message?.type==='acquire-carrier' || message?.type==='try-acquire-carrier'){
+          const controller=new AbortController();this.pending.set(message.id,controller);
+          const acquire=message.type==='try-acquire-carrier'?this.tryAcquireCarrier:this.acquireCarrier;
+          Promise.resolve().then(()=>{
+            if(typeof acquire==='function')return acquire(message.key,controller.signal);
+            if(message.type==='try-acquire-carrier')return null;
+            throw new Error('上架资料占用服务不可用');
+          }).then(release=>{
+            this.pending.delete(message.id);
+            if(!release)return reply(message.id,null);
+            if(this.stopRequested||controller.signal.aborted||!child.connected){
+              void Promise.resolve().then(()=>release({hold:true})).catch(()=>{});
+              return reply(message.id,null,{code:'STOPPED',message:'已停止'});
+            }
+            this.leases.set(message.id,release);reply(message.id,{id:message.id,remoteLeaseId:release.remoteLeaseId||''});
           }).catch(error=>{this.pending.delete(message.id);reply(message.id,null,{code:error?.code||'',message:String(error?.message||'货源暂不可用').slice(0,120)});});
         } else if(message?.type==='cancel-request'){
           this.pending.get(message.id)?.abort();
-          const release=this.leases.get(message.id);if(release){this.leases.delete(message.id);release();}
+          const release=this.leases.get(message.id);if(release){this.leases.delete(message.id);void Promise.resolve().then(()=>release({hold:true})).catch(()=>{});}
+        } else if(message?.type==='mark-carrier'){
+          const release=this.leases.get(message.leaseId);
+          Promise.resolve().then(()=>{if(!release)throw new Error('资料占用已失效');return release.beginWrite?.();})
+            .then(()=>reply(message.id,true),error=>reply(message.id,null,{code:error?.code||'',message:String(error?.message||'资料占用失败').slice(0,120)}));
         } else if(message?.type==='release-carrier'){
-          const release=this.leases.get(message.id);if(release){this.leases.delete(message.id);release();}
+          const leaseId=message.leaseId??message.id,release=this.leases.get(leaseId);
+          if(release)this.leases.delete(leaseId);
+          Promise.resolve().then(()=>release?.({hold:message.hold===true}))
+            .then(()=>reply(message.id,true),error=>reply(message.id,null,{code:error?.code||'',message:String(error?.message||'资料释放失败').slice(0,120)}));
         } else if(message?.type==='result')outcome={job:message.job};
         else if(message?.type==='failure')outcome={error:message.error};
       });
       child.on('error',()=>{outcome||={error:{message:'无法启动上架工作进程'}};if(!child.pid)finish();});
-      child.on('exit',finish);
+      // IPC messages can still be delivered after exit. Wait for all process
+      // channels to close before treating a missing result as a crash.
+      child.on('close',finish);
       try{child.send({type:'start',input});if(this.stopRequested)child.send({type:'stop'});}
       catch{outcome={error:{message:'无法启动上架工作进程'}};child.kill();}
     });

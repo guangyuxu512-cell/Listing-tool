@@ -12,11 +12,11 @@ import {validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
 import {PublisherProcess} from './publisher-process.js';
-import {recoverPrevious} from './recovery.js';
+import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
 import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
 import {isVendorFatal} from './vendor-fatal.js';
-import {journalRevision,retryBackupJobs} from './account-journal.js';
+import {journalRevision,retryBackupJobs,carrierPendingInAccount} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {RemoteAgent} from './remote-agent.js';
@@ -25,6 +25,9 @@ import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {checkReports,publishReports} from './listing-feedback.js';
 import {FeedbackDelivery} from './feedback-delivery.js';
 import {safeMessage} from './safe-message.js';
+import {CarrierPreparation} from './carrier-preparation.js';
+import {RemoteCarrierLock} from './remote-carrier-lock.js';
+import {BatchCache} from './batch-cache.js';
 import path from 'node:path';
 
 export {safeMessage} from './safe-message.js';
@@ -35,11 +38,13 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
-  remoteAgentOptions={}}) {
+  remoteAgentOptions={},carrierPreparationEnabled=false}) {
   let runner=null;
-  let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false;
+  let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false,startController=null;
   let remoteAgent=null,remoteSender=null;
+  let carrierTimer=null;
   const vendorPacer=createVendorPacer();
+  const shopCache=new BatchCache();
   const handlers = new Map();
   const register = (name, fn) => { handlers.set(name, fn); };
   function requireIdle(){
@@ -57,6 +62,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       accountVersion:state.vendor.revision||'',shopIds:Array.isArray(state.selected.shopIds)?state.selected.shopIds:
         (state.selected.shopId?[state.selected.shopId]:[]),groupId:state.selected.groupId,
       shopSettings:state.selected.shopSettings || {},freightByShop:state.selected.freightByShop || {},
+      carrierPreparation:carrierPreparationEnabled?carrierPreparation.status():null,
       remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:!!state.remote?.workerToken,
         enabled:!!state.remote?.enabled,status:remoteAgent?.status||'未配对'}};
   }
@@ -72,6 +78,23 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
   const vendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure});
+  const carrierPreparation=new CarrierPreparation({directoryFor,
+    getAuth:async()=>{
+      const state=await store.read();
+      if(!state.vendor?.secret||!state.vendor.profileId||
+        (boundProfile&&state.vendor.profileId!==boundProfile.id))return null;
+      const ports=await (await bitService()).ports();
+      if(!ports[state.vendor.profileId])return null;
+      return vendorAuth({refresh:true});
+    },
+    openTransport:async(auth,isCancelled)=>{
+      const transport=await vendorFetcher(auth,{isCancelled});
+      return {...transport,api:new VendorApi(auth,transport.fetcher)};
+    },
+    onChange:status=>{
+      if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
+    }});
+  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!runner&&!preflightRunning&&!starting&&!connecting)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -94,12 +117,27 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     } catch (error) { return {sent:false, message:safeMessage(error)}; }
   }
 
-  async function acquireCarrier(accountKey, key, signal) {
-    const release=await publishCoordinator.acquireCarrier(key,signal);
+  async function remoteCarrierLock(auth,profileId) {
+    const state=await store.read(),remote=state.remote;
+    if(!remote?.workerToken || remote.profileId!==profileId || remote.accountKey!==auth.accountKey)return null;
+    return new RemoteCarrierLock({client:remoteAgent.clientFactory(remote.base||DEFAULT_REMOTE_BASE),
+      token:store.decrypt(remote.workerToken),profileId,accountKey:auth.accountKey});
+  }
+
+  async function acquireCarrier(accountKey, key, signal, tryOnly=false,remoteLock=null) {
+    const localRelease=tryOnly?publishCoordinator.tryAcquireCarrier(key,signal):await publishCoordinator.acquireCarrier(key,signal);
+    if(!localRelease)return null;
     try {
-      if (carrierPending(accountKey,key)) throw Object.assign(new Error('这份货源在另一个账号下仍有结果待确认'),{code:'CARRIER_WAITING'});
+      if (carrierPending(accountKey,key)||carrierPendingInAccount(directoryFor(accountKey),key))
+        throw Object.assign(new Error('这份货源仍有结果待确认'),{code:'CARRIER_WAITING'});
+      if(!remoteLock)return localRelease;
+      const remoteRelease=await remoteLock.acquire(key,{signal,tryOnly});
+      if(!remoteRelease){localRelease();return null;}
+      const release=async options=>{try{await remoteRelease(options);}finally{localRelease();}};
+      release.remoteLeaseId=remoteRelease.remoteLeaseId;
+      release.beginWrite=remoteRelease.beginWrite;
       return release;
-    } catch (error) { release(); throw error; }
+    } catch (error) { localRelease(); throw error; }
   }
 
   register('config', config);
@@ -159,8 +197,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
     if (boundProfile && id !== boundProfile.id) throw new Error('请为其他比特配置另开上架窗口');
     connecting=true;
-    let session,unclaim;
+    let session,unclaim,connected=false;
     try {
+      await carrierPreparation.stop();
+      carrierPreparation.reset();
       unclaim=await claimProfile(id);
       const bit = await bitService();
       const [windows,ports] = await Promise.all([bit.listWindows(),bit.ports()]);
@@ -170,6 +210,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const auth = {token:session.token,gwfp:session.env.gwfp,version:session.env.version || '',
         accountKey:session.account.key,companyKey:session.account.companyKey};
       const shops = await listShops(auth,session.fetch.bind(session));
+      shopCache.delete(['shops',auth.accountKey]);
+      await shopCache.get(['shops',auth.accountKey],()=>shops);
       const encrypted = store.encrypt(JSON.stringify(auth));
       const name = profileName(win);
       const before=await store.read();
@@ -185,26 +227,34 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         delete state.selected.shopId;
       });
       prepared=null;
+      connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false; }
+    } finally { session?.close();unclaim?.();connecting=false;if(connected)startCarrierPreparation(); }
   });
-  register('shops', async (_input,event) => {const auth=await vendorAuth({refresh:true});
+  register('shops', async (input,event) => {const auth=await vendorAuth({refresh:true});
     try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
-    return withVendorFetcher(auth,fetcher=>listShops(auth,fetcher));});
+    if(input?.force===true)shopCache.delete(['shops',auth.accountKey]);
+    return withVendorFetcher(auth,fetcher=>shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher)));});
   register('previous', async () => {
     if(runner || preflightRunning || starting)return null;
     const auth=await vendorAuth({refresh:true});
     const {vendor}=await store.read();
     const release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey});
     try {
-      return await withVendorFetcher(auth,async fetcher=>visibleJob(await recoverPrevious({directory:directoryFor(auth.accountKey),
-        api:new VendorApi(auth,fetcher),accountKey:auth.accountKey}),auth.accountKey));
+      return await withVendorFetcher(auth,async fetcher=>{
+        const directory=directoryFor(auth.accountKey),job=await recoverPrevious({directory,
+          api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
+        try {const lock=await remoteCarrierLock(auth,vendor.profileId);
+          await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,
+            releaseConfirmed:lock?value=>lock.releaseConfirmed(value):undefined});}catch{}
+        return visibleJob(job,auth.accountKey);
+      });
     } finally { release(); }
   });
   register('freight', async input => {
     const auth=await vendorAuth({refresh:true});
     return withVendorFetcher(auth,async fetcher=>{
-      const shops=await listShops(auth,fetcher);
+      const shops=await shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher));
       if (!shops.some(shop => shop.enabled && shop.id === String(input.shopId || ''))) throw new Error('请选择当前账号下的可用店铺');
       return listFreight(auth,input.shopId,fetcher);
     });
@@ -259,6 +309,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const results=[],verification={};
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
+      await carrierPreparation.stop();
       cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
@@ -307,7 +358,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(!results.length)throw error;
       return {results:results.map(row=>({...row,reports:row.reports.map(({sourceEvidence,...report})=>report)})),
         stopped:preflightCancelled,error:preflightCancelled?'已停止':safeMessage(error)};
-    } finally {flush();transport?.close();release?.();preflightRunning=false;}
+    } finally {flush();transport?.close();release?.();preflightRunning=false;startCarrierPreparation();}
   });
   register('preflight', async (input,event) => {
     requireIdle();
@@ -324,6 +375,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
+      await carrierPreparation.stop();
       cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
@@ -333,6 +385,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
       const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
+      const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
+      await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,
+        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
       const allPending=pendingTasks(previous),relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
       const previousForAccount=visibleJob(previous,auth.accountKey);
       const completed=completedHistory([previousForAccount,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
@@ -343,7 +398,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         if(locks.unknown)return {blocked:true,previous:previousForAccount};
       }
       const plan=await selectListingPlan({targets,candidates,shops,cloud,completed,relatedPending,
-        readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,ensureRunning});
+        readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,
+        deferFreight:input.stream===true,ensureRunning});
       if(!plan)return {blocked:true,previous:previousForAccount};
       if(event.remoteTask&&plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)
         throw new Error('单次远程任务最多处理 10000 条商品，请拆分任务');
@@ -390,12 +446,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     requireIdle();
     if(!prepared || String(input.planId||'')!==prepared.id)throw new Error('请重新检查当前商品');
     if(!prepared.results.some(result=>result.reports.some(report=>!report.issues.length)))throw new Error('没有通过检查的商品');
-    starting=true;startCancelled=false;
+    starting=true;startCancelled=false;startController=new AbortController();
     let transport, release;
     try {
+      await carrierPreparation.stop();
       const auth=await vendorAuth({refresh:true}),cloud=await cloudClient();
       const {vendor}=await store.read();
       if(auth.accountKey!==prepared.accountKey || vendor.profileId!==prepared.profileId){prepared=null;throw new Error('聚水潭账号已切换，请刷新店铺后重新选择');}
+      const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:prepared.plan.map(target=>target.shop.id)});
@@ -405,21 +463,32 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
+      const carrierCandidates=carrierPreparationEnabled?
+        await carrierPreparation.ensureFirstPage(auth.accountKey,new VendorApi(auth,transport.fetcher),startController.signal):null;
+      if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const chosen=prepared;prepared=null;
+      if(carrierPreparationEnabled){chosen.carrierCandidates=carrierCandidates;chosen.requirePreparedCarriers=true;}
       const sender=event.sender;
       const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
       const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
-      const onRecover=task=>queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
+      const onRecover=async task=>{
+        queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
+        if(!task.carrierLeaseId||!sharedCarrierLock)return false;
+        try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
+      };
       const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
       let workerInput=chosen;
       if(publisherScript){
-        runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
+        runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
+          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
+          tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
           onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
         workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
-          template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
+          template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
       }else{
         runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
-          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress,onCheck,onRecover});
+          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
+          tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
       }
       const current=runner,currentTransport=transport,releaseRun=release;
       const finish=async (job,error)=>{
@@ -432,17 +501,17 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           const result=error ? {status:'error',error:safeMessage(error),tasks} : {status:job.status,tasks};
           if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
         } finally {
-          currentTransport.close();releaseRun();if(runner===current)runner=null;
+          currentTransport.close();releaseRun();if(runner===current)runner=null;startCarrierPreparation();
         }
       };
       current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
       transport=null;release=null;
       return {started:true};
-    } finally {transport?.close();release?.();starting=false;}
+    } finally {transport?.close();release?.();starting=false;startController=null;if(!runner)startCarrierPreparation();}
   });
   register('stop', async () => {
     if(preflightRunning)preflightCancelled=true;
-    if(starting)startCancelled=true;
+    if(starting){startCancelled=true;startController?.abort();}
     if(runner)runner.stop();
     return {stopping:!!(runner||preflightRunning||starting)};
   });
@@ -537,6 +606,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   register('remote-status',config);
 
   return {handlers, get busy(){return !!(runner || preflightRunning || starting);},
-    stop:()=>handlers.get('stop')(),startRemote:sender=>{remoteSender=sender;remoteAgent.start();},
-    closeRemote:()=>remoteAgent.close()};
+    stop:()=>handlers.get('stop')(),startRemote:sender=>{
+      remoteSender=sender;remoteAgent.start();startCarrierPreparation();
+      if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
+    },
+    closeRemote:()=>{remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
 }

@@ -73,7 +73,13 @@ export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>s
       if(blockedUntil>now())throw paused(true);
       last=now();
       let response;
-      try{response=await fetcher(url,options);}finally{last=now();}
+      const networkOptions={...options},timeoutMs=Number(networkOptions.networkTimeoutMs);
+      delete networkOptions.networkTimeoutMs;
+      if(Number.isInteger(timeoutMs)&&timeoutMs>0){
+        const networkTimeout=AbortSignal.timeout(timeoutMs);
+        networkOptions.signal=options.signal?AbortSignal.any([options.signal,networkTimeout]):networkTimeout;
+      }
+      try{response=await fetcher(url,networkOptions);}finally{last=now();}
       let body;
       if(response?.status!==429 && typeof response?.clone==='function'){
         try{body=await response.clone().json();}catch{}
@@ -85,7 +91,7 @@ export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>s
     } finally {release();}
   }
   function wrap(fetcher,{retryReads=false,isCancelled=()=>false,onCooldown=()=>{}}={}){
-    return async (url,options={})=>{
+    const wrapped=async (url,options={})=>{
       if(!retryReads || !retryableRead(url,options))return run(fetcher,url,options);
       let attempt=0;
       const stopped=()=>isCancelled() || (options.signal?.aborted && options.signal.reason?.name!=='TimeoutError');
@@ -94,7 +100,7 @@ export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>s
         if(stopped())throw stopError();
         // Per-request timeouts have expired during the cooldown. Create a new
         // network timeout, while continuing to honour explicit cancellation.
-        const retrySignal=attempt===0?options.signal:
+        const retrySignal=options.networkTimeoutMs?options.signal:attempt===0?options.signal:
           options.signal && !options.signal.aborted?AbortSignal.any([options.signal,AbortSignal.timeout(25000)]):AbortSignal.timeout(25000);
         try{return await run(fetcher,url,{...options,signal:retrySignal});}
         catch(error){
@@ -109,6 +115,8 @@ export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>s
         }
       }
     };
+    wrapped.deferNetworkTimeout=true;
+    return wrapped;
   }
   return {wrap,blockFor,lastStartedAt:()=>last};
 }

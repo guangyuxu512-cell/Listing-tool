@@ -7,6 +7,7 @@ import {createHmac} from 'node:crypto';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {accountJournal, carrierPendingElsewhere, retryBackupJobs, JOB_FILENAME} from '../src/account-journal.js';
 import {completionText, verificationFailureText, sendFeishuNotice, validFeishuWebhook} from '../src/feishu.js';
+import {Semaphore} from '../src/semaphore.js';
 
 test('不同账号和店铺可并发，同账号、店铺和比特配置只能有一个任务', () => {
   const coordinator = new PublishingCoordinator();
@@ -51,6 +52,18 @@ test('共用货源的写入排队，停止某个窗口可取消其等待', async
   await Promise.resolve();assert.equal(entered,false);
   release();
   (await next)();
+});
+
+test('转换组件的容量限制可排队，等待时能取消',async()=>{
+  const semaphore=new Semaphore(4);
+  const active=await Promise.all(Array.from({length:4},()=>semaphore.acquire()));
+  assert.equal(semaphore.active,4);
+  let entered=false;const waiting=semaphore.acquire().then(release=>{entered=true;return release;});
+  await Promise.resolve();assert.equal(entered,false);
+  const stop=new AbortController(),cancelled=semaphore.acquire(stop.signal);
+  stop.abort();await assert.rejects(cancelled,{code:'STOPPED'});
+  active[0]();const next=await waiting;assert.equal(entered,true);assert.equal(semaphore.active,4);
+  next();for(const release of active.slice(1))release();assert.equal(semaphore.active,0);
 });
 
 test('迁移旧记录时按账号复制，另一个账号的待确认货源会继续锁住', () => {

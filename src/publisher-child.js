@@ -7,14 +7,16 @@ import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {createVendorPacer} from './vendor-pacer.js';
+import {ParallelStoreRunner} from './parallel-store-runner.js';
+import {Semaphore} from './semaphore.js';
 
 let runner=null,session=null,stopped=false,started=false,nextRequest=0;
 const pending=new Map();
 const send=value=>{if(process.connected)try{process.send(value,()=>{});}catch{}};
 const stoppedError=()=>Object.assign(new Error('已停止'),{code:'STOPPED'});
 
-function parentRequest(type,data={},signal){
-  if(stopped||signal?.aborted)return Promise.reject(stoppedError());
+function parentRequest(type,data={},signal,allowStopped=false){
+  if((stopped&&!allowStopped)||signal?.aborted||!process.connected)return Promise.reject(stoppedError());
   const id=++nextRequest;
   return new Promise((resolve,reject)=>{
     const cancel=()=>{send({type:'cancel-request',id});pending.delete(id);reject(stoppedError());};
@@ -24,20 +26,42 @@ function parentRequest(type,data={},signal){
   });
 }
 
-function acquireCarrier(key,signal){
-  return parentRequest('acquire-carrier',{key},signal).then(id=>{
+function acquireCarrierWith(type,key,signal){
+  return parentRequest(type,{key},signal).then(value=>{
+    if(value==null)return null;
+    const id=typeof value==='object'?value.id:value;
     let released=false;
-    return ()=>{if(!released){released=true;send({type:'release-carrier',id});}};
+    const release=async({hold=false}={})=>{
+      if(released)return;released=true;
+      await parentRequest('release-carrier',{leaseId:id,hold},undefined,true);
+    };
+    release.remoteLeaseId=typeof value==='object'?String(value.remoteLeaseId||''):'';
+    release.beginWrite=()=>parentRequest('mark-carrier',{leaseId:id},signal);
+    return release;
   });
 }
+const acquireCarrier=(key,signal)=>acquireCarrierWith('acquire-carrier',key,signal);
+const tryAcquireCarrier=(key,signal)=>acquireCarrierWith('try-acquire-carrier',key,signal);
+
+function parentResponse(value){
+  return {status:value.status,ok:value.status>=200&&value.status<300,
+    json:async()=>{if(value.invalid)throw new Error('平台返回格式无效');return value.body;},
+    clone:()=>parentResponse(value)};
+}
+async function parentFetch(url,options={}){
+  const {signal,...serializable}=options;
+  const result=await parentRequest('vendor-fetch',{url:String(url),options:serializable},signal);
+  return parentResponse(result);
+}
+parentFetch.deferNetworkTimeout=true;
 
 async function start(input){
   if(started)throw new Error('上架任务已经启动');
   started=true;
-  const {auth,cloud:cloudConfig,live,port,template,prepared,directory,engineDirectory}=input;
+  const {auth,cloud:cloudConfig,live,port,template,prepared,directory,engineDirectory,useParentVendor}=input;
   const cloud=new CloudClient(cloudConfig.base,cloudConfig.token);
   let rawFetcher=fetch;
-  if(live){
+  if(live&&!useParentVendor){
     session=await VendorSession.open(port);
     if(auth.accountKey&&session.account.key!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
     session.verification=prepared.verification;
@@ -48,14 +72,34 @@ async function start(input){
     rawFetcher=session.fetch.bind(session);
   }
   const pacer=createVendorPacer({lastStartedAt:input.vendorLastStartedAt,onLimited:()=>send({type:'vendor-rate-limited'})});
-  const fetcher=pacer.wrap(rawFetcher,{retryReads:true,isCancelled:()=>stopped||!!runner?.stopRequested,
+  const fetcher=useParentVendor?parentFetch:pacer.wrap(rawFetcher,{retryReads:true,isCancelled:()=>stopped||!!runner?.stopRequested,
     onCooldown:()=>send({type:'verification',state:'cooldown'})});
   if(stopped)throw stoppedError();
-  const engine=async value=>applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType);
-  runner=new PublisherRunner({cloud,api:new VendorApi(auth,fetcher),auth,template,engine,directory,fetcher,acquireCarrier,
+  const conversionSlots=new Semaphore(4);
+  let manager;
+  const workerFactory=options=>{
+    let storeRunner,adapter;
+    const scopedFetcher=(url,request={})=>{
+      const stop=storeRunner.stopSignal.signal,signal=request.signal?AbortSignal.any([request.signal,stop]):stop;
+      return fetcher(url,{...request,signal});
+    };
+    scopedFetcher.deferNetworkTimeout=fetcher.deferNetworkTimeout===true;
+    const engine=async value=>{
+      const release=await conversionSlots.acquire(storeRunner.stopSignal.signal);
+      try{return applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType);}
+      finally{release();}
+    };
+    storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher),auth,template,engine,directory:options.directory,
+      fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
+      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:()=>manager.stopOthers(adapter)});
+    adapter={run:value=>storeRunner.run(value.prepared),stop:()=>storeRunner.stop()};
+    return adapter;
+  };
+  manager=new ParallelStoreRunner({directory,workerFactory,
     onProgress:data=>send({type:'progress',data}),onCheck:row=>send({type:'check',row}),
-    onRecover:task=>send({type:'recover',task})});
-  const job=await runner.run(prepared);
+    onRecover:task=>parentRequest('recover',{task},undefined,true)});
+  runner=manager;
+  const job=await manager.run({auth,template,prepared,directory,engineDirectory});
   send({type:'result',job});
 }
 
@@ -68,7 +112,8 @@ process.on('message',message=>{
   if(message?.type==='response'){
     const item=pending.get(message.id);if(!item)return;
     pending.delete(message.id);item.signal?.removeEventListener('abort',item.cancel);
-    if(message.error)item.reject(Object.assign(new Error(message.error.message||'上架任务失败'),{code:message.error.code}));
+    if(message.error)item.reject(Object.assign(new Error(message.error.message||'上架任务失败'),{code:message.error.code,
+      uncertain:!!message.error.uncertain,beforeRequest:!!message.error.beforeRequest,rateLimited:!!message.error.rateLimited}));
     else item.resolve(message.value);
     return;
   }
