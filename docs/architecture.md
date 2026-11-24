@@ -15,14 +15,16 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 界面及入口 | `ui/`、`src/preload.cjs`、`src/main.js` | 展示配置、选择和进度；只通过明确的工作区接口调用业务。 |
 | 工作区 | `src/workspace.js` | 绑定比特窗口，协调连接、检查和任务生命周期；不自行实现 SKU 转换或提交数据校验。 |
 | 选品 | `src/listing-selection.js`、`src/sampling.js`、`src/pending.js` | 验证店铺及分组，排除已成功和待确认商品，按店铺抽样。 |
-| 检查 | `src/listing-inspector.js`、`src/preflight.js`、`src/check-cache.js` | 只读检查并应用商品库历史；缓存仅在账号、店铺、分组、商品版本和适配版本匹配且未过期时复用。 |
+| 检查 | `src/listing-inspector.js`、`src/listing-checks.js`、`src/preflight.js`、`src/check-cache.js` | 分组检查和上架检查复用同一检查流程；缓存仅在账号、店铺、分组、商品版本和适配版本匹配且未过期时复用。 |
 | 平台与商品库 | `src/vendor-api.js`、`src/vendor-transport.js`、`src/vendor.js`、`src/cloud.js`、`src/shops.js` | 封装服务请求、会话和响应；聚水潭限速、验证通过已有传输层处理。 |
 | 资料准备 | `src/carrier-catalog.js`、`src/carrier-preparation.js`、`src/carrier-selection.js` | 分账号后台收集、缓存和抽取资料标识；写入前重新确认资料和店铺。缓存不包含 Cookie、Token、商品图片或完整商品包。 |
 | 任务执行 | `src/publisher-process.js`、`src/publisher-child.js`、`src/parallel-store-runner.js`、`src/publisher.js` | 每个比特窗口一个账号 Worker，最多 50 个店铺任务并发；每店独立执行状态和记录，共享该账号的平台传输与限速。 |
-| 资源协调 | `src/coordinator.js`、`src/remote-carrier-lock.js`、`src/semaphore.js`、`remote-control/carrier_registry.py` | 同一程序内及已配对服务的跨电脑资料占用；限制转换组件进程数量，不限制店铺任务并发数量。 |
+| 单商品处理 | `src/product-snapshot.js`、`src/listing-source.js`、`src/listing-preparation.js`、`src/listing-submission.js`、`src/listing-outcome.js` | 分别负责商品版本复核、来源识别、资料准备、一次提交和只读结果确认；结果不明确时不重复提交。资料准备可能调用平台图片接口，但不提交商品或修改商品库。 |
+| 资源协调 | `src/coordinator.js`、`src/remote-carrier-lock.js`、`src/conversion-queue.js`、`remote-control/carrier_registry.py` | 同一程序内及已配对服务的跨电脑资料占用；用 `p-queue` 限制转换组件进程数量，不限制店铺任务并发数量。已启动的转换要真正结束后才归还名额。 |
+| 记录与恢复 | `src/journal-store.js`、`src/account-journal.js`、`src/recovery.js` | 各店及账号的任务记录使用统一的原子文件写入；待确认资料使用随文件版本失效的内存索引，恢复时按账号、店铺和任务核对，未知结果保留待确认。 |
 | 数据转换与校验 | `engine/`、`src/product-media.js`、`src/product-images.js`、`src/listing-payload.js` | 在内存或独立转换进程中准备资料，提交前核对店铺、运费、SKU、图片和上架方式；不回写商品包。 |
 | 反馈 | `src/listing-feedback.js`、`src/feedback-delivery.js`、`src/platform-history.js` | 生成、持久化和发送商品库反馈；网络失败时只重发反馈，不重复上架。 |
-| 远程任务 | `remote-control/`、`src/remote-agent.js` | 服务端分配任务和记录结果；每个本地工作区使用自己的配对信息领取任务。 |
+| 远程任务 | `remote-control/relay_contract.py`、`remote-control/relay_store.py`、`remote-control/relay_http.py`、`src/remote-agent.js`、`src/workspace-remote.js` | 服务端分别负责请求校验、任务存储及 HTTP 路由；每个工作区使用自己的配对信息领取任务，远程请求与桌面界面走同一检查和提交入口。 |
 
 ## 维护约束
 
@@ -36,9 +38,9 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 
 ## 已知待整理
 
-Python 转换器仍通过 `engine/legacy_adapter.py` 兼容调用旧脚本，旧脚本内部仍有全局变量和命令行参数的历史耦合。兼容层负责隔离、串行化并恢复这些临时状态；桌面程序仍按商品启动独立转换进程。这不代表旧脚本已完全改为纯函数，继续整理时必须保持数据包对照和多场景测试。
+Python 转换器目前通过 `engine/legacy_adapter.py` 调用共用转换规则，店铺、库存和商品输入以参数传递，在内存里组装数据包；正式转换不再改写旧脚本全局变量、命令行参数，也不写临时数据包。旧脚本的命令行入口仍保留原有全局设置，尚未整体重写；桌面程序仍按商品启动独立转换进程。继续整理时必须保持旧版数据包对照和多场景测试。
 
-`workspace.js` 和 `publisher.js` 仍有协调代码需要继续收敛；任何拆分都应以职责和行为测试为依据，而不是单纯增加文件数量。
+`workspace.js` 和 `publisher.js` 仍有任务生命周期和资料占用的协调代码需要继续收敛。远程服务以后发布时必须将 `server.py`、`relay_contract.py`、`relay_store.py`、`relay_http.py` 和 `carrier_registry.py` 一起部署，不能只替换入口文件。任何拆分都应以职责和行为测试为依据，而不是单纯增加文件数量。现有多店压力测试使用模拟平台，不能替代真实 20—50 店平台验收。
 
 每个比特窗口启动一个独立账号 Worker；同一 Worker 最多同时运行 50 个店铺任务，超过的排队。每店有独立运行对象、进度和日志，同账号共用平台请求队列。该队列的网络超时从实际发送后开始，避免大量请求排队时被错误判为超时；平台限频仍可能降低整体速度。转换组件每个账号最多同时运行 4 个，以免 50 店同时启动大量转换进程。
 

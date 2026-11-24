@@ -11,3 +11,12 @@ test('数据转换与校验不依赖平台请求、工作区或文件系统',()=
     assert.deepEqual(external.filter(value=>/^(node:)?(fs|http|https|net|child_process)(\/|$)/.test(value)),[]);
   }
 });
+
+test('读取与准备模块不依赖商品提交或工作区入口',()=>{
+  for(const entry of ['src/product-snapshot.js','src/listing-preparation.js','src/listing-outcome.js']){
+    const result=buildSync({entryPoints:[entry],bundle:true,platform:'node',write:false,metafile:true,logLevel:'silent'});
+    const modules=Object.keys(result.metafile.inputs).map(value=>value.replaceAll('\\','/'));
+    assert.ok(!modules.some(value=>/src\/(listing-submission|workspace|workspace-remote|publisher)\.js$/.test(value)),
+      `${entry} 不应依赖提交或工作区入口`);
+  }
+});

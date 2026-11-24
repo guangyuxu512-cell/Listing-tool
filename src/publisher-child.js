@@ -8,7 +8,7 @@ import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {ParallelStoreRunner} from './parallel-store-runner.js';
-import {Semaphore} from './semaphore.js';
+import {ConversionQueue} from './conversion-queue.js';
 
 let runner=null,session=null,stopped=false,started=false,nextRequest=0;
 const pending=new Map();
@@ -75,7 +75,7 @@ async function start(input){
   const fetcher=useParentVendor?parentFetch:pacer.wrap(rawFetcher,{retryReads:true,isCancelled:()=>stopped||!!runner?.stopRequested,
     onCooldown:()=>send({type:'verification',state:'cooldown'})});
   if(stopped)throw stoppedError();
-  const conversionSlots=new Semaphore(4);
+  const conversionQueue=new ConversionQueue(4);
   let manager;
   const workerFactory=options=>{
     let storeRunner,adapter;
@@ -84,11 +84,9 @@ async function start(input){
       return fetcher(url,{...request,signal});
     };
     scopedFetcher.deferNetworkTimeout=fetcher.deferNetworkTimeout===true;
-    const engine=async value=>{
-      const release=await conversionSlots.acquire(storeRunner.stopSignal.signal);
-      try{return applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType);}
-      finally{release();}
-    };
+    const engine=value=>conversionQueue.run(async()=>
+      applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType),
+      storeRunner.stopSignal.signal);
     storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher),auth,template,engine,directory:options.directory,
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
       onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:()=>manager.stopOthers(adapter)});

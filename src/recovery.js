@@ -4,6 +4,7 @@ import {queryTaskOutcome} from './task-outcome.js';
 import {sameAccount} from './pending.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
+import {writeJournal} from './journal-store.js';
 
 function safeReason(error){
   return String(error?.message||'连接失败').replace(/Bearer\s+\S+/gi,'[已隐藏]')
@@ -71,8 +72,8 @@ export async function releaseResolvedCarrierLeases({directory,job,accountKey,rel
   for(const task of ready){
     await releaseConfirmed(task.carrierLeaseId);
     delete task.carrierLeaseId;delete task.carrierReleasePending;
-    const file=path.join(directory,JOB_FILENAME),temp=file+'.tmp';
-    fs.writeFileSync(temp,JSON.stringify(job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);
+    const file=path.join(directory,JOB_FILENAME);
+    writeJournal(file,job);
   }
 }
 
@@ -83,7 +84,7 @@ async function readAndRecover({directory,api,accountKey}){
   try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch{throw new Error('上次上架记录无法读取');}
   if(!Array.isArray(job?.tasks))throw new Error('上次上架记录格式无效');
   const merged=mergeStoreJournals(directory,job,accountKey);
-  if(merged){const temp=file+'.tmp';fs.writeFileSync(temp,JSON.stringify(job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);}
+  if(merged)writeJournal(file,job);
   const prior=Array.isArray(job.pendingTasks)?job.pendingTasks:[];
   const current=(!job.accountKey||!accountKey||job.accountKey===accountKey)?job.tasks:[];
   const pending=[...prior.filter(task=>sameAccount(task,accountKey)),...current]
@@ -104,6 +105,6 @@ async function readAndRecover({directory,api,accountKey}){
     }else task.message=result.state==='pending'?'聚水潭仍在处理'+(result.message?'：'+result.message:''):
       (result.message||'上次提交结果待确认');
   }
-  const temp=file+'.tmp';fs.writeFileSync(temp,JSON.stringify(job,null,2),{encoding:'utf8',mode:0o600});fs.renameSync(temp,file);
+  writeJournal(file,job);
   return job;
 }

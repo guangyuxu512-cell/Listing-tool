@@ -3,6 +3,30 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 
 export const JOB_FILENAME = 'publisher-job.json';
+const PENDING_STATES=new Set(['upserting','submitting','watching','uncertain']);
+const pendingIndex=new Map();
+
+// Journal replacement changes its identity/version. Cache only a stable read,
+// so a 50-store job does not parse its entire task list for every reservation.
+function pendingKeys(file){
+  const signature=stat=>[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
+  for(let attempt=0;attempt<3;attempt++){
+    const before=fs.statSync(file,{bigint:true}),version=signature(before);
+    const cached=pendingIndex.get(file);
+    if(cached?.version===version)return cached.keys;
+    const job=JSON.parse(fs.readFileSync(file,'utf8'));
+    const keys=new Set();
+    for(const task of [...(job.tasks||[]),...(job.pendingTasks||[])]){
+      if(PENDING_STATES.has(task.status)&&task.carrier?.spu&&task.carrier?.co)
+        keys.add(JSON.stringify([String(task.carrier.spu),String(task.carrier.co)]));
+    }
+    if(signature(fs.statSync(file,{bigint:true}))!==version)continue;
+    if(pendingIndex.size>=128)pendingIndex.delete(pendingIndex.keys().next().value);
+    pendingIndex.set(file,{version,keys});
+    return keys;
+  }
+  throw new Error('上架记录正在更新，请稍后重试');
+}
 
 // Import relevant 0.2.x records once, at the first use of each account.
 export function accountJournal(root, accountKey, legacyOwner = '') {
@@ -57,8 +81,7 @@ export function retryBackupJobs(directory,accountKey){
 export function carrierPendingElsewhere(root, accountKey, carrierKey, legacyOwner = '') {
   const accounts = path.join(root, 'account-jobs');
   const migrated = new Set();
-  const pending = new Set(['upserting','submitting','watching','uncertain']);
-  const matches = task => pending.has(task.status) && task.carrier?.spu && task.carrier?.co &&
+  const matches = task => PENDING_STATES.has(task.status) && task.carrier?.spu && task.carrier?.co &&
     JSON.stringify([String(task.carrier.spu), String(task.carrier.co)]) === carrierKey;
   const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
   if (fs.existsSync(accounts)) {
@@ -68,8 +91,7 @@ export function carrierPendingElsewhere(root, accountKey, carrierKey, legacyOwne
       if (!fs.existsSync(file)) continue;
       migrated.add(entry.name);
       if (entry.name === accountKey) continue;
-      const job = read(file);
-      if ([...(job.tasks || []), ...(job.pendingTasks || [])].some(matches)) return true;
+      if(pendingKeys(file).has(carrierKey))return true;
     }
   }
   const source = path.join(root, JOB_FILENAME);
@@ -85,9 +107,6 @@ export function carrierPendingElsewhere(root, accountKey, carrierKey, legacyOwne
 // this journal before releasing a carrier.
 export function carrierPendingInAccount(directory,carrierKey) {
   const file=path.join(directory,JOB_FILENAME);
-  let job;
-  try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch(error){if(error.code==='ENOENT')return false;throw error;}
-  const states=new Set(['upserting','submitting','watching','uncertain']);
-  return [...(job.tasks||[]),...(job.pendingTasks||[])].some(task=>states.has(task.status)&&task.carrier?.spu&&task.carrier?.co&&
-    JSON.stringify([String(task.carrier.spu),String(task.carrier.co)])===carrierKey);
+  try{return pendingKeys(file).has(carrierKey);}
+  catch(error){if(error.code==='ENOENT')return false;throw error;}
 }

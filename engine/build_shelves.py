@@ -11,6 +11,8 @@ import hashlib
 import os
 import re
 import json
+from image_url import norm_img
+from payload_assembly import assemble_payload
 
 TPL = "shelves_target.json"
 PKG = r"C:\Users\Administrator\Desktop\UU\douyin_3852290334071589485_UU.txt"
@@ -109,24 +111,7 @@ def uuid_of(seed):
     return "%s%s%s%s%s" % (h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
 
 
-def norm_img(u, square=False):
-    """抖音图床默认给 webp，抖店不收。改成 jpeg 变体。
-
-    square=True 时按 1200x1200 重采样（主图/规格图，方形）
-    否则取原始尺寸（详情图，保持原始长宽比）
-    """
-    if not u:
-        return u
-    if "ecombdimg.com" not in u and "~tplv-" not in u:
-        return u
-    suffix = ("~tplv-5mmsx3fupr-resize:1200:1200:q100.jpeg" if square
-              else "~tplv-5mmsx3fupr-image.jpeg")
-    if "~tplv-" in u:
-        return re.sub(r"~tplv-.*$", suffix, u)
-    return u + suffix
-
-
-def build_dims(pkg):
+def build_dims(pkg, *, emit=print):
     """解析出规格维度与取值，返回 (dims, combos)
     dims: [{label, kid, values:[{vid, name, pic}]}]
     combos: [{key, vidxs:[], price, skuId}]"""
@@ -172,7 +157,7 @@ def build_dims(pkg):
             if pr is None:
                 raise SystemExit("规格值「%s」没有价格，无法生成 SKU" % v["name"])
             combos.append({"key": v["spec_id"], "vidxs": [vi], "price": round(float(pr), 2)})
-        print("  价格来源: 规格值单价（无组合价表），%d 个 SKU" % len(combos))
+        emit("  价格来源: 规格值单价（无组合价表），%d 个 SKU" % len(combos))
         return dims, combos
 
     combos = []
@@ -200,7 +185,10 @@ def build_dims(pkg):
     return dims, combos
 
 
-def build_sku_info(dims, combos):
+def build_sku_info(dims, combos, *, stock=None, off_skus=None, supply_co=None, emit=print):
+    stock = STOCK if stock is None else stock
+    off_skus = OFF_SKUS if off_skus is None else off_skus
+    supply_co = SUPPLY_CO if supply_co is None else supply_co
     goods_sku = []
     off_hit = []
     for dim in dims:
@@ -230,19 +218,19 @@ def build_sku_info(dims, combos):
                          for di, vidx in enumerate(c["vidxs"]))
         # SKU 售卖状态：douYinSkuDetailExtra.skuStatus（true=售卖，false=下架）
         vals = [dims[di]["values"][vidx]["name"] for di, vidx in enumerate(c["vidxs"])]
-        is_off = any(o and any(o in v for v in vals) for o in OFF_SKUS)
+        is_off = any(o and any(o in v for v in vals) for o in off_skus)
         if is_off:
             off_hit.append("%s(%s)" % (item_no, "/".join(vals)))
         details.append({
             "douYinSkuDetailExtra": {"skuStatus": not is_off},
-            "quantity": STOCK,
+            "quantity": stock,
             "skus": skus,
             "supplyPrice": c["price"],
             "erpSkuStatus": 0 if is_off else 1,
             "taoBaoSkuParam": {},
             "tmallSkuParam": {},
             "baseSkuId": uuid_of(c["key"] + item_no),
-            "coId": SUPPLY_CO,
+            "coId": supply_co,
             "itemNo": item_no,
             "dealPriceNinetyMax": round(c["price"] * 1.3, 1),
             "price": c["price"],
@@ -255,7 +243,7 @@ def build_sku_info(dims, combos):
                          if dims[di]["values"][vidx]["pic"]), ""),
         })
     if off_hit:
-        print("  设为下架的 SKU %d 个: %s" % (len(off_hit), ", ".join(off_hit)))
+        emit("  设为下架的 SKU %d 个: %s" % (len(off_hit), ", ".join(off_hit)))
         if len(off_hit) >= len(details):
             raise SystemExit("不能把所有 SKU 都设成下架：平台要求至少启用一个 SKU")
     return {"goodsSku": goods_sku, "goodsSkuDetail": details}
@@ -364,7 +352,7 @@ def build_measure(item, raw):
     return value, options
 
 
-def build_props(cate, pv):
+def build_props(cate, pv, *, emit=print):
     """类目属性模板 + 数据包值 -> newProductFormat
 
     text         : value = "文本"
@@ -475,14 +463,14 @@ def build_props(cate, pv):
 
         out[pid] = item
 
-    print("属性命中标准选项 %d 个，自定义 %d 个" % (len(hit), len(miss)))
+    emit("属性命中标准选项 %d 个，自定义 %d 个" % (len(hit), len(miss)))
     if miss:
-        print("  自定义值:", miss[:8])
+        emit("  自定义值:", miss[:8])
 
     return out
 
 
-def audit_payload(b):
+def audit_payload(b, *, emit=print):
     """提交前自检：拦截会导致 5000「有必填项未完善」的属性不一致。
 
     聚水潭属性对象里 value 与 options 是「双写」的：
@@ -503,17 +491,17 @@ def audit_payload(b):
             elif not empty and not v.get("options"):
                 bad_echo.append((tag, pid, v.get("property_name"), v.get("type")))
     total = sum(len(h[1]) for h in holders)
-    print("\n[自检] 三份属性副本共 %d 项" % total)
+    emit("\n[自检] 三份属性副本共 %d 项" % total)
     if bad_req:
-        print("  X 必填为空 %d 处（会被 5000 拒）:" % len(bad_req))
+        emit("  X 必填为空 %d 处（会被 5000 拒）:" % len(bad_req))
         for t in bad_req[:10]:
-            print("     ", t)
+            emit("     ", t)
     if bad_echo:
-        print("  X 有值但 options 为空 %d 处（会被判「必填项未完善」）:" % len(bad_echo))
+        emit("  X 有值但 options 为空 %d 处（会被判「必填项未完善」）:" % len(bad_echo))
         for t in bad_echo[:10]:
-            print("     ", t)
+            emit("     ", t)
     if not bad_req and not bad_echo:
-        print("  OK 属性一致性通过：无空必填、无「有值未回显」")
+        emit("  OK 属性一致性通过：无空必填、无「有值未回显」")
     return not (bad_req or bad_echo)
 
 
@@ -596,84 +584,12 @@ def main():
     props = build_props_auto(pv, cate_chain[-1]) if (a.auto or not cate) else build_props(cate, pv)
     sku_info = build_sku_info(dims, combos)
 
-    # 详情图列表
-    desc_imgs = []
-    for it in (detail.get("detail_imgs") or []):
-        urls = it.get("url_list") or []
-        if urls:
-            desc_imgs.append(norm_img(urls[0]))
-    print("详情图:", len(desc_imgs))
-
-    detail_join = "|".join(images)
-    main_join = "|".join(images)
-    desc_join = "|".join(desc_imgs) if desc_imgs else tpl["upsertDouYinData"]["description"]
-
-    # 规格图串：值|url^值|url
-    spec_pic_pairs = []
-    for d in dims:
-        for v in d["values"]:
-            if v["pic"]:
-                spec_pic_pairs.append("%s|%s" % (v["name"], v["pic"]))
-    spec_pic = "^".join(spec_pic_pairs)
-
-    # 规格串：维度名|值1,值2^维度名|值1,值2
-    spec_ids = "^".join("%s|%s" % (d["label"], ",".join(v["name"] for v in d["values"])) for d in dims)
-
+    desc_count = sum(1 for item in (detail.get("detail_imgs") or []) if item.get("url_list"))
+    print("详情图:", desc_count)
+    b = assemble_payload(tpl, pkg, dims, sku_info, cate_chain, rec_id, fc, props)
     details = sku_info["goodsSkuDetail"]
-    code = "|".join(d["itemNo"] for d in details)
-    price_str = "|".join(str(int(round(d["price"] * 100))) for d in details)
-    stock_str = "|".join(str(d["quantity"]) for d in details)
-
-    b = copy.deepcopy(tpl)
-    u = b["upsertDouYinData"]
-    p = b["product"]
-
-    # --- 文字 ---
-    p["name"] = title
-    # 短标题：抖店上限 11 字（前端也是 11 字），超出截断，避免被判超限
-    short = (title or "")[:11]
-    p["shortProductName"] = short
-    u["itemName"] = title
-    u["shortProductName"] = short
-
-    # --- 图片 ---
-    u["itemMainImage"] = main_join
-    # 3:4 主图留空：素材是 1:1 方图，塞进去会被判"主图数量不足"
-    u["mainImageThreeFour"] = []
-    b["mainImageThreeFour"] = []
-    u["description"] = desc_join
-    p["description"] = desc_join
-    # product.pic 按主图列表解析，单张会被判"最少3张"，必须给整串
-    p["pic"] = main_join
-    # 商品库未提供独立白底图；不能用主图或模板素材冒充。
-    p["whiteGroundImage"] = ""
-    u["whiteGroundImage"] = ""
-    # 长图/视频留空，避免混入模板里的原商品素材
-    p["longImageThreeFour"] = ""
-    u["longImageThreeFour"] = ""   # 同上，避免混入模板素材
-    u["mainVideo"] = ""
-    u["itemSpareImage"] = []
-    p["itemSpareImage"] = []
-
-    # --- 类目与属性 ---
-    b["categoryData"] = cate_chain
-    u["categoryData"] = cate_chain
-    b["categoryRecommendId"] = rec_id
-    b["newProductFormat"] = props
-    u["newProductFormat"] = props
-    p["newProductFormat"] = props
-
-    # --- SKU ---
-    u["skuInfo"] = sku_info
-    u["specPic"] = spec_pic
-    u["specDetailIds"] = spec_ids
-    u["code"] = code
-    u["price"] = price_str
-    u["stockNum"] = stock_str
-
-    # --- 店铺参数 ---
-    ip = b["shopShelvesParams"][0]["itemParam"][0]
-    ip["platformCategoryForecast"] = {"forecastCategory": fc}
+    code = b["upsertDouYinData"]["code"]
+    price_str = b["upsertDouYinData"]["price"]
 
     # --- 容器绑定（切容器时必须同步，否则会发到模板里的老容器上）---
     bind_container(b, SPU_ID, ITEM_CO_ID)
@@ -684,7 +600,7 @@ def main():
     print("  标题:", title)
     print("  类目:", cate_chain)
     print("  属性:", len(props), "个")
-    print("  主图:", len(images), "详情图:", len(desc_imgs), "SKU:", len(details))
+    print("  主图:", len(images), "详情图:", desc_count, "SKU:", len(details))
     print("  code:", code[:80])
     print("  price:", price_str[:80])
     audit_payload(b)
