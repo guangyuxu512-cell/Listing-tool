@@ -37,3 +37,8 @@ export function manualStopReason(){
 export function isAutoRetryReason(reason){
   return ['rate_limit','platform','network','worker'].includes(reason?.kind);
 }
+
+export function isSharedAccountStop(error){
+  const reason=error?.kind?error:stopReason(error);
+  return ['verification','authorization','rate_limit'].includes(reason.kind);
+}

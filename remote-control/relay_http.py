@@ -75,11 +75,16 @@ def make_handler(store,admin_key,public_origin):
                 if self.command=='POST' and match:
                     if self.body()!={}:raise ApiError(400,'请求格式无效')
                     return 200,store.cancel(match.group(1)),None
+                match=re.fullmatch(re.escape(ADMIN)+r'/tasks/([a-f0-9]{32})/stop',path)
+                if self.command=='POST' and match:
+                    if self.body()!={}:raise ApiError(400,'请求格式无效')
+                    return 200,store.request_stop(match.group(1)),None
                 raise ApiError(404,'接口不存在')
             if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
             if self.command=='POST' and path==API+'/worker/pair':return 200,store.pair(self.body()),None
             if self.command=='POST' and path==API+'/worker/heartbeat':return 200,store.heartbeat(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/listing-history':return 200,store.listing_history(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/carriers/claim':return 200,carriers.claim(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/carriers/touch':return 200,carriers.touch(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/carriers/writing':return 200,carriers.mark_writing(self.auth('worker'),self.body()),None
@@ -96,6 +101,11 @@ def make_handler(store,admin_key,public_origin):
                 worker=self.auth('ai')
                 if self.body()!={}:raise ApiError(400,'请求格式无效')
                 return 200,store.cancel(match.group(1),worker['id']),None
+            match=re.fullmatch(re.escape(API)+r'/tasks/([a-f0-9]{32})/stop',path)
+            if self.command=='POST' and match:
+                worker=self.auth('ai')
+                if self.body()!={}:raise ApiError(400,'请求格式无效')
+                return 200,store.request_stop(match.group(1),worker['id']),None
             match=re.fullmatch(re.escape(API)+r'/tasks/([a-f0-9]{32})',path)
             if self.command=='GET' and match:
                 worker=self.auth('ai');return 200,store.get_task(worker['id'],match.group(1)),None

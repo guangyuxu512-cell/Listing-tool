@@ -16,26 +16,29 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 工作区 | `src/workspace.js` | 绑定比特窗口，协调连接、检查和任务生命周期；不自行实现 SKU 转换或提交数据校验。 |
 | 选品 | `src/listing-selection.js`、`src/sampling.js`、`src/pending.js` | 验证店铺及分组，排除已成功和待确认商品，按店铺抽样。 |
 | 检查 | `src/listing-inspector.js`、`src/listing-checks.js`、`src/preflight.js`、`src/check-cache.js`、`src/shared-product-checks.js` | 商品资料版本不变时跨店及跨电脑复用已通过的记录；旧通过记录可结合商品库快照重建，单个账号 Worker 中同商品并发检查只执行一次。店铺提交和尺码模板仍分别绑定各自店铺。 |
+| 商品库批量预读 | `src/product-batch-cache.js`、`src/product-snapshot.js` | 选品完成后后台读取本次选中的商品；同一账号的店铺共享商品快照，读取并发受控。使用前复核商品版本，变更则重新读取；每店结束或停止后释放其引用。 |
 | 平台与商品库 | `src/vendor-api.js`、`src/vendor-transport.js`、`src/vendor.js`、`src/cloud.js`、`src/shops.js` | 封装服务请求、会话和响应；聚水潭限速、验证通过已有传输层处理。 |
 | 资料准备 | `src/carrier-catalog.js`、`src/carrier-preparation.js`、`src/carrier-selection.js` | 分账号后台收集、缓存和抽取资料标识；写入前重新确认资料和店铺。缓存不包含 Cookie、Token、商品图片或完整商品包。 |
-| 任务执行 | `src/publisher-process.js`、`src/publisher-child.js`、`src/parallel-store-runner.js`、`src/publisher.js` | 每个比特窗口一个账号 Worker，最多 50 个店铺任务并发；每店独立执行状态和记录，共享该账号的平台传输与限速。 |
+| 任务执行 | `src/publisher-process.js`、`src/publisher-child.js`、`src/account-supervisor.js`、`src/parallel-store-runner.js`、`src/publisher.js` | 每个比特窗口一个账号 Worker，支持中途增加独立任务，最多 50 家店同时处理；各任务有独立状态、日志和停止控制，共享该账号的平台传输与限速。 |
 | 单商品处理 | `src/product-snapshot.js`、`src/listing-source.js`、`src/listing-preparation.js`、`src/listing-submission.js`、`src/listing-outcome.js` | 分别负责商品版本复核、来源识别、资料准备、一次提交和只读结果确认；结果不明确时不重复提交。资料准备可能调用平台图片接口，但不提交商品或修改商品库。 |
 | 资源协调 | `src/coordinator.js`、`src/remote-carrier-lock.js`、`src/conversion-queue.js`、`remote-control/carrier_registry.py` | 同一程序内及已配对服务的跨电脑资料占用；用 `p-queue` 限制转换组件进程数量，不限制店铺任务并发数量。已启动的转换要真正结束后才归还名额。 |
 | 记录与恢复 | `src/journal-store.js`、`src/account-journal.js`、`src/recovery.js` | 各店及账号的任务记录使用统一的原子文件写入；待确认资料使用随文件版本失效的内存索引，恢复时按账号、店铺和任务核对，未知结果保留待确认。 |
 | 自动继续 | `src/job-stop-reason.js`、`src/resume-plan.js`、`src/resume-windows.js` | 分别记录停止原因、保存原任务路由并筛选排队商品、重启后恢复原比特窗口；限频和网络中断退避重试，单店明确发品额度用完时只等待该店。 |
 | 数据转换与校验 | `engine/`、`src/product-media.js`、`src/product-images.js`、`src/listing-payload.js` | 在内存或独立转换进程中准备资料，提交前核对店铺、运费、SKU、图片和上架方式；不回写商品包。 |
 | 反馈 | `src/listing-feedback.js`、`src/feedback-delivery.js`、`src/platform-history.js` | 生成、持久化和发送商品库反馈；网络失败时只重发反馈，不重复上架。 |
-| 远程任务 | `remote-control/relay_contract.py`、`remote-control/relay_store.py`、`remote-control/relay_http.py`、`src/remote-agent.js`、`src/workspace-remote.js` | 服务端分别负责请求校验、任务存储及 HTTP 路由；每个工作区使用自己的配对信息领取任务，远程请求与桌面界面走同一检查和提交入口。 |
+| 远程任务 | `remote-control/relay_contract.py`、`remote-control/relay_store.py`、`remote-control/relay_http.py`、`src/remote-agent.js`、`src/store-remote-agent.js`、`src/workspace-remote.js`、`src/workspace-remote-jobs.js` | 服务端分别负责请求校验、任务存储及 HTTP 路由；客户端分别负责领取回传和独立任务的追加恢复，复用桌面端检查和提交逻辑。 |
 
 ## 维护约束
 
 - 窗口、账号、店铺和货源锁不可跨任务误用。已提交但结果不明确时先查询结果，不能直接重复提交；服务端已进入写入的资料占用不会因客户端离线自动过期。
+- 同一任务服务内，不同窗口的 AI 任务对同一店铺排队，并将成功、待确认商品结果记录到共享服务；后续选品以店铺和商品为键排除。未配对、旧版或不走 AI 服务的其他电脑仍无法获得此项跨电脑去重保障。
 - 原始商品资料、SKU 图片、库存和类目不能在转换中凭空补造；品牌的“无品牌”仅按现有上架规则处理。
 - 预检只记录检查结论，不等于聚水潭或抖店已接受上架。白底图不得从主图或旧模板补充。
 - 平台接口访问、重试及验证应复用现有客户端和控制组件；不要在界面或转换代码里重新实现。
 - 商品库反馈和本地任务日志各自负责自己的状态。反馈失败不能伪造成功，也不能因为重发反馈重复上架。
 - 新功能优先调用现有模块及项目采用的 Electron、Node、`ws`、比特浏览器 SDK、Python 和 RPA 封装；引入新依赖须有明确用途和锁定版本。
 - 自动恢复只使用新任务中保存的原账号、窗口、店铺、分组、运费模板和商品 ID；手动停止和缺少原路由的旧任务不自动恢复。写入请求一旦可能发出就必须保留待确认，不依赖重发判断结果。
+- 程序重启时，已启用且配对信息完整的远程窗口会在后台恢复接收；未启用或账号不匹配时不会代替用户切换登录。比特窗口未打开时任务继续等待。
 - 修复应同时覆盖正常结果、失败与中断恢复，并使用模拟服务测试；真实平台验证须确认目标店铺、方式和去重状态。
 
 ## 已知待整理

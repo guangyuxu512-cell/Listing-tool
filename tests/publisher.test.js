@@ -15,7 +15,7 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   const detail={product:{product_id:'manual:123456789',source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'})),
     sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]};
-  const cloud={detail:async()=>structuredClone(detail),edit:async()=>structuredClone(snapshot)};
+  const cloud={detail:async id=>{const value=structuredClone(detail);if(id)value.product.product_id=String(id);return value;},edit:async()=>structuredClone(snapshot)};
   let writes=0,submits=0,updated=false;const sentModes=[];
   const api={findSource:async()=>{if(missingSource)throw Object.assign(new Error('未找到货源'),{code:'SOURCE_NOT_FOUND'});return {spu:'source-spu',co:'123'};},store:async(_carrier,shopId)=>({shopId,shopName:'店'+shopId,supplierId:'888',sessionStatus:2}),
     copyImages:async urls=>urls.map(sourceImage=>({sourceImage,ossImage:'https://images.sursung.com/'+encodeURIComponent(sourceImage)})),
@@ -271,7 +271,7 @@ test('等待下一件商品间隔时可以立即停止并保留未处理记录',
   assert.deepEqual(job.tasks.map(row=>row.status),['success','queued']);assert.equal(f.stats().submits,1);
 });
 
-test('等待上一件结果时只预读下一件，提交仍按顺序进行',async()=>{
+test('提前预读选中商品，提交仍按顺序进行',async()=>{
   const f=fixture();let clock=100000,reads=0,signalRead;
   const secondRead=new Promise(resolve=>{signalRead=resolve;});
   const report=f.prepared.results[0].reports[0],next={...report,id:'manual:987654321'};
@@ -350,6 +350,32 @@ test('商品改变后新资料缺少必填项时不提交，保留准确的商�
   const job=await f.runner.run(f.prepared);
   assert.equal(job.tasks[0].status,'failed');assert.equal(job.tasks[0].productVersion,'version2');
   assert.equal(job.tasks[0].issueDetails[0].fieldId,'20');assert.equal(f.stats().submits,0);assert.equal(f.stats().writes,0);
+});
+
+test('商品库返回了其他商品的资料时，不写入聚水潭',async()=>{
+  const f=fixture(),detail=f.runner.cloud.detail;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const value=await detail(...args);value.product.product_id='manual:87654321';return value;};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/商品资料与任务商品不一致/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('复用旧预检记录缺少商品名时，从已核对的商品资料填充回传名称',async()=>{
+  const f=fixture();f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.results[0].reports[0].title='';
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.equal(job.tasks[0].title,'测试商品');
+});
+
+test('逐件检查返回其他商品时，不写入聚水潭',async()=>{
+  const f=fixture(),report=f.prepared.results[0].reports[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.streamChecks=true;report.pendingCheck=true;
+  f.runner.inspect=async()=>({...report,id:'manual:87654321'});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/商品检查结果与任务商品不一致/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
 });
 
 test('上件遇到限频时取消预读，不提交后续商品',async()=>{

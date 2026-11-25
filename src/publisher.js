@@ -15,7 +15,8 @@ import {resolveSupplierSource} from './listing-source.js';
 import {reservePreparedCarrier} from './carrier-selection.js';
 import {prepareListing} from './listing-preparation.js';
 import {submitListing} from './listing-submission.js';
-import {readCloudProduct,loadCheckedProduct} from './product-snapshot.js';
+import {loadCheckedProduct} from './product-snapshot.js';
+import {ProductBatchCache} from './product-batch-cache.js';
 import {writeJournal} from './journal-store.js';
 import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
 import {safeMessage} from './safe-message.js';
@@ -32,9 +33,9 @@ const wait=(ms,signal)=>new Promise((resolve,reject)=>{
 
 
 export class PublisherRunner {
-  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks}){
-    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,onJournal,onAccountFatal,acquireCarrier,tryAcquireCarrier,fetcher,sleep,now,inspect,sharedChecks});
-    this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
+  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks,productCache,lastAttemptByShop=new Map()}){
+    Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,onJournal,onAccountFatal,acquireCarrier,tryAcquireCarrier,fetcher,sleep,now,inspect,sharedChecks,productCache});
+    this.stopRequested=false;this.lastAttemptAt=null;this.lastAttemptByShop=lastAttemptByShop;this.job=null;
     this.mediaCache=mediaCache();
     this.metadataCache=new BatchCache({now});
     this.stopSignal=new AbortController();
@@ -61,9 +62,6 @@ export class PublisherRunner {
       uncertain:done.filter(x=>x.status==='uncertain').length,deferred:done.filter(x=>x.status==='deferred').length,
       current:current?.progressMessage||(current?.status==='checking'?'正在检查商品…':current?.status==='preparing'?'正在准备商品…':'')});
   }
-  async readCloud(report){
-    return readCloudProduct({cloud:this.cloud,report,signal:this.stopSignal.signal,now:()=>this.now()});
-  }
   async reconcileCarrier(key){
     const waiting=(this.job?.tasks||[]).filter(task=>task.status==='uncertain'&&task.progressId&&task.carrier&&carrierKey(task.carrier)===key);
     for(const task of waiting){
@@ -83,7 +81,7 @@ export class PublisherRunner {
     const key=JSON.stringify(['version',String(args.groupId),String(args.productId),String(args.expectedVersion||'')]);
     return this.sharedChecks.run(key,args.shopId,()=>this.inspect(args));
   }
-  async one(target,report,record,saleType,lease,prefetch,onWatching){
+  async one(target,report,record,saleType,lease,prefetch){
     const checked=await loadCheckedProduct({cloud:this.cloud,auth:this.auth,api:this.api,fetcher:this.fetcher,
       inspect:args=>this.inspectChangedProduct(args),now:()=>this.now(),signal:this.stopSignal.signal,onCheck:this.onCheck,
       target,report,record,prefetch});
@@ -112,7 +110,7 @@ export class PublisherRunner {
       delete record.blockedCarrier;
       if(!lease.release)lease.release=await this.acquireCarrier?.(key,this.stopSignal.signal);
       if (this.stopRequested) throw Object.assign(new Error('已停止'),{code:'STOPPED'});
-      try{return await this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,onWatching,lease,usingPool});}
+      try{return await this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,lease,usingPool});}
       catch(error){
         // Only switch candidates before any platform write. Account, product,
         // rate-limit and ambiguous-write errors keep their original handling.
@@ -125,7 +123,7 @@ export class PublisherRunner {
     }
   }
 
-  async publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,onWatching,lease,usingPool}){
+  async publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,lease,usingPool}){
     record.carrier={spu:carrier.spu,co:carrier.co};
     if(lease?.release?.remoteLeaseId)record.carrierLeaseId=lease.release.remoteLeaseId;
     this.save();
@@ -133,12 +131,18 @@ export class PublisherRunner {
       template:this.template,metadataCache:this.metadataCache,mediaCache:this.mediaCache,signal:this.stopSignal.signal,
       isStopped:()=>this.stopRequested,target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
     return submitListing({api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
-      save:()=>this.save(),isStopped:()=>this.stopRequested,onWatching,now:()=>this.now(),sleep:ms=>this.sleep(ms),
+      save:()=>this.save(),isStopped:()=>this.stopRequested,now:()=>this.now(),sleep:ms=>this.sleep(ms),
       onProgress:message=>{if(message!==record.progressMessage){record.progressMessage=message;this.save();this.update(target);}}});
   }
   async run(prepared){
+    if(!validSaleType(prepared.saleType))throw new Error('请选择上架方式');
+    const productIds=prepared.plan.flatMap(target=>(prepared.results.find(row=>row.shopId===target.shop.id)?.reports||[]).map(report=>report.id));
+    const cache=this.productCache||new ProductBatchCache({cloud:this.cloud,now:()=>this.now()});
+    const batch=cache.reserve(productIds,this.stopSignal.signal);
+    try{return await this.runBatch(prepared,batch);}finally{batch.close();}
+  }
+  async runBatch(prepared,batch){
     const {plan,results,saleType}=prepared;
-    if(!validSaleType(saleType))throw new Error('请选择上架方式');
     this.pendingLocks=prepared.pendingLocks||{unknown:false,keys:[]};
     this.carrierCandidates=Array.isArray(prepared.carrierCandidates)?prepared.carrierCandidates:[];
     this.requirePreparedCarriers=prepared.requirePreparedCarriers===true;
@@ -154,13 +158,14 @@ export class PublisherRunner {
     this.save();for(const target of plan)this.update(target);
     const inspector=prepared.streamChecks?new ListingInspector({cloud:this.cloud,auth:this.auth,vendor:this.api,
       fetcher:this.fetcher,cancelled:()=>this.stopRequested,inspect:this.inspect,onCheck:this.onCheck,
+      productSnapshot:id=>batch.get(id),signal:this.stopSignal.signal,
       ...(this.sharedChecks?{sharedChecks:this.sharedChecks}:{})}):null;
     const max=Math.max(...plan.map(x=>x.productIds.length)),entries=[];
     for(let index=0;index<max;index++)for(const target of plan){
       const report=results.find(x=>x.shopId===target.shop.id)?.reports[index];
       if(report)entries.push({target,report});
     }
-    let queuedPrefetch=null,revisited=false;
+    let revisited=false;
     for(let index=0;index<entries.length||!revisited;index++){
       if(this.stopRequested)break;
       if(index===entries.length){
@@ -197,31 +202,23 @@ export class PublisherRunner {
           if(isVendorFatal(error)||error?.code==='VENDOR_PAUSE'){
             if(!this.stopRequested)this.stop(error);
             if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}}
-          this.save();this.update(target);if(this.stopRequested)break;continue;
+          this.save();this.update(target);batch.release(report.id);if(this.stopRequested)break;continue;
         }
       }
-      if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);continue;}
-      const remaining=this.lastAttemptAt===null?0:15000-(this.now()-this.lastAttemptAt);
+      if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);batch.release(report.id);continue;}
+      const shopAttempt=this.lastAttemptByShop.get(String(target.shop.id));
+      const lastAttempt=Math.max(this.lastAttemptAt??-Infinity,shopAttempt??-Infinity);
+      const remaining=lastAttempt===-Infinity?0:15000-(this.now()-lastAttempt);
       if(remaining>0){
         try{await this.sleep(remaining,this.stopSignal.signal);}
         catch(error){if(this.stopRequested||error?.code==='STOPPED')break;throw error;}
       }
       if(this.stopRequested)break;
-      this.lastAttemptAt=this.now();
+      this.lastAttemptAt=this.now();this.lastAttemptByShop.set(String(target.shop.id),this.lastAttemptAt);
       record.status='preparing';record.attempted=true;this.save();
       const lease={};
-      const prefetch=queuedPrefetch?.entry===entries[index]?queuedPrefetch.promise:null;
-      queuedPrefetch=null;
-      const onWatching=()=>{
-        const next=entries.slice(index+1).find(entry=>!entry.report.issues.length);
-        // The product-library read is independent of 聚水潭's request pacing.
-        // Recheck its version before use; do not send vendor calls or writes
-        // ahead of the preceding result.
-        if(!next||this.stopRequested)return;
-        queuedPrefetch={entry:next,promise:this.readCloud(next.report).catch(()=>null)};
-      };
       try{
-        const result=await this.one(target,report,record,saleType,lease,prefetch,onWatching);record.status='success';record.result=result;
+        const result=await this.one(target,report,record,saleType,lease,batch.get(report.id));record.status='success';record.result=result;
       }catch(error){
         const safeToRetry=isVendorFatal(error) && !error?.uncertain &&
           (error?.beforeRequest===true || ['preparing','checking'].includes(record.status));
@@ -252,6 +249,7 @@ export class PublisherRunner {
         }
       }
       this.update(target);
+      batch.release(report.id);
     }
     this.job.status=this.stopRequested?'stopped':'finished';this.job.finishedAt=new Date().toISOString();this.save();
     return this.job;

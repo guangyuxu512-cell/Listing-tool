@@ -8,7 +8,7 @@ import {identity} from './live-fetch.js';
 import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
-import {resumableWindows} from './resume-windows.js';
+import {startupWindows} from './resume-windows.js';
 
 app.setName('jushuitan-douyin-publisher');
 if (!app.requestSingleInstanceLock()) app.exit(0);
@@ -39,21 +39,21 @@ app.on('second-instance', () => {
   else if (rootStore) createWindow(rootStore);
 });
 
-async function openProfile(profile, connections) {
+async function openProfile(profile, connections, {background=false}={}) {
   const key = profileKey(profile.id);
   const primary = profileKey((await rootStore.read()).vendor.profileId);
   const existing = profileWindows.get(key);
-  if (existing) { showWindow(existing); return; }
+  if (existing) { if(!background)showWindow(existing); return; }
   if (profileClaims.has(key)) throw new Error('该比特窗口正在读取登录');
   if (primary === key) {
-    if (rootWindow) showWindow(rootWindow);
+    if (rootWindow) {if(!background)showWindow(rootWindow);}
     else createWindow(rootStore);
     return;
   }
   const store = new StateStore(path.join(dataRoot, 'browser-profiles', key), safeStorage, {
     bit:connections.bit, cloud:connections.cloud
   });
-  createWindow(store, profile);
+  createWindow(store, profile, {background});
 }
 
 async function claimProfile(id, win) {
@@ -65,9 +65,9 @@ async function claimProfile(id, win) {
   return () => profileClaims.delete(key);
 }
 
-function createWindow(store, boundProfile = null) {
+function createWindow(store, boundProfile = null, {background=false}={}) {
   const win = new BrowserWindow({
-    show:process.env.JST_PUBLISHER_TEST !== '1', width:1160, height:800, minWidth:900, minHeight:640, backgroundColor:'#f3f6fb',
+    show:!background && process.env.JST_PUBLISHER_TEST !== '1', width:1160, height:800, minWidth:900, minHeight:640, backgroundColor:'#f3f6fb',
     title:'聚水潭抖音上架' + (boundProfile ? ' · ' + boundProfile.name : ''),
     webPreferences:{preload:path.join(__dirname, 'preload.cjs'), contextIsolation:true, nodeIntegration:false, sandbox:true}
   });
@@ -133,8 +133,8 @@ app.whenReady().then(async () => {
     legacyOwner = identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;
   } catch { legacyOwner = ''; }
   createWindow(rootStore);
-  for(const profile of resumableWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
-    try{await openProfile(profile,old);}catch(error){console.error(safeMessage(error));}
+  for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
+    try{await openProfile(profile,old,{background});}catch(error){console.error(safeMessage(error));}
   }
 }).catch(error => {console.error(safeMessage(error));app.exit(1);});
 

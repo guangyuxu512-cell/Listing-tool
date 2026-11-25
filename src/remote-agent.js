@@ -10,7 +10,7 @@ function accountKey(store,state){
   catch{return '';}
 }
 
-function safeProgress(input={}){
+export function safeProgress(input={}){
   const out={};
   for(const key of ['phase','shopId','shopName','current'])if(input[key]!=null)out[key]=text(input[key],200);
   for(const key of ['completed','total','success','failed','uncertain','deferred']){
@@ -43,33 +43,33 @@ export class RemoteAgent {
     this.lastCatalog=0;this.status='未配对';this.updateTail=Promise.resolve();this.closed=false;
   }
   async pair(base,pairCode){
-    if(this.busy()||this.execution)throw new Error('任务进行中，无法配对');
+    if(this.busy()||this.execution||this.executions?.size)throw new Error('任务进行中，无法配对');
     const normalized=this.normalizeBase(base),code=String(pairCode||'').trim();
     if(!/^lst_pair_[A-Za-z0-9_-]{32,100}$/.test(code))throw new Error('配对码无效');
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
     if(!idPattern.test(profileId)||!state.vendor?.secret)throw new Error('请先连接聚水潭账号');
     const owner=accountKey(this.store,state);if(!owner)throw new Error('聚水潭登录信息无法读取');
-    if(state.remote?.active)throw new Error('有远程任务待核对，无法重新配对');
+    if(state.remote?.active||Object.keys(state.remote?.activeTasks||{}).length)throw new Error('有远程任务待核对，无法重新配对');
     const paired=await this.clientFactory(normalized).pair(code,profileId);
     if(!idPattern.test(String(paired?.workerId||''))||paired.profileId!==profileId||
       !/^lst_worker_[A-Za-z0-9_-]{32,100}$/.test(String(paired.workerToken||'')))throw new Error('配对返回信息无效');
     const encrypted=this.store.encrypt(paired.workerToken);
     await this.store.update(next=>{
-      if(next.vendor?.profileId!==profileId||accountKey(this.store,next)!==owner||next.remote?.active)
+      if(next.vendor?.profileId!==profileId||accountKey(this.store,next)!==owner||next.remote?.active||Object.keys(next.remote?.activeTasks||{}).length)
         throw new Error('浏览器账号已变化，请重新配对');
       next.remote={base:normalized,workerId:paired.workerId,profileId,accountKey:owner,workerToken:encrypted,enabled:true,active:null};
     });
     this.status='已配对';this.lastCatalog=0;this.start();return {workerId:paired.workerId};
   }
   async setEnabled(enabled){
-    if(this.busy()||this.execution||this.ticking)throw new Error('任务进行中，请稍后操作');
+    if(this.busy()||this.execution||this.executions?.size||this.ticking)throw new Error('任务进行中，请稍后操作');
     const state=await this.store.read(),remote=state.remote;
     if(!remote?.workerToken)throw new Error('请先配对');
-    if(remote.active)throw new Error('有远程任务待同步或核对');
+    if(remote.active||Object.keys(remote.activeTasks||{}).length)throw new Error('有远程任务待同步或核对');
     if(enabled&&(remote.profileId!==state.vendor?.profileId||accountKey(this.store,state)!==remote.accountKey))
       throw new Error('浏览器账号已变化，请重新配对');
     await this.store.update(next=>{
-      if(next.remote?.active)throw new Error('有远程任务待同步或核对');
+      if(next.remote?.active||Object.keys(next.remote?.activeTasks||{}).length)throw new Error('有远程任务待同步或核对');
       next.remote.enabled=!!enabled;
     });
     this.status=enabled?'已配对':'已停用';if(enabled)this.start();

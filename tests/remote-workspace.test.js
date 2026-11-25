@@ -67,6 +67,69 @@ async function bitService(){
     res.end(JSON.stringify({success:true,data:{}}));});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));return server;
 }
+
+test('AI 任务中断重开后只恢复未执行商品，待确认商品不重发', {timeout:60000},async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-remote-recovery-'));
+  const {child,origin}=await relay(path.join(dir,'relay.sqlite3'));const bit=await bitService();
+  const originalFetch=globalThis.fetch,calls=[];let workspace;
+  try{
+    const bundle=path.join(dir,'workspace.cjs');
+    dependencies('esbuild').buildSync({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
+    const {createWorkspace}=require(bundle);
+    const admin=await originalFetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),Origin:origin},body:JSON.stringify({name:'恢复窗口'})});
+    const credentials=await admin.json(),base=origin+'/listing-api/v1',client=new RemoteClient(base,{allowLoopbackHttp:true});
+    const paired=await client.pair(credentials.pairCode,profile);
+    const submit=async requestId=>{
+      const response=await originalFetch(base+'/tasks',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+credentials.aiToken},
+        body:JSON.stringify({requestId,saleType:2,targets:[{shopId:'101',groupId:group,freightId:'77',count:2}],
+          candidates:{[group]:[product,'jushuitan:10000002']}})});return response.json();
+    };
+    const task=await submit('crash-task-0001'),claimed=await client.claim(paired.workerToken,profile,{parallel:true,busyShops:[]});
+    assert.equal(claimed.task.taskId,task.taskId);
+    const jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y',accountKey=identity(jwt).key;
+    const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
+      vendor:{profileId:profile,profileName:'恢复窗口',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
+      remote:{base,workerId:credentials.workerId,profileId:profile,accountKey,workerToken:'enc:'+paired.workerToken,enabled:true,
+        activeTasks:{[task.taskId]:{taskId:task.taskId,lease:'enc:'+claimed.task.lease}}},
+      selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+    const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    const folder=path.join(directoryFor(accountKey),'remote-jobs',task.taskId);fs.mkdirSync(folder,{recursive:true});
+    const job={version:1,id:'11111111-1111-4111-8111-111111111111',accountKey,saleType:2,status:'stopped',autoResume:true,
+      remoteTaskId:task.taskId,stopReason:{kind:'worker',message:'工作进程中断'},resumePlan:{version:1,profileId:profile,
+        targets:[{shopId:'101',shopName:'测试店',groupId:group,freightId:'77',productIds:[product,'jushuitan:10000002']}]},
+      pendingTasks:[],completedTasks:[],tasks:[{shopId:'101',shopName:'测试店',groupId:group,productId:product,status:'queued'},
+        {shopId:'101',shopName:'测试店',groupId:group,productId:'jushuitan:10000002',status:'uncertain',progressId:'p1',carrier:{spu:'spu',co:'88'}}]};
+    fs.writeFileSync(path.join(folder,'publisher-job.json'),JSON.stringify(job));
+    const mock=fakePlatform(originalFetch,calls);
+    globalThis.fetch=async(address,options={})=>{
+      const url=new URL(typeof address==='string'?address:address.url);
+      if(url.origin==='https://gyl.scm121.com'&&url.pathname.endsWith('/queryShelvesProgres')){
+        calls.push({origin:url.origin,path:url.pathname,method:options.method||'GET'});return success({progressInfo:[{isEnd:false}]});
+      }
+      return mock(address,options);
+    };
+    const template=path.join(dir,'template.json');fs.writeFileSync(template,JSON.stringify({coId:'88',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}));
+    workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:{id:profile,name:'恢复窗口'},
+      openProfile:async()=>{},claimProfile:async()=>()=>{},publishCoordinator:new PublishingCoordinator(),templatePath:template,
+      buildPayload,carrierPending:()=>false,publisherScript:path.resolve('tests/fixtures/resume-workspace-child.cjs'),engineDirectory:dir,
+      remoteAgentOptions:{isReady:async()=>true,clientFactory:base=>new RemoteClient(base,{allowLoopbackHttp:true}),
+        normalizeBase:base=>normalizeRemoteBase(base,{allowLoopbackHttp:true}),intervalMs:200,catalogMs:Number.MAX_SAFE_INTEGER}});
+    workspace.startRemote({isDestroyed:()=>false,send:()=>{}});
+    const get=async id=>await (await originalFetch(base+'/tasks/'+id,{headers:{Authorization:'Bearer '+credentials.aiToken}})).json();
+    let result;const end=Date.now()+45000;
+    while(Date.now()<end){result=await get(task.taskId);if(result.status==='attention')break;await delay(100);}
+    assert.equal(result.status,'attention',JSON.stringify(result));assert.equal(result.requiresReview,true);
+    assert.deepEqual(result.results.map(row=>row.status),['success','uncertain']);
+    assert.equal(result.results[0].result.productId,'continued-'+product);
+    assert.ok(calls.some(call=>call.path.endsWith('/queryShelvesProgres')));
+    assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
+    const next=await submit('crash-task-0002');await delay(1000);
+    assert.equal((await get(next.taskId)).status,'queued');
+  }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
+});
 function dataResponse(data){return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});}
 const success=data=>dataResponse({success:true,data});
 function fakePlatform(originalFetch,calls){
@@ -316,4 +379,112 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/listing-readiness\/(reports|query)$/.test(call.path))
       .every(call=>call.method==='GET'));
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
+});
+
+test('AI 在一店执行时加入另一店，两店独立提交和回传', {timeout:120000,skip:process.platform!=='win32'},async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-dynamic-workspace-'));
+  const {child,origin}=await relay(path.join(dir,'relay.sqlite3'));const bit=await bitService();
+  const originalFetch=globalThis.fetch,calls=[],feedback=[];let workspace,releaseFirst,releaseThird;
+  const beforeOptions=process.env.NODE_OPTIONS,beforeGroup=process.env.JST_TEST_GROUP,beforeVersion=process.env.JST_TEST_VERSION;
+  try{
+    const admin=await originalFetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),Origin:origin},body:JSON.stringify({name:'窗口 A'})});
+    const credentials=await admin.json(),esbuild=dependencies('esbuild'),bundle=path.join(dir,'workspace.cjs'),script=path.join(dir,'publisher-child.cjs');
+    for(const [entry,outfile] of [['src/workspace.js',bundle],['src/publisher-child.js',script]])
+      esbuild.buildSync({entryPoints:[entry],bundle:true,platform:'node',format:'cjs',target:'node20',
+        nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile});
+    const {createWorkspace}=require(bundle),jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
+    const accountKey=identity(jwt).key,template=path.join(dir,'shelves_target.json');
+    fs.copyFileSync('engine/shelves_target.json',template);
+    const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
+      vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
+      selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+    const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    fs.writeFileSync(path.join(directoryFor(accountKey),'carrier-catalog.json'),JSON.stringify({version:1,accountKey,
+      items:Array.from({length:20},(_,i)=>({spu:'carrier-'+i,co:'88',listedAt:Date.now()}))}));
+    const baseFake=fakePlatform(originalFetch,calls),saved=new Map(),progress=new Map();let firstStarted,thirdStarted,counter=0;
+    const reached=new Promise(resolve=>{firstStarted=resolve;}),hold=new Promise(resolve=>{releaseFirst=resolve;});
+    const thirdReached=new Promise(resolve=>{thirdStarted=resolve;}),thirdHold=new Promise(resolve=>{releaseThird=resolve;});
+    globalThis.fetch=async(address,options={})=>{
+      const url=new URL(typeof address==='string'?address:address.url);
+      if(url.origin==='https://example.test'&&url.pathname.endsWith('/listing-readiness/reports'))
+        feedback.push(...JSON.parse(options.body).reports);
+      if(url.origin!=='https://gyl.scm121.com')return baseFake(address,options);
+      const endpoint=url.pathname.split('/').at(-1),body=options.body?JSON.parse(options.body):null;
+      switch(endpoint){
+        case 'queryUserAuthShops':return success(['10000001','10000002','10000003'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'TouTiaoFXG',enabled:true})));
+        case 'selectStoresInfo':return success(['10000001','10000002','10000003'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
+        case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
+          {id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+        case 'upsertPlatformData':saved.set(JSON.stringify([body.itemSpuId,body.itemCoId]),{...body,id:'321'});return success({});
+        case 'singleShelvesDouDian':{
+          const shop=String(body.shopReleaseInfo.shopId),source=saved.get(JSON.stringify([String(body.shopReleaseInfo.itemSpuId),String(body.coId)]));
+          assert.equal(source.shopId,shop);assert.equal(source.itemName,body.upsertDouYinData.itemName);
+          if(shop==='10000001'){firstStarted();await hold;}
+          if(shop==='10000003'){thirdStarted();await thirdHold;}
+          const id='progress-'+(++counter);progress.set(id,shop);return success({progressId:id});
+        }
+        case 'queryShelvesProgres':return success({progressInfo:[{isEnd:true,
+          successInfo:{productId:'posted-'+progress.get(url.searchParams.get('progresId'))}}]});
+        default:return baseFake(address,options);
+      }
+    };
+    process.env.NODE_OPTIONS=(beforeOptions?beforeOptions+' ':'')+'--require='+path.resolve('tests/fixtures/production-worker-cloud-mock.cjs');
+    process.env.JST_TEST_GROUP=group;
+    process.env.JST_TEST_VERSION='a'.repeat(64);
+    workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
+      publishCoordinator:new PublishingCoordinator(),templatePath:template,buildPayload,carrierPending:()=>false,
+      publisherScript:script,engineDirectory:path.resolve('runtime'),carrierPreparationEnabled:true,
+      remoteAgentOptions:{isReady:async()=>true,clientFactory:base=>new RemoteClient(base,{allowLoopbackHttp:true}),
+        normalizeBase:base=>normalizeRemoteBase(base,{allowLoopbackHttp:true}),intervalMs:500,catalogMs:Number.MAX_SAFE_INTEGER}});
+    const sender={isDestroyed:()=>false,send:()=>{}},base=origin+'/listing-api/v1';
+    await workspace.handlers.get('remote-pair')({base,pairCode:credentials.pairCode});workspace.startRemote(sender);
+    const submit=async(shop,request,productId='manual:'+shop)=>{
+      const input={requestId:request,saleType:1,targets:[{shopId:shop,groupId:group,freightId:'77',count:1}],
+        candidates:{[group]:[productId]}};
+      const response=await originalFetch(base+'/tasks',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+credentials.aiToken},body:JSON.stringify(input)});
+      assert.equal(response.status,202);return response.json();
+    };
+    const first=await submit('10000001','dynamic-first-001');
+    await Promise.race([reached,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(new Error('第一店未提交')),45000);timer.unref();})]);
+    const second=await submit('10000002','dynamic-second-01');
+    const get=async id=>await (await originalFetch(base+'/tasks/'+id,{headers:{Authorization:'Bearer '+credentials.aiToken}})).json();
+    let secondResult;const deadline=Date.now()+45000;
+    while(Date.now()<deadline){secondResult=await get(second.taskId);if(['completed','attention'].includes(secondResult.status))break;await delay(200);}
+    assert.equal(secondResult.status,'completed',JSON.stringify(secondResult));
+    assert.equal((await get(first.taskId)).status,'running');
+    assert.equal(secondResult.results[0].result.productId,'posted-10000002');
+    const repeat=await submit('10000002','dynamic-repeat-01');let repeatResult;
+    while(Date.now()<deadline){repeatResult=await get(repeat.taskId);if(['completed','attention'].includes(repeatResult.status))break;await delay(200);}
+    assert.equal(repeatResult.status,'attention');assert.match(repeatResult.message,/已提交/);
+    const next=await submit('10000002','dynamic-next-0001','manual:10000003');let nextResult;
+    while(Date.now()<deadline){nextResult=await get(next.taskId);if(['completed','attention'].includes(nextResult.status))break;await delay(200);}
+    assert.equal(nextResult.status,'completed',JSON.stringify(nextResult));
+    assert.equal((await get(first.taskId)).status,'running');
+    const third=await submit('10000003','dynamic-third-001','manual:10000004');
+    await Promise.race([thirdReached,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(new Error('第三店未提交')),30000);timer.unref();})]);
+    const stop=await originalFetch(base+'/tasks/'+third.taskId+'/stop',{method:'POST',
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+credentials.aiToken},body:'{}'});
+    assert.equal(stop.status,200);
+    let thirdResult;const stopDeadline=Date.now()+25000;
+    while(Date.now()<stopDeadline){thirdResult=await get(third.taskId);if(thirdResult.status==='attention')break;await delay(200);}
+    assert.equal(thirdResult.status,'attention',JSON.stringify(thirdResult));
+    assert.equal(thirdResult.results[0].status,'uncertain');assert.equal(thirdResult.requiresReview,true);
+    assert.equal((await get(first.taskId)).status,'running');
+    releaseFirst();let firstResult;
+    while(Date.now()<deadline){firstResult=await get(first.taskId);if(['completed','attention'].includes(firstResult.status))break;await delay(200);}
+    assert.equal(firstResult.status,'completed',JSON.stringify(firstResult));
+    assert.equal(firstResult.results[0].result.productId,'posted-10000001');
+    const feedbackDeadline=Date.now()+5000;
+    while(Date.now()<feedbackDeadline&&feedback.filter(row=>row.stage==='publish').length<4)await delay(50);
+    const published=feedback.filter(row=>row.stage==='publish').map(row=>[row.shopId,row.productId,row.status]).sort();
+    assert.deepEqual(published,[['10000001','manual:10000001','success'],['10000002','manual:10000002','success'],
+      ['10000002','manual:10000003','success'],['10000003','manual:10000004','unknown']]);
+  }finally{
+    releaseFirst?.();releaseThird?.();workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();
+    if(beforeOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=beforeOptions;
+    if(beforeGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=beforeGroup;
+    if(beforeVersion===undefined)delete process.env.JST_TEST_VERSION;else process.env.JST_TEST_VERSION=beforeVersion;
+  }
 });

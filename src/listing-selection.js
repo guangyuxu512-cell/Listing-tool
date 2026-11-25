@@ -13,7 +13,7 @@ export function validateListingTargets(targets,{freight=false}={}){
 }
 
 // Owns selection and duplicate exclusion. It does not inspect or publish.
-export async function selectListingPlan({targets,candidates={},shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,ensureRunning=()=>{}}){
+export async function selectListingPlan({targets,candidates={},shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,remoteHistory,ensureRunning=()=>{}}){
   const groups=await cloud.groups(),pools=new Map();ensureRunning();
   async function groupPool(groupId){
     if(pools.has(groupId))return pools.get(groupId);
@@ -36,7 +36,7 @@ export async function selectListingPlan({targets,candidates={},shops,cloud,readF
     if(!pool.length)throw new Error('商品库分组没有商品');
     pools.set(groupId,pool);return pool;
   }
-  const rows=[];
+  const rows=[];let sharedUncertain=false;
   for(const target of targets){
     ensureRunning();const shop=shops.find(item=>item.enabled&&item.id===String(target.shopId));
     if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
@@ -47,11 +47,19 @@ export async function selectListingPlan({targets,candidates={},shops,cloud,readF
       if(!freight.items.some(item=>item.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
     }
     const excluded=excludedProducts(completed,relatedPending,shop.id,allowRepeat===true);
-    const {pool,count}=availableSelection(await groupPool(groupId),excluded,target.count,shop.name);
+    const groupProducts=await groupPool(groupId);
+    if(remoteHistory){
+      const shared=await remoteHistory(shop.id,groupProducts);ensureRunning();
+      for(const item of shared){
+        if(item.state==='uncertain')sharedUncertain=true;
+        if(item.state==='uncertain'||(item.state==='success'&&allowRepeat!==true))excluded.add(String(item.productId));
+      }
+    }
+    const {pool,count}=availableSelection(groupProducts,excluded,target.count,shop.name);
     if(pool.length&&count!==0)rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});
   }
   if(!rows.length){
-    if(relatedPending.length)return null;
+    if(relatedPending.length||sharedUncertain)return null;
     throw new Error('所选商品在上次任务中已提交');
   }
   return makePlans(rows);
