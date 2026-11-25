@@ -1,6 +1,8 @@
 import {isVendorRateLimited,vendorRateLimitError} from './vendor-fatal.js';
+import PQueue from 'p-queue';
 
-export const VENDOR_REQUEST_GAP_MS=2000;
+export const VENDOR_REQUEST_GAP_MS=250;
+export const VENDOR_REQUEST_CONCURRENCY=4;
 export const VENDOR_COOLDOWN_MS=60000;
 export const VENDOR_READ_RETRIES=2;
 
@@ -53,42 +55,66 @@ function withSignal(promise,signal){
 }
 
 export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),
-  minGap=VENDOR_REQUEST_GAP_MS,lastStartedAt=null,onLimited=()=>{}}={}) {
-  let tail=Promise.resolve(),last=Number.isFinite(lastStartedAt)?lastStartedAt:null,blockedUntil=0;
+  minGap=VENDOR_REQUEST_GAP_MS,concurrency=VENDOR_REQUEST_CONCURRENCY,lastStartedAt=null,onLimited=()=>{}}={}) {
+  if(!Number.isInteger(concurrency)||concurrency<1||concurrency>20||!Number.isFinite(minGap)||minGap<0)
+    throw new Error('聚水潭请求并发设置无效');
+  const queue=new PQueue({concurrency});
+  let startTail=Promise.resolve(),last=Number.isFinite(lastStartedAt)?lastStartedAt:null,blockedUntil=0;
   const blockFor=(duration=VENDOR_COOLDOWN_MS)=>{blockedUntil=Math.max(blockedUntil,now()+duration);};
   function paused(beforeRequest){const error=vendorRateLimitError();error.beforeRequest=beforeRequest;return error;}
+  async function startTurn(signal){
+    const previous=startTail;let release;
+    const turn=new Promise(resolve=>{release=resolve;});
+    // Serialize start times, not the network operations themselves. A cancelled
+    // waiter cannot let a later request bypass its predecessor's start slot.
+    startTail=previous.then(()=>turn,()=>turn);
+    try {
+      await withSignal(previous,signal);
+      if(blockedUntil>now())throw paused(true);
+      const remaining=last===null?0:Math.max(0,last+minGap-now());
+      if(remaining)await withSignal(sleep(remaining),signal);
+      if(signal?.aborted)throw cancelled(signal);
+      if(blockedUntil>now())throw paused(true);
+      last=now();
+    }finally{release();}
+  }
   async function run(fetcher,url,options={}) {
     let origin='';try{origin=new URL(typeof url==='string'?url:url.url).origin;}catch{}
     if(origin!=='https://gyl.scm121.com')return fetcher(url,options);
-    const previous=tail;let release;
-    const turn=new Promise(resolve=>{release=resolve;});
-    // A cancelled waiter must not let the next request overtake its predecessor.
-    tail=previous.then(()=>turn,()=>turn);
-    try {
-      await withSignal(previous,options.signal);
-      if(blockedUntil>now())throw paused(true);
-      const remaining=last===null?0:Math.max(0,last+minGap-now());
-      if(remaining)await withSignal(sleep(remaining),options.signal);
+    if(options.signal?.aborted)throw cancelled(options.signal);
+    let sent=false;
+    const scheduled=queue.add(async()=>{
       if(options.signal?.aborted)throw cancelled(options.signal);
-      if(blockedUntil>now())throw paused(true);
-      last=now();
-      let response;
+      await startTurn(options.signal);
+      if(options.signal?.aborted)throw cancelled(options.signal);
+      sent=true;
       const networkOptions={...options},timeoutMs=Number(networkOptions.networkTimeoutMs);
       delete networkOptions.networkTimeoutMs;
       if(Number.isInteger(timeoutMs)&&timeoutMs>0){
         const networkTimeout=AbortSignal.timeout(timeoutMs);
         networkOptions.signal=options.signal?AbortSignal.any([options.signal,networkTimeout]):networkTimeout;
       }
-      try{response=await fetcher(url,networkOptions);}finally{last=now();}
+      const response=await fetcher(url,networkOptions);
       let body;
       if(response?.status!==429 && typeof response?.clone==='function'){
         try{body=await response.clone().json();}catch{}
       }
       if(response?.status===429 || isVendorRateLimited(body)){
-        blockFor();try{onLimited();}catch{}throw paused(false);
+        const wasBlocked=blockedUntil>now();blockFor();
+        if(!wasBlocked)try{onLimited();}catch{}
+        throw paused(false);
       }
       return response;
-    } finally {release();}
+    });
+    // Reject a cancelled queued request promptly, while letting an already
+    // sent request settle before freeing its slot and classifying its result.
+    if(!options.signal)return scheduled;
+    return new Promise((resolve,reject)=>{
+      const abort=()=>{if(!sent)reject(cancelled(options.signal));};
+      options.signal.addEventListener('abort',abort,{once:true});
+      scheduled.then(resolve,reject).finally(()=>options.signal.removeEventListener('abort',abort));
+      if(options.signal.aborted)abort();
+    });
   }
   function wrap(fetcher,{retryReads=false,isCancelled=()=>false,onCooldown=()=>{}}={}){
     const wrapped=async (url,options={})=>{

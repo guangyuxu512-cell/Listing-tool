@@ -31,7 +31,7 @@ test('协调器隔离 20 个模拟执行器的资料和结果，共享平台请�
   await Promise.race([allReady,timeout(15000)]);
   assert.equal(runner.workers.size,20);assert.equal(new Set(seen.map(row=>row.pid)).size,20);
   assert.ok(seen.every(row=>row.port===54321&&row.shared===true));
-  assert.equal(maxInFlight,1);
+  assert.ok(maxInFlight>1&&maxInFlight<=4,`平台请求并发数 ${maxInFlight}`);
   for(const worker of runner.workers)worker.child.send({type:'go'});
   const job=await running;
   assert.equal(job.tasks.length,20);assert.ok(job.tasks.every(row=>row.status==='success'));

@@ -26,6 +26,20 @@ test('进程退出后仍等待最后的 IPC 结果，避免误报待确认',asyn
   assert.equal((await worker.run({})).tasks[0].status,'success');
 });
 
+test('进程退出且 IPC 已断开时，即使没有 close 事件也能收尾',async()=>{
+  const child=new EventEmitter();child.connected=true;child.pid=42;
+  child.send=message=>{
+    if(message.type!=='start')return;
+    queueMicrotask(()=>{
+      child.emit('exit',0);
+      child.emit('message',{type:'result',job:{status:'finished',tasks:[{status:'success'}]}});
+      child.connected=false;child.emit('disconnect');
+    });
+  };
+  const worker=new PublisherProcess({script,directory:directory(),forkChild:()=>child});
+  assert.equal((await worker.run({})).tasks[0].status,'success');
+});
+
 test('店铺记录损坏时保留未知结果，不把资料误当成旧固定资料',async t=>{
   const dir=directory();t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const child=new EventEmitter();child.connected=true;child.pid=42;

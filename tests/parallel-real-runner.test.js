@@ -25,6 +25,7 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
   const vendor=async(address,options={})=>{
     inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
     try{
+      await new Promise(resolve=>setTimeout(resolve,1));
       const url=new URL(address),body=options.body?JSON.parse(options.body):null;
       const endpoint=url.pathname.split('/').at(-1);
       switch(endpoint){
@@ -76,7 +77,8 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
   assert.equal(job.status,'finished');assert.equal(job.tasks.length,total);assert.equal(pids.size,1);
   assert.equal(startedShops.size,shopCount);assert.equal(firstSuccessStarted,shopCount);assert.ok(maxEngines>1&&maxEngines<=4);
   assert.equal(job.tasks.filter(row=>row.status==='success').length,total);
-  assert.equal(submitted.length,total);assert.equal(new Set(submitted).size,total);assert.equal(maxInFlight,1);
+  assert.equal(submitted.length,total);assert.equal(new Set(submitted).size,total);
+  assert.ok(maxInFlight>1&&maxInFlight<=4,`平台请求并发数 ${maxInFlight}`);
   for(const row of job.tasks){assert.equal(row.result.productId,'posted-'+row.productId);assert.match(row.productId,new RegExp('^product-'+row.shopId+'-'));}
   assert.equal(coordinator.carriers.size,0);
 }

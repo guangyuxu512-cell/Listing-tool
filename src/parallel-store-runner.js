@@ -30,7 +30,9 @@ export class ParallelStoreRunner {
 
   stop(reason){
     const info=reason?.kind?reason:(reason?describeStop(reason):manualStopReason());
-    if(info.kind==='manual'){this.manualStop=true;this.waitSignal.abort();}
+    if(info.kind==='manual')this.manualStop=true;
+    // A shutdown or lost parent must also wake a worker that is cooling down.
+    this.waitSignal.abort();
     this.pauseReason=info;this.stopRequested=true;
     if(this.job){this.job.stopReason=info;this.save();}
     this.stopSignal.abort();for(const worker of this.workers)worker.stop(info);
@@ -136,8 +138,8 @@ export class ParallelStoreRunner {
         this.job.status='waiting';this.job.lastPauseReason=this.pauseReason;this.job.nextRetryAt=new Date(next).toISOString();this.save();
         for(const target of plan.filter(target=>blocked.includes(String(target.shop.id))))
           this.progress(target,{current:this.pauseReason.message+'，次日自动继续'});
-        try{await this.sleep(Math.max(1,next-this.now()),this.waitSignal.signal);}catch(error){if(this.manualStop)break;throw error;}
-        if(this.manualStop)break;
+        try{await this.sleep(Math.max(1,next-this.now()),this.waitSignal.signal);}catch(error){if(this.waitSignal.signal.aborted)break;throw error;}
+        if(this.waitSignal.signal.aborted)break;
         this.job.status='running';delete this.job.nextRetryAt;delete this.job.stopReason;this.save();
         continue;
       }
@@ -159,8 +161,8 @@ export class ParallelStoreRunner {
       this.job.status='waiting';this.job.lastPauseReason=this.pauseReason;this.job.retryCount=retryCount;
       this.job.nextRetryAt=new Date(this.now()+waitMs).toISOString();this.save();
       for(const target of plan)this.progress(target,{current:this.pauseReason.message+'，等待后自动继续'});
-      try{await this.sleep(waitMs,this.waitSignal.signal);}catch(error){if(this.manualStop)break;throw error;}
-      if(this.manualStop)break;
+      try{await this.sleep(waitMs,this.waitSignal.signal);}catch(error){if(this.waitSignal.signal.aborted)break;throw error;}
+      if(this.waitSignal.signal.aborted)break;
       if(this.reconcilePending){
         try{await this.reconcilePending(this.job,()=>this.save());}
         catch(error){

@@ -55,3 +55,12 @@ export class CloudClient {
   async detail(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)),options); }
   async edit(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)) + '/edit',options); }
 }
+
+// A worker may lose its parent while a product-library request is in flight.
+// Preserve any per-request signal and also cancel when that worker stops.
+export function withRequestSignal(cloud,signal){
+  const scoped=Object.create(cloud);
+  scoped.request=(path,body,options={})=>cloud.request(path,body,{...options,
+    signal:options.signal&&options.signal!==signal?AbortSignal.any([options.signal,signal]):signal});
+  return scoped;
+}
