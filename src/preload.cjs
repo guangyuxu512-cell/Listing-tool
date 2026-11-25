@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('publisher',Object.freeze({
   remotePair:input=>call('remote-pair',input),remoteEnable:input=>call('remote-enable',input),remoteStatus:()=>call('remote-status'),
   onRemoteState:handler=>ipcRenderer.on('publisher:remote-state',(_event,data)=>handler(data)),
   onCarrierPreparation:handler=>ipcRenderer.on('publisher:carrier-preparation',(_event,data)=>handler(data)),
+  onResumeState:handler=>ipcRenderer.on('publisher:resume-state',(_event,data)=>handler(data)),
   onFeedback:handler=>ipcRenderer.on('publisher:feedback',(_event,data)=>handler(data)),
   onProgress:handler=>ipcRenderer.on('publisher:progress',(_event,data)=>handler(data)),
   onVerification:handler=>ipcRenderer.on('publisher:verification',(_event,data)=>handler(data)),

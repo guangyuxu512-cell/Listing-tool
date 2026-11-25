@@ -10,6 +10,8 @@ import {createVendorPacer} from './vendor-pacer.js';
 import {ParallelStoreRunner} from './parallel-store-runner.js';
 import {ConversionQueue} from './conversion-queue.js';
 import {SharedProductChecks} from './shared-product-checks.js';
+import {reconcileUncertain} from './task-outcome.js';
+import {sameAccount} from './pending.js';
 
 let runner=null,session=null,stopped=false,started=false,nextRequest=0;
 const pending=new Map();
@@ -91,13 +93,15 @@ async function start(input){
       storeRunner.stopSignal.signal);
     storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher),auth,template,engine,directory:options.directory,
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
-      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:()=>manager.stopOthers(adapter),sharedChecks});
-    adapter={run:value=>storeRunner.run(value.prepared),stop:()=>storeRunner.stop()};
+      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>manager.stopOthers(adapter,error),sharedChecks});
+    adapter={run:value=>storeRunner.run(value.prepared),stop:reason=>storeRunner.stop(reason)};
     return adapter;
   };
   manager=new ParallelStoreRunner({directory,workerFactory,
     onProgress:data=>send({type:'progress',data}),onCheck:row=>send({type:'check',row}),
-    onRecover:task=>parentRequest('recover',{task},undefined,true)});
+    onRecover:task=>parentRequest('recover',{task},undefined,true),
+    reconcilePending:(job,save)=>reconcileUncertain({tasks:[...(job.pendingTasks||[]),...(job.tasks||[])].filter(task=>sameAccount(task,auth.accountKey)),
+      api:new VendorApi(auth,fetcher),save,onRecover:task=>parentRequest('recover',{task},undefined,true)})});
   runner=manager;
   const job=await manager.run({auth,template,prepared,directory,engineDirectory});
   send({type:'result',job});

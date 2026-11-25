@@ -5,6 +5,7 @@ import {JOB_FILENAME} from './account-journal.js';
 import {safeMessage} from './safe-message.js';
 import {mergeStoreJournals} from './recovery.js';
 import {writeJournal} from './journal-store.js';
+import {stopReason as describeStop} from './job-stop-reason.js';
 
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
@@ -48,6 +49,10 @@ export class PublisherProcess {
             if(fs.statSync(file).mtimeMs>=started-1000){
               this.job=JSON.parse(fs.readFileSync(file,'utf8'));
               if(mergeStoreJournals(this.directory,this.job,this.job.accountKey)){
+                writeJournal(file,this.job);
+              }
+              if(!this.job.stopReason){
+                this.job.stopReason=describeStop(Object.assign(new Error('上架工作进程意外退出'),{code:'WORKER_INTERRUPTED'}));
                 writeJournal(file,this.job);
               }
             }

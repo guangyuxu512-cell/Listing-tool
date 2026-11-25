@@ -29,7 +29,7 @@ export function finalReport(outcome={}){
       ...(row.result.verifiedByLog?{verifiedByLog:true}:{})}:null
   }));
   const completed=results.length>0&&results.every(row=>row.status==='success')&&outcome.status!=='error';
-  return {status:completed?'completed':'attention',results,message:text(outcome.error||outcome.message),
+  return {status:completed?'completed':'attention',results,message:text(outcome.error||outcome.message||outcome.stopReason?.message),
     requiresReview:!!outcome.requiresReview||results.some(row=>row.status==='uncertain')};
 }
 
@@ -149,7 +149,7 @@ export class RemoteAgent {
         if(hb?.task?.status==='completed'||(hb?.task?.status==='attention'&&!hb.task.requiresReview)){
           await this.clearActive(active.taskId);return;
         }
-        if(!this.execution)await this.recoverActive(state);
+        if(!this.execution&&!this.busy())await this.recoverActive(state);
         return;
       }
       if(this.busy()||this.execution||this.catalogInFlight)return;

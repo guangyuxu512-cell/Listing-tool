@@ -8,12 +8,52 @@ import {spawn} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
+import {identity} from '../src/live-fetch.js';
 
 const require=createRequire(import.meta.url);
 const depsRoot=process.env.JST_DEPS_ROOT || process.cwd();
 const dependencies=createRequire(path.join(depsRoot,'package.json'));
 const group='12345678-1234-1234-1234-123456789012',product='jushuitan:10000001',profile='a'.repeat(32);
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+test('程序重新打开时恢复原窗口的排队任务，并先只读确认已提交结果', {timeout:40000},async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-resume-workspace-')),bit=await bitService();
+  t.after(()=>{bit.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const originalFetch=globalThis.fetch,calls=[];
+  try{
+    const esbuild=dependencies('esbuild'),bundle=path.join(dir,'workspace.cjs');
+    esbuild.buildSync({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
+    const {createWorkspace}=require(bundle),jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
+    const accountKey=identity(jwt).key,template=path.join(dir,'template.json');
+    fs.writeFileSync(template,JSON.stringify({coId:'88',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}));
+    const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
+      vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
+      selected:{shopIds:['101'],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+    const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    const job={version:1,id:'11111111-1111-4111-8111-111111111111',accountKey,saleType:2,status:'stopped',autoResume:true,
+      stopReason:{kind:'worker',message:'工作进程中断'},resumePlan:{version:1,profileId:profile,
+        targets:[{shopId:'101',shopName:'测试店',groupId:group,freightId:'77',productIds:[product,'jushuitan:10000002']}]},
+      pendingTasks:[],completedTasks:[],tasks:[{shopId:'101',shopName:'测试店',groupId:group,productId:product,status:'queued'},
+        {shopId:'101',shopName:'测试店',groupId:group,productId:'jushuitan:10000002',status:'uncertain',progressId:'p1',carrier:{spu:'spu',co:'88'}}]};
+    fs.writeFileSync(path.join(directoryFor(accountKey),'publisher-job.json'),JSON.stringify(job));
+    globalThis.fetch=fakePlatform(originalFetch,calls);
+    const workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:{id:profile,name:'窗口 A'},
+      openProfile:async()=>{},claimProfile:async()=>()=>{},publishCoordinator:new PublishingCoordinator(),templatePath:template,
+      buildPayload,carrierPending:()=>false,publisherScript:path.resolve('tests/fixtures/resume-workspace-child.cjs'),engineDirectory:dir});
+    const events=[],sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};
+    workspace.startRemote(sender);
+    const deadline=Date.now()+35000;while(Date.now()<deadline&&!events.some(e=>e.name==='publisher:finished'))await delay(25);
+    const finished=events.find(e=>e.name==='publisher:finished');assert.ok(finished,JSON.stringify(events));
+    assert.deepEqual(finished.value.tasks.map(row=>row.status),['success','success']);
+    assert.equal(finished.value.tasks[0].result.productId,'continued-'+product);
+    assert.equal(finished.value.tasks[1].result.productId,'123456789');
+    assert.ok(calls.some(call=>call.path.endsWith('/queryShelvesProgres')));
+    assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
+    workspace.closeRemote();
+  }finally{globalThis.fetch=originalFetch;}
+});
 
 async function relay(db){
   const child=spawn('python',['tests/fixtures/relay-test-server.py',db],{cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});

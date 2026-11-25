@@ -8,6 +8,7 @@ import {identity} from './live-fetch.js';
 import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
+import {resumableWindows} from './resume-windows.js';
 
 app.setName('jushuitan-douyin-publisher');
 if (!app.requestSingleInstanceLock()) app.exit(0);
@@ -132,6 +133,9 @@ app.whenReady().then(async () => {
     legacyOwner = identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;
   } catch { legacyOwner = ''; }
   createWindow(rootStore);
+  for(const profile of resumableWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
+    try{await openProfile(profile,old);}catch(error){console.error(safeMessage(error));}
+  }
 }).catch(error => {console.error(safeMessage(error));app.exit(1);});
 
 app.on('window-all-closed', () => app.quit());

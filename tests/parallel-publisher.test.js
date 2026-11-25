@@ -44,13 +44,14 @@ test('店铺执行器启动失败时停止其他店铺并保留未提交任务',
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-start-failure-'));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   let stopped=0,started=0;
-  const runner=new ParallelStoreRunner({directory,workerFactory:({directory:workerDirectory})=>{
+  const runner=new ParallelStoreRunner({directory,retryLimit:0,workerFactory:({directory:workerDirectory})=>{
     if(path.basename(workerDirectory)==='2')throw new Error('执行器启动失败');
     let finish;
     return {run:()=>{started++;return new Promise(resolve=>{finish=resolve;});},
       stop:()=>{stopped++;finish?.({status:'stopped',tasks:[]});}};
   }});
-  await assert.rejects(runner.run({auth:{accountKey:'a'.repeat(64)},prepared:prepared(3)}),/执行器启动失败/);
+  const result=await runner.run({auth:{accountKey:'a'.repeat(64)},prepared:prepared(3)});
+  assert.equal(result.stopReason.kind,'worker');
   assert.equal(started,1);assert.equal(stopped,1);
   const job=JSON.parse(fs.readFileSync(path.join(directory,'publisher-job.json'),'utf8'));
   assert.equal(job.status,'stopped');assert.ok(job.tasks.every(task=>task.status==='queued'));
@@ -72,7 +73,7 @@ test('一家店进程中断不会把结果算到其他店，已提交的商品�
 test('平台限频时停止其他店，但已发送的请求仍保留待确认',async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-stores-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   const coordinator=new PublishingCoordinator();let limited=0;
-  const runner=new ParallelStoreRunner({script,directory,workerFactory:options=>new PublisherProcess(options),
+  const runner=new ParallelStoreRunner({script,directory,retryLimit:0,workerFactory:options=>new PublisherProcess(options),
     acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
     tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),onRateLimited:()=>limited++,
     vendorFetch:async()=>{throw Object.assign(new Error('请求过于频繁'),{code:'VENDOR_PAUSE',rateLimited:true});}});

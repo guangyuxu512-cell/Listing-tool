@@ -1,6 +1,6 @@
 # 聚水潭抖音上架工具
 
-本仓库是 0.3.15 源码。使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)。
+本仓库是 0.3.16 源码。使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)。
 
 - `src`、`ui`：桌面程序与界面。
 - `src/listing-selection.js`、`src/listing-inspector.js`、`src/publisher.js`：分别负责选品、检查和执行；`src/check-cache.js` 管理可跨店铺、跨设备复用的检查记录。完整边界和待整理部分见 [模块边界](docs/architecture.md)。

@@ -15,6 +15,9 @@ esbuild.buildSync({entryPoints:[path.join(project,'src/main.js')],bundle:true,pl
 esbuild.buildSync({entryPoints:[path.join(project,'src/publisher-child.js')],bundle:true,platform:'node',format:'cjs',
   target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],
   outfile:path.join(dist,'publisher-child.cjs'),logLevel:'info'});
+esbuild.buildSync({entryPoints:[path.join(project,'scripts/resume-legacy-job.js')],bundle:true,platform:'node',format:'cjs',
+  target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],
+  outfile:path.join(dist,'maintenance','resume-legacy-job.cjs'),logLevel:'info'});
 fs.copyFileSync(path.join(project,'src/preload.cjs'),path.join(dist,'preload.cjs'));
 fs.cpSync(path.join(project,'ui'),path.join(dist,'ui'),{recursive:true});
 const index=path.join(dist,'ui','index.html');

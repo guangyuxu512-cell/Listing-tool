@@ -248,6 +248,14 @@ $('saleType').onchange=()=>{
   $('start').textContent=({'0':'开始上架','1':'存入草稿','2':'放入仓库'})[$('saleType').value]||'开始执行';
 };
 publisher.onProgress(data=>{progress.set(data.shopId,data);progressView.update(data.shopId,data);});
+publisher.onResumeState(data=>{
+  if(data.state==='stopped'){setBusy(false);title(data.message||'已停止');return;}
+  stopRequested=false;setBusy(true);title(data.message||'正在恢复任务…',data.state==='waiting'?'error':'');
+  if(data.state==='waiting'){
+    $('settings').open=true;
+    for(const id of ['windows','vendorConnect','bitPort','bitKey','bitSave','cloudBase','cloudToken','cloudConnect'])$(id).disabled=false;
+  }
+});
 publisher.onFeedback(data=>{$('feedbackStatus').hidden=!data.pending&&!data.attention;$('feedbackStatus').textContent=data.message||'';});
 publisher.onRemoteState(data=>{
   if(data.busy){stopRequested=false;setBusy(true);title('远程任务处理中…');}
@@ -275,7 +283,8 @@ function finishResult(data,previous=false){
   if(verificationIssue){
     title(verificationIssue.message,'error');return;
   }
-  title((previous?'上次任务':data.status==='stopped'?'已停止':'已完成')+' · 已提交 '+succeeded+' · 失败 '+failed+
+  title((previous?'上次任务':data.status==='stopped'?'已停止':'已完成')+
+    (data.stopReason?.message?'：'+data.stopReason.message:'')+' · 已提交 '+succeeded+' · 失败 '+failed+
     (uncertain?' · 待确认 '+uncertain:'')+(deferred?' · 暂缓 '+deferred:'')+(queued?' · 未执行 '+queued:''),
     failed||uncertain||deferred||data.status==='stopped'?'error':'good');
 }

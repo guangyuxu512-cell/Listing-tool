@@ -80,7 +80,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     const file=path.join(directoryFor(auth.accountKey),'publisher-job.json');
     let job;try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}
     if(job.remoteTaskId!==taskId || !Array.isArray(job.tasks) || !['finished','stopped'].includes(job.status))return null;
-    return {status:job.status,tasks:job.tasks};
+    return {status:job.status,stopReason:job.stopReason||null,tasks:job.tasks};
   }
 
   return new RemoteAgent({store,execute,recover,catalog,busy:isBusy,

@@ -47,6 +47,32 @@ test('写入时收到 HTTP 429 暂停并保留结果待确认',async()=>{
   await assert.rejects(api.submit({}),error=>error.code==='VENDOR_PAUSE'&&error.uncertain===true);
 });
 
+test('写入过程中取消时保留待确认，只有确定尚未发送才能重试',async()=>{
+  const controller=new AbortController();
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>{
+    controller.abort();throw Object.assign(new Error('已取消'),{code:'STOPPED'});
+  });
+  await assert.rejects(api.request('/api/goods/supplier/shelves/singleShelvesDouDian',
+    {method:'POST',body:{},write:true,signal:controller.signal}),
+    error=>error.code==='STOPPED'&&error.uncertain===true);
+  const before=new VendorApi({token:'test',gwfp:'test'},async()=>{
+    throw Object.assign(new Error('等待发送时已停止'),{code:'STOPPED',beforeRequest:true});
+  });
+  await assert.rejects(before.submit({}),error=>error.beforeRequest===true&&!error.uncertain);
+});
+
+test('平台没有错误文字时也记录错误编号',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,status:200,
+    json:async()=>({success:false,code:'110102163'})}));
+  await assert.rejects(api.detail({spu:'a',co:'1'}),error=>/110102163/.test(error.message));
+});
+
+test('只读网络故障可恢复，写入故障仍标记待确认',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>{throw new Error('socket failed');});
+  await assert.rejects(api.detail({spu:'a',co:'1'}),error=>error.code==='VENDOR_NETWORK'&&!error.uncertain);
+  await assert.rejects(api.submit({}),error=>error.uncertain===true&&!error.beforeRequest);
+});
+
 test('进度卡住时用同任务、同店铺且单商品的铺货日志确认结果',async()=>{
   let row={id:'task',shelvesGoodsQty:1,shelvesShopQty:1,shelvesQty:1,shelvesStatus:'fail',failQty:1,successQty:0};
   let item={shelvesBatchId:'task',shelvesMode:'SINGLE',shelvesQty:1,shopList:[{shopId:'123'}],
