@@ -72,13 +72,19 @@ test('一家店进程中断不会把结果算到其他店，已提交的商品�
 
 test('平台限频时停止其他店，但已发送的请求仍保留待确认',async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-stores-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
-  const coordinator=new PublishingCoordinator();let limited=0;
+  const coordinator=new PublishingCoordinator();let limited=0,arrived=0,release;
+  const bothInFlight=new Promise(resolve=>{release=resolve;});
   const runner=new ParallelStoreRunner({script,directory,retryLimit:0,workerFactory:options=>new PublisherProcess(options),
     acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
     tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),onRateLimited:()=>limited++,
-    vendorFetch:async()=>{throw Object.assign(new Error('请求过于频繁'),{code:'VENDOR_PAUSE',rateLimited:true});}});
-  const job=await runner.run({auth:{accountKey:'a'.repeat(64)},prepared:prepared(2)});
+    vendorFetch:async()=>{if(++arrived===2)release();await bothInFlight;
+      throw Object.assign(new Error('请求过于频繁'),{code:'VENDOR_PAUSE',rateLimited:true});}});
+  let timer;
+  const watchdog=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('并发限频处理没有结束')),15000);});
+  let job;try{job=await Promise.race([runner.run({auth:{accountKey:'a'.repeat(64)},prepared:prepared(2)}),watchdog]);}
+  finally{clearTimeout(timer);}
+  assert.equal(arrived,2,'两家店的请求应先同时发出');
   assert.equal(job.status,'stopped');assert.ok(limited>=1);
   assert.ok(job.tasks.some(row=>row.status==='uncertain'));
-  assert.ok(job.tasks.every(row=>row.status!=='success'));
+  assert.ok(job.tasks.every(row=>!['success','queued','submitting'].includes(row.status)));
 });

@@ -36,6 +36,10 @@ export class ParallelStoreRunner {
     this.stopSignal.abort();for(const worker of this.workers)worker.stop(info);
   }
   stopOthers(origin,error){
+    // Several stores can report the same rate limit at once. The first one
+    // already stops the other workers; do not interrupt it while it records
+    // whether its own write was sent.
+    if(this.stopRequested)return;
     const info=error?.kind?error:describeStop(error||new Error('账号任务中断'));
     if(!this.pauseReason)this.pauseReason=info;
     this.stopRequested=true;
@@ -215,7 +219,9 @@ export class ParallelStoreRunner {
         this.workers.add(worker);
         try {
           const job=await worker.run({...input,directory:workerDirectory,prepared:workerPrepared,useParentVendor:true});
-          this.mergeWorker(shopId,workerDirectory,{forceSave:true});
+          // A stopped worker must not leave an in-flight write looking queued
+          // even if it exited before recording its final state.
+          this.mergeWorker(shopId,workerDirectory,{crashed:job?.status==='stopped',forceSave:true});
           if(job?.status==='stopped'){
             const item=(job.tasks||[]).find(task=>/频繁|登录已失效|账号已切换|安全验证|安全认证/.test(task.message||''));
             if(job.stopReason?.kind==='quota'){
