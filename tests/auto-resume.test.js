@@ -6,7 +6,7 @@ import path from 'node:path';
 import {ParallelStoreRunner} from '../src/parallel-store-runner.js';
 import {restoreResumePlan,queuedRound,validateResumeRoute} from '../src/resume-plan.js';
 import {stopReason,nextQuotaReset} from '../src/job-stop-reason.js';
-import {resumableWindows} from '../src/resume-windows.js';
+import {resumableWindows,startupWindows} from '../src/resume-windows.js';
 import {identity} from '../src/live-fetch.js';
 import {reconcileUncertain} from '../src/task-outcome.js';
 import {upgradeLegacyJob} from '../src/legacy-resume.js';
@@ -150,8 +150,24 @@ test('重启时只重新打开原任务绑定的比特窗口',t=>{
   const decrypt=()=>JSON.stringify({token});
   assert.deepEqual(resumableWindows({dataRoot:root,decrypt}).map(x=>x.id),[profile]);
   assert.deepEqual(resumableWindows({dataRoot:root,decrypt,primaryId:profile}),[]);
+  const profileState=path.join(root,'browser-profiles',profile,'publisher-state.json');
+  fs.writeFileSync(profileState,JSON.stringify({vendor:{profileId:profile,profileName:'店铺 a',secret:'opaque'},
+    remote:{enabled:true,profileId:profile,workerId:'w',workerToken:'encrypted',accountKey}}));
+  assert.deepEqual(startupWindows({dataRoot:root,decrypt}),[{id:profile,name:'店铺 a',background:false}]);
   job.autoResume=false;fs.writeFileSync(path.join(folder,'publisher-job.json'),JSON.stringify(job));
   assert.deepEqual(resumableWindows({dataRoot:root,decrypt}),[]);
+});
+
+test('重启后已启用的 AI 接收窗口自动在后台恢复，未配对或已停用的窗口不启动',t=>{
+  const root=dir(t),enabled='a'.repeat(32),disabled='b'.repeat(32),wrong='c'.repeat(32),primary='d'.repeat(32);
+  const write=(id,remote)=>{
+    const folder=path.join(root,'browser-profiles',id);fs.mkdirSync(folder,{recursive:true});
+    fs.writeFileSync(path.join(folder,'publisher-state.json'),JSON.stringify({vendor:{profileId:id,profileName:'窗口',secret:'opaque'},remote}));
+  };
+  const remote=id=>({enabled:true,profileId:id,workerId:'e'.repeat(32),workerToken:'encrypted',accountKey:'f'.repeat(64)});
+  write(enabled,remote(enabled));write(disabled,{...remote(disabled),enabled:false});
+  write(wrong,remote(enabled));write(primary,remote(primary));
+  assert.deepEqual(startupWindows({dataRoot:root,decrypt:()=>'',primaryId:primary}),[{id:enabled,name:'窗口',background:true}]);
 });
 
 test('自动恢复只查询待确认结果，不重新提交且无进度号继续保留',async()=>{

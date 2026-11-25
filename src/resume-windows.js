@@ -27,3 +27,26 @@ export function resumableWindows({dataRoot,decrypt,primaryId=''}){
   }
   return windows;
 }
+
+// A paired receiver must come back after an application restart even when it
+// had no task in flight. Keep it in the background until the user opens it.
+export function startupWindows(options){
+  const windows=resumableWindows(options).map(profile=>({...profile,background:false}));
+  const seen=new Set(windows.map(profile=>profile.id));
+  const root=path.join(options.dataRoot,'browser-profiles');let names;
+  try{names=fs.readdirSync(root,{withFileTypes:true});}catch(error){if(error.code==='ENOENT')return windows;throw error;}
+  for(const entry of names){
+    const id=entry.name.toLowerCase();
+    if(!entry.isDirectory()||!/^[a-f0-9]{32}$/.test(id)||id===String(options.primaryId||'').toLowerCase()||seen.has(id))continue;
+    try{
+      const state=JSON.parse(fs.readFileSync(path.join(root,entry.name,'publisher-state.json'),'utf8'));
+      const remote=state.remote;
+      if(String(state.vendor?.profileId||'').toLowerCase()!==id||!state.vendor?.secret||remote?.enabled!==true||
+        String(remote.profileId||'').toLowerCase()!==id||!remote.workerId||!remote.workerToken||!remote.accountKey)continue;
+      windows.push({id,name:String(state.vendor.profileName||'比特窗口'),background:true});seen.add(id);
+    }catch{
+      // An unreadable profile is not treated as an enabled receiver.
+    }
+  }
+  return windows;
+}
