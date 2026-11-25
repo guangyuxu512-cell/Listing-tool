@@ -2,6 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {selectListingPlan,validateListingTargets} from '../src/listing-selection.js';
 
+test('不同窗口共享的同店成功与待确认商品不会被再次选中',async()=>{
+  const group='12345678-1234-1234-1234-123456789012',shop='123',ids=['manual:12345678','manual:12345679','manual:12345680'];
+  const input={targets:[{shopId:shop,groupId:group,freightId:'77'}],shops:[{id:shop,name:'店一',enabled:true}],
+    cloud:{groups:async()=>[{id:group}]},candidates:{[group]:ids},completed:[],relatedPending:[],deferFreight:true,
+    remoteHistory:async()=>[{productId:ids[0],state:'success'},{productId:ids[1],state:'uncertain'}]};
+  assert.deepEqual((await selectListingPlan(input))[0].productIds,[ids[2]]);
+  assert.deepEqual((await selectListingPlan({...input,allowRepeat:true}))[0].productIds.sort(),[ids[0],ids[2]].sort());
+});
+
 const groupId='12345678-1234-1234-1234-123456789012';
 const targets=[{shopId:'101',groupId,freightId:'201'},{shopId:'102',groupId,freightId:'202'}];
 const shops=[{id:'101',name:'一店',enabled:true},{id:'102',name:'二店',enabled:true}];

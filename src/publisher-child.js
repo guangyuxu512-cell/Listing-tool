@@ -12,9 +12,12 @@ import {ConversionQueue} from './conversion-queue.js';
 import {SharedProductChecks} from './shared-product-checks.js';
 import {reconcileUncertain} from './task-outcome.js';
 import {sameAccount} from './pending.js';
+import {AccountSupervisor,StoreSlots} from './account-supervisor.js';
+import {isSharedAccountStop} from './job-stop-reason.js';
 
-let runner=null,session=null,stopped=false,started=false,completed=false,nextRequest=0;
+let runner=null,session=null,stopped=false,started=false,completed=false,nextRequest=0,baseInput=null;
 const pending=new Map();
+const pendingJobStops=new Set();
 const lifetime=new AbortController();
 const send=value=>{if(process.connected)try{process.send(value,()=>{});}catch{}};
 const stoppedError=()=>Object.assign(new Error('已停止'),{code:'STOPPED'});
@@ -79,10 +82,11 @@ async function start(input){
   const fetcher=useParentVendor?parentFetch:pacer.wrap(rawFetcher,{retryReads:true,isCancelled:()=>stopped||!!runner?.stopRequested,
     onCooldown:()=>send({type:'verification',state:'cooldown'})});
   if(stopped)throw stoppedError();
-  const conversionQueue=new ConversionQueue(4);
-  const sharedChecks=new SharedProductChecks();
-  let manager;
-  const workerFactory=options=>{
+  const conversionQueue=new ConversionQueue(4),storeSlots=new StoreSlots(50);
+  const sharedChecks=new SharedProductChecks(),lastAttemptByShop=new Map();
+  const makeManager=(jobKey,jobInput)=>{
+    let manager;
+    const workerFactory=options=>{
     let storeRunner,adapter;
     const scopedFetcher=(url,request={})=>{
       const stop=storeRunner.stopSignal.signal,signal=request.signal?AbortSignal.any([request.signal,stop]):stop;
@@ -94,22 +98,43 @@ async function start(input){
       storeRunner.stopSignal.signal);
     storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher),auth,template,engine,directory:options.directory,
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
-      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>manager.stopOthers(adapter,error),sharedChecks});
+      onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>{
+        if(isSharedAccountStop(error))manager.stopOthers(adapter,error);
+      },sharedChecks,lastAttemptByShop});
     adapter={run:value=>storeRunner.run(value.prepared),stop:reason=>storeRunner.stop(reason)};
     return adapter;
-  };
-  manager=new ParallelStoreRunner({directory,workerFactory,
-    onProgress:data=>send({type:'progress',data}),onCheck:row=>send({type:'check',row}),
-    onRecover:task=>parentRequest('recover',{task},undefined,true),
+    };
+    manager=new ParallelStoreRunner({directory:jobInput.directory,workerFactory,
+    acquireWorker:signal=>storeSlots.acquire(signal),
+    onProgress:data=>send({type:'progress',jobKey,data}),onCheck:row=>send({type:'check',jobKey,row}),
+    onRecover:task=>parentRequest('recover',{jobKey,task},undefined,true),
     reconcilePending:(job,save)=>reconcileUncertain({tasks:[...(job.pendingTasks||[]),...(job.tasks||[])].filter(task=>sameAccount(task,auth.accountKey)),
-      api:new VendorApi(auth,fetcher),save,onRecover:task=>parentRequest('recover',{task},undefined,true)})});
-  runner=manager;
-  const job=await manager.run({auth,template,prepared,directory,engineDirectory});
-  completed=true;
-  send({type:'result',job});
+      api:new VendorApi(auth,fetcher),save,onRecover:task=>parentRequest('recover',{jobKey,task},undefined,true)})});
+    return manager;
+  };
+  baseInput={auth,template,engineDirectory};
+  const supervisor=new AccountSupervisor({makeManager,onResult:(jobKey,job,error)=>send({type:'job-result',jobKey,
+    ...(job?{job}:{error:{message:String(error?.message||'上架任务失败').slice(0,180),code:error?.code||''}})})});
+  runner=supervisor;
+  let job,failure;
+  try{
+    const initial=supervisor.start('initial',{...baseInput,prepared,directory});
+    if(pendingJobStops.delete('initial'))supervisor.stopJob('initial');
+    job=await initial;
+  }
+  catch(error){failure=error;}
+  await supervisor.waitForIdle();
+  supervisor.closing=true;
+  if(failure)throw failure;
+  completed=true;send({type:'result',job});
 }
 
 process.on('message',message=>{
+  if(message?.type==='stop-job'){
+    const key=String(message.jobKey||'');
+    if(runner)runner.stopJob(key);else pendingJobStops.add(key);
+    return;
+  }
   if(message?.type==='stop'){
     stopped=true;lifetime.abort();runner?.stop();
     for(const item of pending.values())item.cancel();
@@ -121,6 +146,16 @@ process.on('message',message=>{
     if(message.error)item.reject(Object.assign(new Error(message.error.message||'上架任务失败'),{code:message.error.code,
       uncertain:!!message.error.uncertain,beforeRequest:!!message.error.beforeRequest,rateLimited:!!message.error.rateLimited}));
     else item.resolve(message.value);
+    return;
+  }
+  if(message?.type==='append-job'){
+    try{
+      if(!runner||stopped||!baseInput||!message.prepared||!message.directory ||
+        message.prepared.accountKey!==baseInput.auth.accountKey)
+        throw new Error('账号工作进程不可接收此任务');
+      runner.start(String(message.jobKey),{...baseInput,prepared:message.prepared,directory:message.directory}).catch(()=>{});
+    }catch(error){send({type:'job-result',jobKey:String(message.jobKey),
+      error:{message:String(error?.message||'任务未启动').slice(0,180),code:'WORKER_CLOSED',beforeRequest:true}});}
     return;
   }
   if(message?.type==='start'){

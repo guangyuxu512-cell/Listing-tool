@@ -1,0 +1,130 @@
+import {RemoteAgent,finalReport,safeProgress} from './remote-agent.js';
+
+const idPattern=/^[a-f0-9]{32}$/;
+const leasePattern=/^lst_lease_[A-Za-z0-9_-]{32,100}$/;
+
+// A window keeps one account connection, while separately leased AI jobs
+// can run for different stores and report their results independently.
+export class StoreRemoteAgent extends RemoteAgent {
+  constructor(options){
+    super({...options,intervalMs:options.intervalMs??3000});
+    this.executions=new Map();this.updateTails=new Map();this.heartbeats=new Map();this.controllers=new Map();
+    this.canClaim=options.canClaim||(()=>true);this.busyShops=options.busyShops||(()=>[]);
+    this.stopTask=options.stopTask||(()=>{});
+  }
+  requestStop(taskId,task){
+    if(!task?.stopRequested)return;
+    this.controllers.get(taskId)?.abort();
+    this.stopTask(taskId);
+  }
+  activeMap(remote){
+    const active={...(remote.activeTasks||{})};
+    if(remote.active?.taskId&&!active[remote.active.taskId])active[remote.active.taskId]=remote.active;
+    return active;
+  }
+  async saveTask(taskId,change){
+    await this.store.update(state=>{
+      const remote=state.remote;
+      if(remote?.active?.taskId===taskId)Object.assign(remote.active,change);
+      else if(remote?.activeTasks?.[taskId])Object.assign(remote.activeTasks[taskId],change);
+    });
+  }
+  async clearTask(taskId){
+    await this.store.update(state=>{
+      if(state.remote?.active?.taskId===taskId)state.remote.active=null;
+      if(state.remote?.activeTasks)delete state.remote.activeTasks[taskId];
+    });
+    this.heartbeats.delete(taskId);
+  }
+  async syncTask(taskId,payload){
+    const state=await this.state();if(!state)return;
+    const active=this.activeMap(state.remote)[taskId];if(!active)return;
+    const lease=this.store.decrypt(active.lease);
+    const hb=await state.client.heartbeat(state.token,{profileId:state.remote.profileId,taskId,lease});
+    this.heartbeats.set(taskId,this.now());
+    this.requestStop(taskId,hb?.task);
+    if(hb?.task?.status==='completed'||(hb?.task?.status==='attention'&&!hb.task.requiresReview)){
+      await this.clearTask(taskId);return;
+    }
+    if(!Number.isInteger(hb?.sequence))throw new Error('远程任务状态无效');
+    const result=await state.client.update(state.token,taskId,{profileId:state.remote.profileId,lease,
+      sequence:hb.sequence+1,...payload});
+    if(payload.status!=='running'&&['completed','attention'].includes(result?.status))await this.clearTask(taskId);
+  }
+  progressTask(taskId,value){
+    if(!this.executions.has(taskId))return;
+    const tail=this.updateTails.get(taskId)||Promise.resolve();
+    this.updateTails.set(taskId,tail.then(()=>this.syncTask(taskId,{status:'running',progress:safeProgress(value)})).catch(()=>{}));
+  }
+  async finishTask(taskId,outcome){
+    await this.updateTails.get(taskId);this.updateTails.delete(taskId);
+    const final=finalReport(outcome);await this.saveTask(taskId,{final});
+    try{await this.syncTask(taskId,final);this.status='已连接';}
+    catch{this.status='结果待同步';}
+  }
+  beginTask(task,{recover=false}={}){
+    const id=task.taskId;if(this.executions.has(id))return;
+    this.status='远程任务执行中';
+    const controller=new AbortController();this.controllers.set(id,controller);
+    const hooks={onProgress:value=>this.progressTask(id,value),signal:controller.signal};
+    const work=Promise.resolve().then(()=>recover?this.recover(id,hooks):this.execute(task,hooks))
+      .then(outcome=>this.finishTask(id,outcome||{status:'error',error:'窗口中断，结果待核对',requiresReview:true}),
+        error=>this.finishTask(id,{status:'error',error:error?.message||'远程任务失败',requiresReview:!!error?.requiresReview}))
+      .finally(()=>{this.executions.delete(id);this.controllers.delete(id);});
+    this.executions.set(id,work);
+  }
+  async tick(){
+    if(this.closed||this.ticking)return;
+    this.ticking=true;
+    try{
+      const state=await this.state();if(!state)return;
+      const active=this.activeMap(state.remote);
+      await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
+      await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{
+        if(this.executions.has(taskId)&&this.now()-(this.heartbeats.get(taskId)||0)<10000)return;
+        const lease=this.store.decrypt(item.lease);
+        const hb=await state.client.heartbeat(state.token,{profileId:state.remote.profileId,taskId,lease});
+        this.heartbeats.set(taskId,this.now());
+        if(hb?.task?.status==='completed'||(hb?.task?.status==='attention'&&!hb.task.requiresReview)){
+          await this.clearTask(taskId);return;
+        }
+        if(!this.executions.has(taskId)){
+          if(item.final)await this.syncTask(taskId,item.final);
+          else this.beginTask({taskId},{recover:true});
+        }
+        this.requestStop(taskId,hb?.task);
+      }));
+      if(!this.canClaim()||this.catalogInFlight)return;
+      if(!await this.isReady()){this.status='比特窗口未打开';return;}
+      const claimed=await state.client.claim(state.token,state.remote.profileId,
+        {parallel:true,busyShops:this.busyShops()});
+      const task=claimed?.task;
+      if(task){
+        if(!idPattern.test(String(task.taskId||''))||!leasePattern.test(String(task.lease||''))||
+          !task.payload||typeof task.payload!=='object')throw new Error('远程任务格式无效');
+        const encrypted=this.store.encrypt(task.lease);let saved=false;
+        await this.store.update(next=>{
+          if(next.remote?.enabled&&next.remote.profileId===state.remote.profileId){
+            next.remote.activeTasks ||= {};
+            if(!next.remote.activeTasks[task.taskId]){
+              next.remote.activeTasks[task.taskId]={taskId:task.taskId,lease:encrypted};saved=true;
+            }
+          }
+        });
+        if(!saved)throw new Error('浏览器配置已变化');
+        this.beginTask(task);return;
+      }
+      if(this.catalog&&this.executions.size===0&&!this.busy()&&this.now()-this.lastCatalog>=this.catalogMs){
+        this.lastCatalog=this.now();
+        this.catalogInFlight=Promise.resolve().then(()=>this.catalog()).then(async value=>{
+          const current=await this.state();
+          if(!current||current.remote.workerId!==state.remote.workerId||current.remote.accountKey!==state.remote.accountKey)
+            throw new Error('浏览器账号已变化');
+          return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog:value});
+        }).catch(()=>{this.lastCatalog=this.now()-this.catalogMs+60000;}).finally(()=>{this.catalogInFlight=null;});
+      }
+      this.status=this.executions.size?'远程任务执行中':'已连接';
+    }catch{this.status='远程接口未连接';}
+    finally{this.ticking=false;}
+  }
+}

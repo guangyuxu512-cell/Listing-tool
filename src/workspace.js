@@ -15,20 +15,23 @@ import {PublisherProcess} from './publisher-process.js';
 import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
 import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
-import {journalRevision,retryBackupJobs,carrierPendingInAccount} from './account-journal.js';
+import {journalRevision,retryBackupJobs,carrierPendingInAccount,readAccountJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {createWorkspaceRemoteAgent} from './workspace-remote.js';
+import {createWorkspaceRemoteJobs} from './workspace-remote-jobs.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {checkReports,publishReports} from './listing-feedback.js';
 import {FeedbackDelivery} from './feedback-delivery.js';
 import {safeMessage} from './safe-message.js';
 import {CarrierPreparation} from './carrier-preparation.js';
 import {RemoteCarrierLock} from './remote-carrier-lock.js';
+import {remoteListingHistory} from './remote-listing-history.js';
 import {BatchCache} from './batch-cache.js';
 import {restoreResumePlan} from './resume-plan.js';
 import {stopReason as describeStop,manualStopReason} from './job-stop-reason.js';
 import {writeJournal} from './journal-store.js';
+import {setTimeout as delay} from 'node:timers/promises';
 import path from 'node:path';
 
 export {safeMessage} from './safe-message.js';
@@ -39,10 +42,13 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
-  remoteAgentOptions={},carrierPreparationEnabled=false}) {
+  remoteAgentOptions={},carrierPreparationEnabled=false,resumeRetryMs=60000}) {
   let runner=null;
+  let accountContext=null;
+  const extraJobs=new Map();
   let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false,startController=null;
   let remoteAgent=null,remoteSender=null;
+  let remoteClosed=false;
   let carrierTimer=null;
   let autoResumePending=false,resumeTimer=null,resumeAttempts=0,resumeCancelled=false,resumeContext=null;
   const vendorPacer=createVendorPacer();
@@ -126,6 +132,13 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       token:store.decrypt(remote.workerToken),profileId,accountKey:auth.accountKey});
   }
 
+  async function sharedListingHistory(auth,profileId){
+    const state=await store.read(),remote=state.remote;
+    if(!remote?.workerToken || remote.profileId!==profileId || remote.accountKey!==auth.accountKey)return null;
+    return remoteListingHistory({client:remoteAgent.clientFactory(remote.base||DEFAULT_REMOTE_BASE),
+      token:store.decrypt(remote.workerToken),profileId});
+  }
+
   async function acquireCarrier(accountKey, key, signal, tryOnly=false,remoteLock=null) {
     const localRelease=tryOnly?publishCoordinator.tryAcquireCarrier(key,signal):await publishCoordinator.acquireCarrier(key,signal);
     if(!localRelease)return null;
@@ -145,20 +158,46 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   // Start and restart use the same worker, result feedback and locks.
   function launchPrepared({chosen,sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory}){
     resumeContext={file:path.join(directory,'publisher-job.json'),accountKey:auth.accountKey,profileId:vendor.profileId};
-    const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
-    const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
-    const onRecover=async task=>{
-      queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
+    const contextFor=key=>key&&key!=='initial'?extraJobs.get(key):{sender,chosen,release};
+    const onProgress=(data,key)=>{
+      const context=contextFor(key);if(!context)return;
+      if(data?.shopId&&data.total>0&&data.completed>=data.total)context.release?.shop?.(data.shopId);
+      if(!context.sender.isDestroyed())context.sender.send('publisher:progress',data);
+    };
+    const onCheck=(row,key)=>{const context=contextFor(key);if(context)
+      queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),context.sender);};
+    const onRecover=async (task,key)=>{
+      const context=contextFor(key);if(!context)return false;
+      queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},context.chosen),context.sender);
       if(!task.carrierLeaseId||!sharedCarrierLock)return false;
       try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
     };
-    const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
+    const onVerification=state=>{
+      for(const target of [sender,...[...extraJobs.values()].map(item=>item.sender)])
+        if(!target.isDestroyed())target.send('publisher:verification',{state});
+    };
+    const willResume=job=>!!job?.autoResume&&job.tasks?.some(task=>task.status==='queued')&&
+      (job.status==='stopped'||job.status==='error');
+    let initialReport=null;
+    const reportInitial=async (job,error)=>{
+      const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
+      queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
+      const notification=await notifyCompletion(finished,vendor.profileName);
+      const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
+        shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
+      const reason=finished.stopReason||null;
+      const result=error ? {status:'error',error:safeMessage(error),stopReason:reason,tasks} :
+        {status:job.status,stopReason:reason,tasks};
+      if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
+    };
     let workerInput=chosen;
     if(publisherScript){
       runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
         acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
         onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),
+        onJobResult:(key,job,error)=>{if(key==='initial'&&!initialReport&&!willResume(job))
+          initialReport=reportInitial(job,error).catch(failure=>console.error(safeMessage(failure)));},
         onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
       workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
         template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
@@ -169,27 +208,27 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
     }
     const current=runner;
+    accountContext={current,auth,cloud,vendor,transport,template,sharedCarrierLock,directory,initialTaskId:chosen.remoteTaskId||'',
+      accountDirectory:directoryFor(auth.accountKey)};
     const finish=async (job,error)=>{
       let resumeAfter=false;
       try {
         const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
-        resumeAfter=!!finished.autoResume && finished.tasks?.some(task=>task.status==='queued') &&
-          (finished.status==='stopped'||finished.status==='error');
-        queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
-        const notification=await notifyCompletion(finished,vendor.profileName);
-        const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
-          shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
-        const reason=finished.stopReason||null;
-        const result=error ? {status:'error',error:safeMessage(error),stopReason:reason,tasks} :
-          {status:job.status,stopReason:reason,tasks};
-        if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
+        resumeAfter=willResume(finished);
+        if(!resumeAfter){if(!initialReport)initialReport=reportInitial(job,error);await initialReport;}
       } finally {
-        transport.close();release();if(runner===current)runner=null;autoResumePending=false;startCarrierPreparation();
+        transport.close();release();if(runner===current){runner=null;accountContext=null;}autoResumePending=false;startCarrierPreparation();
         if(resumeAfter&&!resumeCancelled)scheduleResume(sender);
       }
     };
     current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
   }
+
+  const {appendRemote,recoverRemote,stopRemoteTask}=createWorkspaceRemoteJobs({
+    getContext:()=>accountContext,getRunner:()=>runner,getStarting:()=>starting,getPreflightRunning:()=>preflightRunning,
+    getAutoResumePending:()=>autoResumePending,getRemoteClosed:()=>remoteClosed,directoryFor,extraJobs,publishCoordinator,
+    vendorAuth,store,sharedListingHistory,carrierPreparation,carrierPreparationEnabled,queueFeedback,notifyCompletion,
+    withVendorFetcher,resumeSavedJob,resumeRetryMs});
 
   function resumeNotice(sender,state,message=''){
     if(sender&&!sender.isDestroyed())sender.send('publisher:resume-state',{state,message});
@@ -197,14 +236,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   function scheduleResume(sender){
     if(resumeCancelled||resumeTimer)return;
     autoResumePending=true;resumeAttempts++;
-    const wait=Math.min(900000,60000*2**Math.min(resumeAttempts-1,4));
-    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(sender);},wait);
+    const wait=Math.min(900000,resumeRetryMs*2**Math.min(resumeAttempts-1,4));
+    const directory=resumeContext?.file?path.dirname(resumeContext.file):undefined;
+    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(sender,directory);},wait);
     resumeTimer.unref?.();
   }
   function retryResumeNow(){
     if(!autoResumePending||resumeCancelled||!remoteSender)return;
     if(resumeTimer)clearTimeout(resumeTimer);
-    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(remoteSender);},0);
+    const directory=resumeContext?.file?path.dirname(resumeContext.file):undefined;
+    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(remoteSender,directory);},0);
     resumeTimer.unref?.();
   }
   async function markSavedJobStopped(){
@@ -218,7 +259,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       writeJournal(file,job);
     }catch{}
   }
-  async function resumeSavedJob(sender){
+  async function resumeSavedJob(sender,directoryOverride){
     if(resumeCancelled||sender.isDestroyed())return;
     if(runner||starting||preflightRunning||connecting){scheduleResume(sender);return;}
     starting=true;startCancelled=false;startController=new AbortController();
@@ -227,7 +268,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try{
       const state=await store.read();
       if(!state.vendor?.secret || !state.vendor.profileId || (boundProfile&&state.vendor.profileId!==boundProfile.id))return;
-      const savedAuth=await vendorAuth({refresh:false});directory=directoryFor(savedAuth.accountKey);
+      const savedAuth=await vendorAuth({refresh:false});directory=directoryOverride||directoryFor(savedAuth.accountKey);
       file=path.join(directory,'publisher-job.json');
       if(!fs.existsSync(file))return;
       expectedRevision=journalRevision(directory);
@@ -552,9 +593,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
       await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,
         releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
-      const allPending=pendingTasks(previous),relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
-      const previousForAccount=visibleJob(previous,auth.accountKey);
-      const completed=completedHistory([previousForAccount,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
+      const accountJobs=readAccountJobs(directory,auth.accountKey).map(item=>item.job);
+      const allPending=pendingTasks({accountKey:auth.accountKey,tasks:[],pendingTasks:accountJobs.flatMap(pendingTasks)});
+      const relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
+      const previousForAccount=visibleJob(previous,auth.accountKey)||visibleJob({accountKey:auth.accountKey,tasks:allPending},auth.accountKey);
+      const completed=completedHistory([previousForAccount,...accountJobs,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
       let locks={unknown:false,keys:[]};
       if(relatedPending.length){
         const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
@@ -563,7 +606,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       }
       const plan=await selectListingPlan({targets,candidates,shops,cloud,completed,relatedPending,
         readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,
-        deferFreight:input.stream===true,ensureRunning});
+        deferFreight:input.stream===true,remoteHistory:await sharedListingHistory(auth,vendor.profileId),ensureRunning});
       if(!plan)return {blocked:true,previous:previousForAccount};
       if(event.remoteTask&&plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)
         throw new Error('单次远程任务最多处理 10000 条商品，请拆分任务');
@@ -636,7 +679,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(resumeTimer){clearTimeout(resumeTimer);resumeTimer=null;}
     if(preflightRunning)preflightCancelled=true;
     if(starting){startCancelled=true;startController?.abort();}
-    if(runner)runner.stop();
+    if(runner){if(typeof runner.stopJob==='function')runner.stopJob('initial');else runner.stop();}
     if(autoResumePending&&!runner&&!starting)await markSavedJobStopped();
     const stopping=!!(runner||preflightRunning||starting||autoResumePending);
     if(!runner&&!starting){autoResumePending=false;resumeNotice(remoteSender,'stopped','已停止自动恢复');}
@@ -644,7 +687,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
 
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
-    directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,
+    directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
+    canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&(!runner||typeof runner.add==='function'),
+    busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),options:remoteAgentOptions});
   register('remote-pair',async input=>{
     requireIdle();
@@ -660,10 +705,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
 
   return {handlers, get busy(){return !!(runner || preflightRunning || starting);},
     stop:()=>handlers.get('stop')(),startRemote:sender=>{
-      remoteSender=sender;resumeCancelled=false;
+      remoteSender=sender;resumeCancelled=false;remoteClosed=false;
       void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();});
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
-    closeRemote:()=>{resumeCancelled=true;if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
+    closeRemote:()=>{resumeCancelled=true;remoteClosed=true;if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
 }

@@ -10,15 +10,33 @@ import {stopReason as describeStop} from './job-stop-reason.js';
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
 export class PublisherProcess {
-  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
-    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
+  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
+    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
     this.stopRequested=false;this.job=null;this.child=null;
-    this.pending=new Map();this.leases=new Map();
+    this.pending=new Map();this.leases=new Map();this.extraJobs=new Map();
   }
   stop(){
     this.stopRequested=true;
     for(const controller of this.pending.values())controller.abort();
     if(this.child?.connected)try{this.child.send({type:'stop'},()=>{});}catch{}
+  }
+  stopJob(jobKey){
+    if(this.child?.connected)try{this.child.send({type:'stop-job',jobKey:String(jobKey)},()=>{});}catch{}
+  }
+  add({jobKey,prepared,directory}){
+    const key=String(jobKey||'');
+    if(!/^[a-f0-9]{32}$/.test(key)||this.extraJobs.has(key)||!this.child?.connected||this.stopRequested)
+      return Promise.reject(Object.assign(new Error('账号工作进程已结束，请重试'),{code:'WORKER_CLOSED',beforeRequest:true}));
+    return new Promise((resolve,reject)=>{
+      this.extraJobs.set(key,{resolve,reject});
+      try{this.child.send({type:'append-job',jobKey:key,prepared,directory},error=>{
+        if(error&&this.extraJobs.has(key)){
+          this.extraJobs.delete(key);reject(Object.assign(new Error('任务交接中断，结果待确认'),{code:'WORKER_INTERRUPTED',requiresReview:true}));
+        }
+      });}catch{
+        this.extraJobs.delete(key);reject(Object.assign(new Error('任务交接中断，结果待确认'),{code:'WORKER_INTERRUPTED',requiresReview:true}));
+      }
+    });
   }
   run(input){
     if(!fs.existsSync(this.script))return Promise.reject(new Error('上架工作进程不存在'));
@@ -41,6 +59,9 @@ export class PublisherProcess {
       };
       const finish=()=>{
         if(finished)return;finished=true;this.child=null;
+        for(const entry of this.extraJobs.values())entry.reject(Object.assign(
+          new Error('账号工作进程中断，结果待确认'),{code:'WORKER_INTERRUPTED',requiresReview:true}));
+        this.extraJobs.clear();
         void releaseAll().finally(()=>{
           if(outcome?.job){this.job=outcome.job;return resolve(outcome.job);}
           let recoveryFailed=false;
@@ -81,11 +102,18 @@ export class PublisherProcess {
         });
       };
       child.on('message',message=>{
-        if(message?.type==='progress')this.onProgress?.(message.data);
+        if(message?.type==='progress')this.onProgress?.(message.data,message.jobKey);
         else if(message?.type==='journal')this.onJournal?.();
-        else if(message?.type==='check')this.onCheck?.(message.row);
+        else if(message?.type==='check')this.onCheck?.(message.row,message.jobKey);
         else if(message?.type==='recover'){
-          Promise.resolve().then(()=>this.onRecover?.(message.task)).then(value=>reply(message.id,value===true),()=>reply(message.id,false));
+          Promise.resolve().then(()=>this.onRecover?.(message.task,message.jobKey)).then(value=>reply(message.id,value===true),()=>reply(message.id,false));
+        }
+        else if(message?.type==='job-result'){
+          const error=message.error?Object.assign(new Error(message.error.message||'上架任务失败'),{
+            code:message.error.code||'',beforeRequest:!!message.error.beforeRequest}):null;
+          this.onJobResult?.(message.jobKey,message.job||null,error);
+          const extra=this.extraJobs.get(message.jobKey);
+          if(extra){this.extraJobs.delete(message.jobKey);if(error)extra.reject(error);else extra.resolve(message.job);}
         }
         else if(message?.type==='verification')this.onVerification?.(message.state);
         else if(message?.type==='vendor-rate-limited')this.onRateLimited?.();

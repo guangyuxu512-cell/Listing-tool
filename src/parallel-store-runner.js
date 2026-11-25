@@ -5,7 +5,7 @@ import {JOB_FILENAME} from './account-journal.js';
 import {validSaleType} from './sale-mode.js';
 import {writeJournal} from './journal-store.js';
 import {setTimeout as delay} from 'node:timers/promises';
-import {stopReason as describeStop,manualStopReason,isAutoRetryReason,nextQuotaReset} from './job-stop-reason.js';
+import {stopReason as describeStop,manualStopReason,isAutoRetryReason,isSharedAccountStop,nextQuotaReset} from './job-stop-reason.js';
 import {snapshotResumePlan,queuedRound,validateResumeRoute} from './resume-plan.js';
 
 const idPattern=/^\d{1,32}$/;
@@ -124,6 +124,7 @@ export class ParallelStoreRunner {
     this.save();
     let retryCount=0;
     for(;;){
+      if(this.manualStop)break;
       this.job.storePauses ||= {};
       for(const [shop,pause] of Object.entries(this.job.storePauses))
         if(Date.parse(pause.resumeAt)<=this.now())delete this.job.storePauses[shop];
@@ -230,7 +231,11 @@ export class ParallelStoreRunner {
               this.job.storePauses ||= {};
               this.job.storePauses[shopId]={reason:job.stopReason,resumeAt:new Date(nextQuotaReset(this.now())).toISOString()};
               this.job.lastPauseReason=job.stopReason;this.save();
-            }else if(!this.stopRequested&&(job.stopReason||item))this.stopOthers(null,job.stopReason||Object.assign(new Error(item.message),{code:'VENDOR_PAUSE'}));
+            }else if(!this.stopRequested&&(job.stopReason||item)){
+              const reason=job.stopReason||describeStop(Object.assign(new Error(item.message),{code:'VENDOR_PAUSE'}));
+              if(isSharedAccountStop(reason))this.stopOthers(null,reason);
+              else if(!this.pauseReason)this.pauseReason=reason;
+            }
           }
         }catch(error){
           try{this.mergeWorker(shopId,workerDirectory,{crashed:true,message:error?.message});}
@@ -238,9 +243,11 @@ export class ParallelStoreRunner {
           if(!this.pauseReason)this.pauseReason=describeStop(Object.assign(new Error('店铺工作进程中断'),{code:'WORKER_INTERRUPTED'}));
         }finally{this.workers.delete(worker);}
         }catch(error){
-          // A failure creating a store runner must not leave the other stores
-          // running after the parent has already reported an error.
-          this.failure=error;this.stopOthers(null,Object.assign(new Error('店铺工作进程无法启动'),{code:'WORKER_INTERRUPTED'}));
+          // A failure before this store starts does not stop unrelated stores.
+          this.pauseReason ||= describeStop(Object.assign(new Error('店铺工作进程无法启动'),{code:'WORKER_INTERRUPTED'}));
+          for(const row of this.job.tasks.filter(task=>String(task.shopId)===shopId&&task.status==='queued'))
+            row.message=this.pauseReason.message;
+          this.save();
         }finally{releaseWorker?.();}
       }
     };

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHmac} from 'node:crypto';
 import {PublishingCoordinator} from '../src/coordinator.js';
-import {accountJournal, carrierPendingElsewhere, retryBackupJobs, JOB_FILENAME} from '../src/account-journal.js';
+import {accountJournal, carrierPendingElsewhere, carrierPendingInAccount, readAccountJobs, retryBackupJobs, JOB_FILENAME} from '../src/account-journal.js';
 import {completionText, verificationFailureText, sendFeishuNotice, validFeishuWebhook} from '../src/feishu.js';
 
 test('不同账号和店铺可并发，同账号、店铺和比特配置只能有一个任务', () => {
@@ -28,6 +28,25 @@ test('同一聚水潭公司下不同账号和店铺可独立运行',()=>{
   const a=c.acquireBatch({profileId:'a',companyKey:'same',accountKey:'user-a',shopIds:['1']});
   const b=c.acquireBatch({profileId:'b',companyKey:'same',accountKey:'user-b',shopIds:['2']});
   assert.throws(()=>c.acquireBatch({profileId:'c',companyKey:'same',accountKey:'user-a',shopIds:['3']}),/已有上架任务/);
+  a();b();
+});
+
+test('同一账号任务可增加其他店铺，已结束的店铺可独立继续',()=>{
+  const c=new PublishingCoordinator();
+  const batch=c.acquireBatch({profileId:'a',accountKey:'user-a',shopIds:['1','2']});
+  const extra=c.acquireShops(['3']);
+  assert.throws(()=>c.acquireShops(['2']),{code:'BATCH_BUSY'});
+  batch.shop('1');const next=c.acquireShops(['1']);
+  batch();assert.throws(()=>c.acquireShops(['1']),{code:'BATCH_BUSY'});
+  assert.deepEqual(c.busyShops().sort(),['1','3']);next();extra();
+  assert.deepEqual(c.busyShops(),[]);
+});
+
+test('一个比特窗口领取任务时不计入其他窗口的店铺数量',()=>{
+  const c=new PublishingCoordinator();
+  const a=c.acquireBatch({profileId:'a',accountKey:'user-a',shopIds:['1']});
+  const b=c.acquireBatch({profileId:'b',accountKey:'user-b',shopIds:['2']});
+  assert.deepEqual(c.busyShops('a'),['1']);assert.deepEqual(c.busyShops('b'),['2']);
   a();b();
 });
 
@@ -86,6 +105,20 @@ test('只导入明确属于当前账号的已备份重试记录',()=>{
   const jobs=retryBackupJobs(account,owner);
   assert.equal(jobs.length,1);assert.equal(jobs[0].tasks[0].productId,'kept');
   assert.deepEqual(retryBackupJobs(account,other),[]);
+});
+
+test('独立任务记录也参与历史与待确认货源检查',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'jst-remote-journal-'));
+  const owner='a'.repeat(64),other='b'.repeat(64),root=accountJournal(dir,owner),taskDir=path.join(root,'remote-jobs','c'.repeat(32));
+  fs.mkdirSync(taskDir,{recursive:true});
+  const job={accountKey:owner,tasks:[{shopId:'1',productId:'12345678',status:'uncertain',carrier:{spu:'shared',co:'88'}}]};
+  fs.writeFileSync(path.join(taskDir,JOB_FILENAME),JSON.stringify(job));
+  assert.equal(readAccountJobs(root,owner).length,1);
+  assert.equal(carrierPendingInAccount(root,'["shared","88"]'),true);
+  assert.equal(carrierPendingElsewhere(dir,other,'["shared","88"]'),true);
+  job.tasks[0].status='success';fs.writeFileSync(path.join(taskDir,JOB_FILENAME),JSON.stringify(job));
+  assert.equal(carrierPendingInAccount(root,'["shared","88"]'),false);
+  fs.rmSync(dir,{recursive:true,force:true});
 });
 
 test('飞书通知只带本批次的汇总，签名和发送失败可在本地验证', async () => {

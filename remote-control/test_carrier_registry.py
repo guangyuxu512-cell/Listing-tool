@@ -1,6 +1,7 @@
 import concurrent.futures
 import tempfile
 import unittest
+from cryptography.fernet import Fernet
 from pathlib import Path
 
 from carrier_registry import CarrierRegistry, RESERVATION_SECONDS
@@ -15,7 +16,7 @@ CARRIER='d'*64
 class CarrierRegistryTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.now=10000
-        self.store=Store(Path(self.tmp.name)/'listing.sqlite3',now=lambda:self.now)
+        self.store=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=Fernet.generate_key(),now=lambda:self.now)
         self.registry=CarrierRegistry(self.store,ApiError)
         self.a=self.worker('一',PROFILE_A);self.b=self.worker('二',PROFILE_B)
 

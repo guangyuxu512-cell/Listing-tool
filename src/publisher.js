@@ -32,9 +32,9 @@ const wait=(ms,signal)=>new Promise((resolve,reject)=>{
 
 
 export class PublisherRunner {
-  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks}){
+  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks,lastAttemptByShop=new Map()}){
     Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,onJournal,onAccountFatal,acquireCarrier,tryAcquireCarrier,fetcher,sleep,now,inspect,sharedChecks});
-    this.stopRequested=false;this.lastAttemptAt=null;this.job=null;
+    this.stopRequested=false;this.lastAttemptAt=null;this.lastAttemptByShop=lastAttemptByShop;this.job=null;
     this.mediaCache=mediaCache();
     this.metadataCache=new BatchCache({now});
     this.stopSignal=new AbortController();
@@ -201,13 +201,15 @@ export class PublisherRunner {
         }
       }
       if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);continue;}
-      const remaining=this.lastAttemptAt===null?0:15000-(this.now()-this.lastAttemptAt);
+      const shopAttempt=this.lastAttemptByShop.get(String(target.shop.id));
+      const lastAttempt=Math.max(this.lastAttemptAt??-Infinity,shopAttempt??-Infinity);
+      const remaining=lastAttempt===-Infinity?0:15000-(this.now()-lastAttempt);
       if(remaining>0){
         try{await this.sleep(remaining,this.stopSignal.signal);}
         catch(error){if(this.stopRequested||error?.code==='STOPPED')break;throw error;}
       }
       if(this.stopRequested)break;
-      this.lastAttemptAt=this.now();
+      this.lastAttemptAt=this.now();this.lastAttemptByShop.set(String(target.shop.id),this.lastAttemptAt);
       record.status='preparing';record.attempted=true;this.save();
       const lease={};
       const prefetch=queuedPrefetch?.entry===entries[index]?queuedPrefetch.promise:null;

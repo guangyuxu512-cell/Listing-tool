@@ -6,6 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from cryptography.fernet import Fernet
 
 from server import ApiError, Store, make_handler
 
@@ -22,7 +23,8 @@ def result(status='success'):
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.now=10000
-        self.store=Store(Path(self.tmp.name)/'listing.sqlite3',now=lambda:self.now)
+        self.token_key=Fernet.generate_key()
+        self.store=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=self.token_key,now=lambda:self.now)
         self.created=self.store.create_worker({'name':'窗口一'})
         self.paired=self.store.pair({'pairCode':self.created['pairCode'],'profileId':PROFILE})
         self.ai=self.store.authenticate(self.created['aiToken'],'ai')
@@ -43,6 +45,22 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn(self.paired['workerToken'].encode(),data)
         self.assertNotIn(self.created['pairCode'].encode(),data)
 
+    def test_visible_token_remains_encrypted_and_survives_restart(self):
+        self.assertEqual(self.store.workers()[0]['aiToken'],self.created['aiToken'])
+        reopened=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=self.token_key)
+        self.assertEqual(reopened.workers()[0]['aiToken'],self.created['aiToken'])
+        with self.assertRaises(ValueError):Store(Path(self.tmp.name)/'listing.sqlite3',token_key=Fernet.generate_key())
+        self.assertEqual(self.store.authenticate(self.created['aiToken'],'ai')['id'],self.ai['id'])
+
+    def test_existing_visible_token_database_migrates_without_losing_tasks(self):
+        task,_=self.store.submit(self.ai,payload())
+        with self.store.connection() as db:db.execute('ALTER TABLE tasks DROP COLUMN stop_requested')
+        updated=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=self.token_key)
+        self.assertEqual(updated.workers()[0]['aiToken'],self.created['aiToken'])
+        saved=updated.get_task(self.ai['id'],task['taskId'])
+        self.assertEqual(saved['status'],'queued');self.assertFalse(saved['stopRequested'])
+        self.assertEqual(updated.authenticate(self.created['aiToken'],'ai')['id'],self.ai['id'])
+
     def test_idempotent_submit_and_transactional_single_claim(self):
         first,created=self.store.submit(self.ai,payload());self.assertTrue(created)
         same,created=self.store.submit(self.ai,payload());self.assertFalse(created);self.assertEqual(first['taskId'],same['taskId'])
@@ -53,6 +71,90 @@ class StoreTests(unittest.TestCase):
             claims=list(pool.map(lambda _:self.store.claim(self.worker,{'profileId':PROFILE}),range(2)))
         self.assertEqual(sum(bool(x['task']) for x in claims),1)
         self.assertEqual(sum(bool(x.get('blocked')) for x in claims),1)
+
+    def test_parallel_claims_different_stores_while_same_store_waits(self):
+        def for_shop(request,shop):
+            body=payload(request);body['targets'][0]['shopId']=shop;return body
+        first,_=self.store.submit(self.ai,for_shop('first-0001','123'))
+        same,_=self.store.submit(self.ai,for_shop('same-00001','123'))
+        other,_=self.store.submit(self.ai,for_shop('other-0001','456'))
+        mode={'profileId':PROFILE,'parallel':True}
+        a=self.store.claim(self.worker,mode)['task']
+        b=self.store.claim(self.worker,mode)['task']
+        self.assertEqual((a['taskId'],b['taskId']),(first['taskId'],other['taskId']))
+        self.assertIsNone(self.store.claim(self.worker,mode)['task'])
+        self.assertEqual(self.store.get_task(self.ai['id'],same['taskId'])['status'],'queued')
+        self.store.update(self.worker,first['taskId'],{'profileId':PROFILE,'lease':a['lease'],
+            'sequence':1,'status':'completed','results':[result()]})
+        self.assertEqual(self.store.claim(self.worker,mode)['task']['taskId'],same['taskId'])
+
+    def test_parallel_uncertain_shop_does_not_block_another_shop(self):
+        first,_=self.store.submit(self.ai,payload())
+        claimed=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
+        self.store.update(self.worker,first['taskId'],{'profileId':PROFILE,'lease':claimed['lease'],
+            'sequence':1,'status':'attention','results':[result('uncertain')]})
+        same,_=self.store.submit(self.ai,payload('same-00001'))
+        other=payload('other-0001');other['targets'][0]['shopId']='456'
+        other,_=self.store.submit(self.ai,other)
+        claim=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
+        self.assertEqual(claim['taskId'],other['taskId'])
+        self.assertEqual(self.store.get_task(self.ai['id'],same['taskId'])['status'],'queued')
+
+    def test_parallel_claim_respects_locally_running_store(self):
+        first,_=self.store.submit(self.ai,payload())
+        other=payload('other-0001');other['targets'][0]['shopId']='456'
+        other,_=self.store.submit(self.ai,other)
+        claim=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True,'busyShops':['123']})['task']
+        self.assertEqual(claim['taskId'],other['taskId'])
+        self.assertEqual(self.store.get_task(self.ai['id'],first['taskId'])['status'],'queued')
+
+    def test_other_browser_same_shop_waits_and_reads_shared_outcome(self):
+        other=self.store.create_worker({'name':'另一浏览器'})
+        paired=self.store.pair({'pairCode':other['pairCode'],'profileId':'b'*32})
+        other_ai=self.store.authenticate(other['aiToken'],'ai')
+        other_worker=self.store.authenticate(paired['workerToken'],'worker')
+        first,_=self.store.submit(self.ai,payload('global-first'))
+        same,_=self.store.submit(other_ai,payload('global-second'))
+        another=payload('global-third');another['targets'][0]['shopId']='456'
+        another,_=self.store.submit(other_ai,another)
+        a=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
+        b=self.store.claim(other_worker,{'profileId':'b'*32,'parallel':True})['task']
+        self.assertEqual((a['taskId'],b['taskId']),(first['taskId'],another['taskId']))
+        self.assertEqual(self.store.get_task(other_ai['id'],same['taskId'])['status'],'queued')
+        self.store.update(self.worker,first['taskId'],{'profileId':PROFILE,'lease':a['lease'],
+            'sequence':1,'status':'completed','results':[result()]})
+        shared=self.store.listing_history(other_worker,{'profileId':'b'*32,'shopId':'123','productIds':['manual:123456789']})
+        self.assertEqual(shared['items'],[{'productId':'manual:123456789','state':'success'}])
+        self.assertEqual(self.store.claim(other_worker,{'profileId':'b'*32,'parallel':True})['task']['taskId'],same['taskId'])
+
+    def test_outcome_migration_preserves_existing_successes(self):
+        task,_=self.store.submit(self.ai,payload())
+        lease=self.store.claim(self.worker,{'profileId':PROFILE})['task']['lease']
+        self.store.update(self.worker,task['taskId'],{'profileId':PROFILE,'lease':lease,
+            'sequence':1,'status':'completed','results':[result()]})
+        with self.store.connection() as db:db.execute('DROP TABLE listing_outcomes')
+        updated=Store(Path(self.tmp.name)/'listing.sqlite3',token_key=self.token_key)
+        shared=updated.listing_history(self.worker,{'profileId':PROFILE,'shopId':'123','productIds':['manual:123456789']})
+        self.assertEqual(shared['items'],[{'productId':'manual:123456789','state':'success'}])
+
+    def test_stop_is_scoped_to_one_task_and_preserves_uncertain_results(self):
+        first,_=self.store.submit(self.ai,payload())
+        other=payload('other-stop-1');other['targets'][0]['shopId']='456'
+        other,_=self.store.submit(self.ai,other)
+        a=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
+        b=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
+        stopped=self.store.request_stop(first['taskId'],self.ai['id'])
+        self.assertTrue(stopped['stopRequested'])
+        self.assertTrue(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':first['taskId'],'lease':a['lease']})['task']['stopRequested'])
+        self.assertFalse(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':other['taskId'],'lease':b['lease']})['task']['stopRequested'])
+        report={'profileId':PROFILE,'lease':a['lease'],'sequence':1,'status':'attention','results':[result('uncertain')]}
+        self.assertTrue(self.store.update(self.worker,first['taskId'],report)['requiresReview'])
+        self.assertEqual(self.store.get_task(self.ai['id'],other['taskId'])['status'],'running')
+        queued,_=self.store.submit(self.ai,payload('queued-stop1'))
+        self.assertEqual(self.store.request_stop(queued['taskId'],self.ai['id'])['status'],'cancelled')
+        other_worker=self.store.create_worker({'name':'其他窗口'})
+        other_ai=self.store.authenticate(other_worker['aiToken'],'ai')
+        with self.assertRaises(ApiError):self.store.request_stop(other['taskId'],other_ai['id'])
 
     def test_expired_lease_does_not_requeue_and_late_result_can_resolve(self):
         first,_=self.store.submit(self.ai,payload());second,_=self.store.submit(self.ai,payload('request-0002'))
@@ -113,7 +215,7 @@ class StoreTests(unittest.TestCase):
 
 class HttpTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name)/'http.sqlite3')
+        self.tmp=tempfile.TemporaryDirectory();self.store=Store(Path(self.tmp.name)/'http.sqlite3',token_key=Fernet.generate_key())
         self.secret='test-proxy-secret-'+'x'*32;self.origin='https://example.test'
         self.server=ThreadingHTTPServer(('127.0.0.1',0),make_handler(self.store,self.secret,self.origin))
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()

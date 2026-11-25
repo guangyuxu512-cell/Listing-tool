@@ -8,20 +8,26 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from cryptography.fernet import Fernet, InvalidToken
 from carrier_registry import create_tables
 from relay_contract import (ApiError, HEX_ID, GUID, PRODUCT_ID, LEASE_SECONDS, PAIR_SECONDS,
     token, digest, encoded, clean_string, redact, clean_progress, validate_job, clean_catalog, clean_results)
 
 
+VAULT_CHECK=b'listing-relay-vault-v1'
+
 class Store:
-    def __init__(self, filename, now=time.time):
+    def __init__(self, filename, *, token_key, now=time.time):
         self.filename, self.now = str(filename), now
+        try:self.vault=Fernet(token_key.encode('ascii') if isinstance(token_key,str) else token_key)
+        except (ValueError,TypeError,UnicodeError):raise ValueError('令牌加密密钥无效') from None
         Path(self.filename).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.execute('PRAGMA journal_mode=WAL')
+            had_outcomes=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='listing_outcomes'").fetchone())
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS workers(
-                  id TEXT PRIMARY KEY, name TEXT NOT NULL, ai_hash TEXT NOT NULL UNIQUE,
+                  id TEXT PRIMARY KEY, name TEXT NOT NULL, ai_hash TEXT NOT NULL UNIQUE, ai_cipher TEXT,
                   pair_hash TEXT, pair_until INTEGER, worker_hash TEXT UNIQUE, profile_id TEXT,
                   created_at INTEGER NOT NULL, last_seen INTEGER, catalog TEXT NOT NULL DEFAULT '{}',
                   enabled INTEGER NOT NULL DEFAULT 1);
@@ -33,8 +39,28 @@ class Store:
                   lease_hash TEXT, lease_until INTEGER, sequence INTEGER NOT NULL DEFAULT 0,
                   update_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                   UNIQUE(worker_id,request_id));
+                CREATE TABLE IF NOT EXISTS service_meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS listing_outcomes(
+                  shop_id TEXT NOT NULL, product_id TEXT NOT NULL, state TEXT NOT NULL,
+                  task_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                  PRIMARY KEY(shop_id,product_id));
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            if 'ai_cipher' not in {row['name'] for row in db.execute('PRAGMA table_info(workers)')}:
+                db.execute('ALTER TABLE workers ADD COLUMN ai_cipher TEXT')
+            if 'stop_requested' not in {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}:
+                db.execute('ALTER TABLE tasks ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0')
+            check=db.execute("SELECT value FROM service_meta WHERE name='vault_check'").fetchone()
+            if check is None:
+                db.execute("INSERT INTO service_meta(name,value) VALUES('vault_check',?)",(self.vault.encrypt(VAULT_CHECK).decode('ascii'),))
+            else:
+                try:valid=hmac.compare_digest(self.vault.decrypt(check['value'].encode('ascii')),VAULT_CHECK)
+                except (InvalidToken,UnicodeError,TypeError):valid=False
+                if not valid:raise ValueError('令牌加密密钥与数据库不匹配')
             create_tables(db)
+            if not had_outcomes:
+                for row in db.execute("SELECT id,results,updated_at FROM tasks WHERE status IN ('completed','attention') ORDER BY updated_at,rowid"):
+                    self._record_outcomes(db,row['id'],json.loads(row['results']),row['updated_at'])
 
     @contextmanager
     def connection(self):
@@ -58,7 +84,7 @@ class Store:
         return {'taskId':row['id'],'requestId':row['request_id'],'status':row['status'],
                 'saleType':payload['saleType'],'targets':payload['targets'],'allowRepeat':payload['allowRepeat'],
                 'progress':json.loads(row['progress']),'results':json.loads(row['results']),
-                'message':row['message'],'requiresReview':bool(row['hold']),
+                'message':row['message'],'requiresReview':bool(row['hold']),'stopRequested':bool(row['stop_requested']),
                 'createdAt':row['created_at'],'updatedAt':row['updated_at']}
 
     def create_worker(self, body):
@@ -68,8 +94,9 @@ class Store:
         if not name: raise ApiError(400,'请填写窗口名称')
         worker_id=uuid.uuid4().hex; ai=token('ai'); pair=token('pair'); now=int(self.now())
         with self.connection() as db:
-            db.execute('INSERT INTO workers(id,name,ai_hash,pair_hash,pair_until,created_at) VALUES (?,?,?,?,?,?)',
-                       (worker_id,name,digest(ai),digest(pair),now+PAIR_SECONDS,now))
+            cipher=self.vault.encrypt(ai.encode('ascii')).decode('ascii')
+            db.execute('INSERT INTO workers(id,name,ai_hash,ai_cipher,pair_hash,pair_until,created_at) VALUES (?,?,?,?,?,?,?)',
+                       (worker_id,name,digest(ai),cipher,digest(pair),now+PAIR_SECONDS,now))
         return {'workerId':worker_id,'name':name,'aiToken':ai,'pairCode':pair,'pairExpiresAt':now+PAIR_SECONDS}
 
     def rotate(self, worker_id, kind):
@@ -83,10 +110,12 @@ class Store:
                 busy=db.execute("SELECT 1 FROM tasks WHERE worker_id=? AND (status IN ('queued','running') OR hold=1)",(worker_id,)).fetchone()
                 if busy: raise ApiError(409,'窗口有等待、执行中或待核对任务')
                 ai=token('ai')
-                db.execute('UPDATE workers SET ai_hash=?,pair_hash=?,pair_until=?,worker_hash=NULL,profile_id=NULL,last_seen=NULL WHERE id=?',
-                           (digest(ai),digest(value),now+PAIR_SECONDS,worker_id))
+                cipher=self.vault.encrypt(ai.encode('ascii')).decode('ascii')
+                db.execute('UPDATE workers SET ai_hash=?,ai_cipher=?,pair_hash=?,pair_until=?,worker_hash=NULL,profile_id=NULL,last_seen=NULL WHERE id=?',
+                           (digest(ai),cipher,digest(value),now+PAIR_SECONDS,worker_id))
                 return {'workerId':worker_id,'aiToken':ai,'pairCode':value,'pairExpiresAt':now+PAIR_SECONDS}
-            db.execute('UPDATE workers SET ai_hash=? WHERE id=?',(digest(value),worker_id))
+            cipher=self.vault.encrypt(value.encode('ascii')).decode('ascii')
+            db.execute('UPDATE workers SET ai_hash=?,ai_cipher=? WHERE id=?',(digest(value),cipher,worker_id))
             return {'workerId':worker_id,'aiToken':value}
 
     def pair(self, body):
@@ -118,9 +147,17 @@ class Store:
         with self.connection() as db:
             self._expire(db,now)
             rows=db.execute('SELECT * FROM workers WHERE enabled=1 ORDER BY created_at,id').fetchall()
-            return [{'workerId':r['id'],'name':r['name'],'paired':bool(r['worker_hash']),
-                     'online':bool(r['last_seen'] and now-r['last_seen']<90),'lastSeen':r['last_seen'],
-                     'catalog':json.loads(r['catalog'])} for r in rows]
+            workers=[]
+            for row in rows:
+                ai=None
+                if row['ai_cipher']:
+                    try:ai=self.vault.decrypt(row['ai_cipher'].encode('ascii')).decode('ascii')
+                    except (InvalidToken,UnicodeError,TypeError):raise ApiError(500,'Token 读取失败，请检查服务器密钥') from None
+                    if not hmac.compare_digest(digest(ai),row['ai_hash']):raise ApiError(500,'Token 校验失败')
+                workers.append({'workerId':row['id'],'name':row['name'],'paired':bool(row['worker_hash']),
+                     'online':bool(row['last_seen'] and now-row['last_seen']<90),'lastSeen':row['last_seen'],
+                     'catalog':json.loads(row['catalog']),'aiToken':ai})
+            return workers
 
     def submit(self, worker, body):
         request_id,payload=validate_job(body); serial=encoded(payload); fingerprint=digest(serial); now=int(self.now())
@@ -194,20 +231,55 @@ class Store:
         return {'ok':True}
 
     def claim(self,worker,body):
-        if not isinstance(body,dict) or set(body)!={'profileId'}: raise ApiError(400,'领取信息无效')
+        if not isinstance(body,dict) or set(body)-{'profileId','parallel','busyShops'} or 'profileId' not in body:
+            raise ApiError(400,'领取信息无效')
+        parallel=body.get('parallel',False)
+        busy_shops=body.get('busyShops',[])
+        if type(parallel) is not bool or not isinstance(busy_shops,list) or len(busy_shops)>100 or \
+           any(not isinstance(shop,str) or not shop.isdigit() or len(shop)>32 for shop in busy_shops):
+            raise ApiError(400,'领取信息无效')
+        if not parallel and busy_shops: raise ApiError(400,'领取信息无效')
         now=int(self.now()); lease=token('lease')
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE');self._expire(db,now);self._check_worker(db,worker,body['profileId'])
             db.execute('UPDATE workers SET last_seen=? WHERE id=?',(now,worker['id']))
-            busy=db.execute("SELECT * FROM tasks WHERE worker_id=? AND (status='running' OR hold=1) ORDER BY created_at LIMIT 1",(worker['id'],)).fetchone()
-            if busy: return {'task':None,'blocked':self.task_view(busy)}
-            row=db.execute("SELECT * FROM tasks WHERE worker_id=? AND status='queued' ORDER BY created_at,rowid LIMIT 1",(worker['id'],)).fetchone()
+            running=db.execute("SELECT * FROM tasks WHERE worker_id=? AND (status='running' OR hold=1) ORDER BY created_at,rowid",(worker['id'],)).fetchall()
+            if running and not parallel: return {'task':None,'blocked':self.task_view(running[0])}
+            if parallel:
+                occupied=set(busy_shops)
+                for active in running:
+                    occupied.update(str(target['shopId']) for target in json.loads(active['payload'])['targets'])
+                global_occupied=set(occupied)
+                for active in db.execute("SELECT payload FROM tasks WHERE worker_id<>? AND (status='running' OR hold=1)",(worker['id'],)):
+                    global_occupied.update(str(target['shopId']) for target in json.loads(active['payload'])['targets'])
+                queued=db.execute("SELECT * FROM tasks WHERE worker_id=? AND status='queued' ORDER BY created_at,rowid",(worker['id'],))
+                row=None
+                for candidate in queued:
+                    shops={str(target['shopId']) for target in json.loads(candidate['payload'])['targets']}
+                    # A larger legacy batch may still run by itself; its own
+                    # worker already limits the number of stores in flight.
+                    fits=len(occupied | shops)<=50 or (not occupied and len(shops)>50)
+                    if shops.isdisjoint(global_occupied) and fits:
+                        row=candidate;break
+            else:
+                row=db.execute("SELECT * FROM tasks WHERE worker_id=? AND status='queued' ORDER BY created_at,rowid LIMIT 1",(worker['id'],)).fetchone()
             if not row: return {'task':None}
             db.execute("UPDATE tasks SET status='running',lease_hash=?,lease_until=?,updated_at=? WHERE id=?",
                        (digest(lease),now+LEASE_SECONDS,now,row['id']))
             return {'task':{'taskId':row['id'],'payload':json.loads(row['payload']),'lease':lease,'sequence':0}}
 
     _results = staticmethod(clean_results)
+
+    @staticmethod
+    def _record_outcomes(db,task_id,results,now):
+        for item in results:
+            shop,product,state=item['shopId'],item['productId'],item['status']
+            if state in ('success','uncertain'):
+                db.execute('''INSERT INTO listing_outcomes(shop_id,product_id,state,task_id,updated_at) VALUES (?,?,?,?,?)
+                  ON CONFLICT(shop_id,product_id) DO UPDATE SET state=excluded.state,task_id=excluded.task_id,updated_at=excluded.updated_at''',
+                  (shop,product,state,task_id,now))
+            elif state=='failed':
+                db.execute("DELETE FROM listing_outcomes WHERE shop_id=? AND product_id=? AND state='uncertain' AND task_id=?",(shop,product,task_id))
 
     def update(self,worker,task_id,body):
         if not HEX_ID.fullmatch(task_id) or not isinstance(body,dict) or set(body)-{
@@ -245,7 +317,23 @@ class Store:
             reason=row['message'] if effective=='attention' and status=='running' else message
             db.execute('UPDATE tasks SET status=?,progress=?,results=?,message=?,hold=?,sequence=?,update_hash=?,lease_until=?,updated_at=? WHERE id=?',
                        (effective,encoded(progress),encoded(results),reason,hold,seq,update_hash,now+LEASE_SECONDS,now,task_id))
+            if status in ('completed','attention'):
+                self._record_outcomes(db,task_id,results,now)
             return self.task_view(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
+
+    def listing_history(self,worker,body):
+        if not isinstance(body,dict) or set(body)!={'profileId','shopId','productIds'}:
+            raise ApiError(400,'上架记录查询格式无效')
+        shop,products=body['shopId'],body['productIds']
+        if not isinstance(shop,str) or not re.fullmatch(r'\d{1,32}',shop) or not isinstance(products,list) or \
+           not 1<=len(products)<=1000 or any(not isinstance(item,str) or not PRODUCT_ID.fullmatch(item) for item in products):
+            raise ApiError(400,'上架记录查询格式无效')
+        with self.connection() as db:
+            self._check_worker(db,worker,body['profileId'])
+            placeholders=','.join('?' for _ in products)
+            rows=db.execute(f'SELECT product_id,state FROM listing_outcomes WHERE shop_id=? AND product_id IN ({placeholders})',
+                            [shop,*products]).fetchall()
+            return {'items':[{'productId':row['product_id'],'state':row['state']} for row in rows]}
 
     def acknowledge(self,task_id):
         if not HEX_ID.fullmatch(task_id): raise ApiError(404,'任务不存在')
@@ -264,4 +352,17 @@ class Store:
             if not row or (worker_id and row['worker_id']!=worker_id): raise ApiError(404,'任务不存在')
             if row['status']!='queued': raise ApiError(409,'任务已领取，不能取消排队')
             db.execute("UPDATE tasks SET status='cancelled',message='已取消',updated_at=? WHERE id=?",(int(self.now()),task_id))
+            return self.task_view(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
+
+    def request_stop(self,task_id,worker_id=None):
+        if not HEX_ID.fullmatch(task_id): raise ApiError(404,'任务不存在')
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+            if not row or (worker_id and row['worker_id']!=worker_id): raise ApiError(404,'任务不存在')
+            if row['status']=='queued':
+                db.execute("UPDATE tasks SET status='cancelled',message='已取消',updated_at=? WHERE id=?",(int(self.now()),task_id))
+            elif row['status']=='running' or (row['status']=='attention' and row['hold']):
+                db.execute('UPDATE tasks SET stop_requested=1,updated_at=? WHERE id=?',(int(self.now()),task_id))
+            else: raise ApiError(409,'任务已经结束')
             return self.task_view(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())

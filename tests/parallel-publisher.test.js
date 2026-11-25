@@ -40,19 +40,17 @@ test('协调器隔离 20 个模拟执行器的资料和结果，共享平台请�
   assert.equal(JSON.parse(fs.readFileSync(path.join(directory,'publisher-job.json'),'utf8')).workerShops.length,20);
 });
 
-test('店铺执行器启动失败时停止其他店铺并保留未提交任务',async t=>{
+test('店铺执行器启动失败时仅该店等待，其他店继续',async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-start-failure-'));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   let stopped=0,started=0;
   const runner=new ParallelStoreRunner({directory,retryLimit:0,workerFactory:({directory:workerDirectory})=>{
     if(path.basename(workerDirectory)==='2')throw new Error('执行器启动失败');
-    let finish;
-    return {run:()=>{started++;return new Promise(resolve=>{finish=resolve;});},
-      stop:()=>{stopped++;finish?.({status:'stopped',tasks:[]});}};
+    return {run:()=>{started++;return Promise.resolve({status:'finished',tasks:[]});},stop:()=>{stopped++;}};
   }});
   const result=await runner.run({auth:{accountKey:'a'.repeat(64)},prepared:prepared(3)});
   assert.equal(result.stopReason.kind,'worker');
-  assert.equal(started,1);assert.equal(stopped,1);
+  assert.equal(started,2);assert.equal(stopped,0);
   const job=JSON.parse(fs.readFileSync(path.join(directory,'publisher-job.json'),'utf8'));
   assert.equal(job.status,'stopped');assert.ok(job.tasks.every(task=>task.status==='queued'));
 });
@@ -68,6 +66,24 @@ test('一家店进程中断不会把结果算到其他店，已提交的商品�
   assert.deepEqual(job.tasks.map(row=>row.status),['success','uncertain','success'],JSON.stringify(job.tasks));
   assert.equal(job.tasks[1].carrier.spu,'spu-2');
   assert.equal(job.tasks[0].result.productId,'posted-1');assert.equal(job.tasks[2].result.productId,'posted-3');
+});
+
+test('单店网络失败不停止其他店，未提交商品保留重试',async t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-isolated-network-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  let stopped=0;
+  const runner=new ParallelStoreRunner({directory,retryLimit:0,workerFactory:({directory:folder})=>({
+    stop:()=>{stopped++;},run:async input=>{
+      const target=input.prepared.plan[0],shop=target.shop.id,record={shopId:shop,shopName:target.shop.name,
+        groupId:target.groupId,productId:target.productIds[0],status:shop==='1'?'queued':'success'};
+      const job={accountKey:input.auth.accountKey,parentJobId:input.prepared.parentJobId,
+        status:shop==='1'?'stopped':'finished',tasks:[record],
+        ...(shop==='1'?{stopReason:{kind:'network',code:'VENDOR_NETWORK',message:'网络连接中断'}}:{})};
+      fs.writeFileSync(path.join(folder,'publisher-job.json'),JSON.stringify(job));return job;
+    }} )});
+  const job=await runner.run({auth:{accountKey:'a'.repeat(64)},prepared:prepared(2)});
+  assert.deepEqual(job.tasks.map(row=>row.status),['queued','success']);
+  assert.equal(job.stopReason.kind,'network');assert.equal(stopped,0);
 });
 
 test('平台限频时停止其他店，但已发送的请求仍保留待确认',async t=>{
