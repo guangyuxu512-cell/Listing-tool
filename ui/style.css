@@ -11,6 +11,7 @@ summary{cursor:pointer;font-weight:600;user-select:none}.settings summary span{f
 .connections{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:14px}.connections section{min-width:0}.connections h2{margin-bottom:10px}
 h2{font-size:16px;margin:0}.subtle{font-weight:400;font-size:12px;color:#91a2bd}.line{display:flex;gap:8px;align-items:center}.line input,.line select{min-width:0;flex:1}
 .api{margin-top:10px}.api summary{font-size:12px;color:#7990ad}.api .line{margin-top:8px}
+.concurrency .line{max-width:430px}.concurrency label{white-space:nowrap}.concurrency input{max-width:90px}
 input,select,button{height:40px;border:1px solid #d6e0ee;border-radius:8px;font:inherit;color:#2b4268;background:#fff;padding:0 11px}
 select{width:100%}input:focus,select:focus{outline:2px solid #d7e5ff;border-color:#7d9df3}
 button{white-space:nowrap;cursor:pointer;color:#36547e}button:hover:not(:disabled){border-color:#7797ec;background:#f5f8ff}

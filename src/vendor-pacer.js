@@ -5,6 +5,7 @@ export const VENDOR_REQUEST_GAP_MS=250;
 export const VENDOR_REQUEST_CONCURRENCY=4;
 export const VENDOR_COOLDOWN_MS=60000;
 export const VENDOR_READ_RETRIES=2;
+export const validVendorConcurrency=value=>Number.isInteger(value)&&value>=1&&value<=20;
 
 // Only endpoints which query data may be replayed after an explicit rate
 // limit. Publication, product updates, and image mutations are never replayed.
@@ -56,7 +57,7 @@ function withSignal(promise,signal){
 
 export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),
   minGap=VENDOR_REQUEST_GAP_MS,concurrency=VENDOR_REQUEST_CONCURRENCY,lastStartedAt=null,onLimited=()=>{}}={}) {
-  if(!Number.isInteger(concurrency)||concurrency<1||concurrency>20||!Number.isFinite(minGap)||minGap<0)
+  if(!validVendorConcurrency(concurrency)||!Number.isFinite(minGap)||minGap<0)
     throw new Error('聚水潭请求并发设置无效');
   const queue=new PQueue({concurrency});
   let startTail=Promise.resolve(),last=Number.isFinite(lastStartedAt)?lastStartedAt:null,blockedUntil=0;
@@ -144,5 +145,9 @@ export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>s
     wrapped.deferNetworkTimeout=true;
     return wrapped;
   }
-  return {wrap,blockFor,lastStartedAt:()=>last};
+  const setConcurrency=value=>{
+    if(!validVendorConcurrency(value))throw new Error('聚水潭请求并发数须为 1 至 20 的整数');
+    queue.concurrency=value;
+  };
+  return {wrap,blockFor,setConcurrency,concurrency:()=>queue.concurrency,lastStartedAt:()=>last};
 }
