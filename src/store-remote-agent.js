@@ -80,7 +80,7 @@ export class StoreRemoteAgent extends RemoteAgent {
       const state=await this.state();if(!state)return;
       const active=this.activeMap(state.remote);
       await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
-      await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{
+      const syncing=await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{
         if(this.executions.has(taskId)&&this.now()-(this.heartbeats.get(taskId)||0)<10000)return;
         const lease=this.store.decrypt(item.lease);
         const hb=await state.client.heartbeat(state.token,{profileId:state.remote.profileId,taskId,lease});
@@ -94,6 +94,7 @@ export class StoreRemoteAgent extends RemoteAgent {
         }
         this.requestStop(taskId,hb?.task);
       }));
+      const syncFailed=syncing.some(result=>result.status==='rejected');
       if(!this.canClaim()||this.catalogInFlight)return;
       if(!await this.isReady()){this.status='比特窗口未打开';return;}
       const claimed=await state.client.claim(state.token,state.remote.profileId,
@@ -112,7 +113,7 @@ export class StoreRemoteAgent extends RemoteAgent {
           }
         });
         if(!saved)throw new Error('浏览器配置已变化');
-        this.beginTask(task);return;
+        this.beginTask(task);if(syncFailed)this.status='结果待同步';return;
       }
       if(this.catalog&&this.executions.size===0&&!this.busy()&&this.now()-this.lastCatalog>=this.catalogMs){
         this.lastCatalog=this.now();
@@ -123,7 +124,7 @@ export class StoreRemoteAgent extends RemoteAgent {
           return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog:value});
         }).catch(()=>{this.lastCatalog=this.now()-this.catalogMs+60000;}).finally(()=>{this.catalogInFlight=null;});
       }
-      this.status=this.executions.size?'远程任务执行中':'已连接';
+      this.status=syncFailed?'结果待同步':this.executions.size?'远程任务执行中':'已连接';
     }catch{this.status='远程接口未连接';}
     finally{this.ticking=false;}
   }

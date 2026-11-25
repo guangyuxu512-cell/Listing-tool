@@ -62,3 +62,18 @@ test('远程停止只传给对应店铺任务，另一店继续',async()=>{
   await Promise.all([...f.agent.executions.values()]);
   assert.equal(f.states.get(ids[0]).status,'attention');assert.equal(f.states.get(ids[1]).status,'completed');
 });
+
+test('结果暂时回传失败时保持待同步提示，恢复后只补传结果',async()=>{
+  const f=fixture();f.agent.busy=()=>false;
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.states.get(ids[1]).status='completed';await f.agent.tick();await settle();
+  const client=f.agent.clientFactory(),send=client.update;let failing=true;
+  client.update=async(...args)=>{if(failing)throw new Error('临时断线');return send(...args);};
+  f.releases.get(ids[0])({status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'success'}]});
+  await f.agent.executions.get(ids[0]);assert.equal(f.agent.status,'结果待同步');
+  await f.agent.tick();assert.equal(f.agent.status,'结果待同步');
+  assert.equal(f.states.get(ids[0]).status,'running');
+  failing=false;await f.agent.tick();
+  assert.equal(f.states.get(ids[0]).status,'completed');assert.equal(f.agent.status,'已连接');
+  assert.equal(f.updates.filter(row=>row.id===ids[0]&&row.status==='completed').length,1);
+});

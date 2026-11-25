@@ -25,10 +25,10 @@ test('AI 分两轮派发 20 店和 50 店，结果独立且单店待确认不挡
   const credentials=await admin.json(),client=new RemoteClient(base,{allowLoopbackHttp:true});
   const store={data:{vendor:{profileId:profile,secret:'enc:'+JSON.stringify({token:jwt})}},
     encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
-  const releases=new Map(),executed=new Map();let failSyncId='',syncFailed=false;
+  const releases=new Map(),executed=new Map();let failSyncId='',syncFailures=0;
   const sendUpdate=client.update.bind(client);
   client.update=async(token,id,body)=>{
-    if(id===failSyncId&&body.status==='completed'&&!syncFailed){syncFailed=true;throw new Error('模拟回传断线');}
+    if(id===failSyncId&&body.status==='completed'&&syncFailures<3){syncFailures++;throw new Error('模拟回传断线');}
     return sendUpdate(token,id,body);
   };
   const agent=new StoreRemoteAgent({store,clientFactory:()=>client,
@@ -60,18 +60,22 @@ test('AI 分两轮派发 20 店和 50 店，结果独立且单店待确认不挡
   failSyncId=tasks[1].taskId;
   for(let i=0;i<10;i++)releases.get(String(10000000+i))(i===3?'failed':i===4?'uncertain':'success');
   await Promise.allSettled(tasks.slice(0,10).map(row=>agent.executions.get(row.taskId)).filter(Boolean));
-  assert.equal(syncFailed,true);assert.equal(store.data.remote.activeTasks[failSyncId].final.status,'completed');
+  assert.equal(syncFailures,1);assert.equal(store.data.remote.activeTasks[failSyncId].final.status,'completed');
   assert.equal(executed.get('10000001'),1);
   await agent.tick();await settle();
-  assert.equal((await get(tasks[1].taskId)).status,'completed');
+  assert.equal((await get(tasks[1].taskId)).status,'running');
   assert.equal((await get(extra.taskId)).status,'running');
   assert.equal((await get(same.taskId)).status,'queued');
   for(let i=10;i<50;i++)releases.get(String(10000000+i))('success');
   releases.get('10000050')('success');
   await Promise.allSettled([...agent.executions.values()]);
-  for(let attempt=0;attempt<5&&Object.keys(store.data.remote.activeTasks||{}).length;attempt++){
+  // The real agent retries on a timer. Give transient connection failures a
+  // bounded opportunity to recover instead of assuming immediate delivery.
+  for(let attempt=0;attempt<40&&Object.keys(store.data.remote.activeTasks||{}).length;attempt++){
     await agent.tick();await settle();
+    await new Promise(resolve=>setTimeout(resolve,100));
   }
+  assert.equal(syncFailures,3);
   for(let i=0;i<50;i++){
     const result=await get(tasks[i].taskId),shop=String(10000000+i);
     assert.equal(result.status,i===3||i===4?'attention':'completed',`店铺 ${shop}`);

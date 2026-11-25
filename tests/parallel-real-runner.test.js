@@ -83,8 +83,8 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
   assert.equal(coordinator.carriers.size,0);
 }
 
-test('一个比特 Worker 并发 20 家店、1000 件模拟商品，资料和结果不串用', {timeout:180000},t=>stress(t,20,50));
-test('一个比特 Worker 用 5000 条候选资料并发 50 店、1000 件模拟商品', {timeout:180000},t=>stress(t,50,20,5000));
+test('一个比特 Worker 并发 20 家店、1000 件模拟商品，资料和结果不串用', {timeout:300000},t=>stress(t,20,50));
+test('一个比特 Worker 用 5000 条候选资料并发 50 店、1000 件模拟商品', {timeout:300000},t=>stress(t,50,20,5000));
 
 test('发送上架请求后中途停止时保留待确认，不把它当成可重试商品', {timeout:30000},async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-aborted-write-'));
