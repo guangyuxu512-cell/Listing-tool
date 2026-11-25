@@ -1,13 +1,15 @@
 import {checkProduct} from './preflight.js';
 import {mergePlatformAttributes} from './source-data.js';
 import {prepareProductImages} from './product-images.js';
-import {BATCH_METADATA_TTL_MS} from './batch-cache.js';
 
 // Reads and checks a single version of one product for one target store.
 // No platform submission or product-library mutation belongs in this module.
 export async function readCloudProduct({cloud,report,signal,now=Date.now}) {
   const options={signal};
-  const [detail,snapshot]=await Promise.all([cloud.detail(report.id,options),cloud.edit(report.id,options)]);
+  // Capture the version before reading detail. The version is read again just
+  // before publication, so a change during either read invalidates the cache.
+  const snapshot=await cloud.edit(report.id,options);
+  const detail=await cloud.detail(report.id,options);
   return {detail,snapshot,loadedAt:now()};
 }
 
@@ -15,7 +17,7 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   target,report,record,prefetch}) {
   const read=current=>readCloudProduct({cloud,report:current,signal,now});
   let data=prefetch?await prefetch:null;
-  if(data && now()-data.loadedAt>=0 && now()-data.loadedAt<BATCH_METADATA_TTL_MS){
+  if(data){
     const current=await cloud.edit(report.id,{signal});
     data=!data.snapshot?.version||current?.version!==data.snapshot.version?null:{...data,snapshot:current};
   } else data=await read(report);
@@ -24,6 +26,7 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   if(!report.version || snapshot.version!==report.version){
     const latest=await inspect({cloud,auth,shopId:target.shop.id,groupId:target.groupId,
       productId:report.id,vendor:api,fetcher,expectedVersion:snapshot.version});
+    if(String(latest?.id||'')!==String(report.id))throw new Error('商品检查结果与任务商品不一致');
     if(!latest?.version||!Array.isArray(latest.issues))throw new Error('商品已更改，重新检查未取得完整结果');
     record.productVersion=latest.version;record.issueDetails=latest.issueDetails||[];record.title=latest.title||record.title;
     await onCheck({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[latest]});
@@ -35,6 +38,7 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
     detail=data.detail;snapshot=confirm;report=latest;
   }
   detail=prepareProductImages(mergePlatformAttributes(detail,report.supplierAttributes||[]));
+  if(String(detail?.product?.product_id||'')!==String(report.id))throw new Error('商品资料与任务商品不一致');
   if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
   const baseCheck=checkProduct(detail,snapshot,target.groupId);
   if(baseCheck.issues.length)throw new Error(baseCheck.issues.join('；'));

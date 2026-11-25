@@ -16,6 +16,7 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 工作区 | `src/workspace.js` | 绑定比特窗口，协调连接、检查和任务生命周期；不自行实现 SKU 转换或提交数据校验。 |
 | 选品 | `src/listing-selection.js`、`src/sampling.js`、`src/pending.js` | 验证店铺及分组，排除已成功和待确认商品，按店铺抽样。 |
 | 检查 | `src/listing-inspector.js`、`src/listing-checks.js`、`src/preflight.js`、`src/check-cache.js`、`src/shared-product-checks.js` | 商品资料版本不变时跨店及跨电脑复用已通过的记录；旧通过记录可结合商品库快照重建，单个账号 Worker 中同商品并发检查只执行一次。店铺提交和尺码模板仍分别绑定各自店铺。 |
+| 商品库批量预读 | `src/product-batch-cache.js`、`src/product-snapshot.js` | 选品完成后后台读取本次选中的商品；同一账号的店铺共享商品快照，读取并发受控。使用前复核商品版本，变更则重新读取；每店结束或停止后释放其引用。 |
 | 平台与商品库 | `src/vendor-api.js`、`src/vendor-transport.js`、`src/vendor.js`、`src/cloud.js`、`src/shops.js` | 封装服务请求、会话和响应；聚水潭限速、验证通过已有传输层处理。 |
 | 资料准备 | `src/carrier-catalog.js`、`src/carrier-preparation.js`、`src/carrier-selection.js` | 分账号后台收集、缓存和抽取资料标识；写入前重新确认资料和店铺。缓存不包含 Cookie、Token、商品图片或完整商品包。 |
 | 任务执行 | `src/publisher-process.js`、`src/publisher-child.js`、`src/account-supervisor.js`、`src/parallel-store-runner.js`、`src/publisher.js` | 每个比特窗口一个账号 Worker，支持中途增加独立任务，最多 50 家店同时处理；各任务有独立状态、日志和停止控制，共享该账号的平台传输与限速。 |

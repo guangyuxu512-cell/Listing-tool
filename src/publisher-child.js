@@ -9,6 +9,7 @@ import {applySaleType} from './sale-mode.js';
 import {createVendorPacer} from './vendor-pacer.js';
 import {ParallelStoreRunner} from './parallel-store-runner.js';
 import {ConversionQueue} from './conversion-queue.js';
+import {ProductBatchCache} from './product-batch-cache.js';
 import {SharedProductChecks} from './shared-product-checks.js';
 import {reconcileUncertain} from './task-outcome.js';
 import {sameAccount} from './pending.js';
@@ -84,6 +85,7 @@ async function start(input){
   if(stopped)throw stoppedError();
   const conversionQueue=new ConversionQueue(4),storeSlots=new StoreSlots(50);
   const sharedChecks=new SharedProductChecks(),lastAttemptByShop=new Map();
+  const productCache=new ProductBatchCache({cloud});
   const makeManager=(jobKey,jobInput)=>{
     let manager;
     const workerFactory=options=>{
@@ -100,7 +102,7 @@ async function start(input){
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
       onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>{
         if(isSharedAccountStop(error))manager.stopOthers(adapter,error);
-      },sharedChecks,lastAttemptByShop});
+      },sharedChecks,lastAttemptByShop,productCache});
     adapter={run:value=>storeRunner.run(value.prepared),stop:reason=>storeRunner.stop(reason)};
     return adapter;
     };

@@ -10,7 +10,7 @@ const text=value=>String(value??'').trim();
 // Owns the platform write boundary: snapshot, update, verify and submit once.
 // A response that cannot be confirmed stays uncertain and is never replayed.
 export async function submitListing({api,directory,target,record,carrier,lease,sourceBase,payload,category,brand,
-  save,isStopped,onWatching,now,sleep,onProgress}){
+  save,isStopped,now,sleep,onProgress}){
   const backupDir=path.join(directory,'backups');fs.mkdirSync(backupDir,{recursive:true});
   fs.writeFileSync(path.join(backupDir,randomUUID()+'.json'),JSON.stringify({carrier,source:clone(sourceBase)},null,2),
     {encoding:'utf8',mode:0o600,flag:'wx'});
@@ -35,6 +35,5 @@ export async function submitListing({api,directory,target,record,carrier,lease,s
   const response=await api.submit(payload),progressId=text(response?.progressId);
   if(!progressId)throw uncertainResult('上架请求已提交，但未返回进度编号，请检查店铺');
   record.status='watching';record.progressId=progressId;save();
-  onWatching?.();
   return waitForListingResult({api,progressId,shopId:target.shop.id,now,sleep,onProgress});
 }

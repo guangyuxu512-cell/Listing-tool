@@ -90,6 +90,19 @@ test('商品修改后不复用旧记录，重新检查最新版本',async()=>{
   const result=await service.check(target,ids[0]);
   assert.equal(checks,1);assert.equal(result.version,changed);assert.notEqual(result.reusedCheck,true);
 });
+
+test('批量缓存期间商品被修复，旧缺项不会让商品被错误跳过',async()=>{
+  const changed='c'.repeat(64);let checks=0;
+  const old={detail:{product:{product_id:ids[0],group_id:group}},snapshot:{version}};
+  const service=new ListingInspector({cloud:{...cloud,edit:async()=>({version:changed})},
+    auth:{accountKey},vendor:{},history:async()=>[],productSnapshot:async()=>old,
+    inspect:async({cloud:reader,productId})=>{
+      checks++;const snapshot=await reader.edit(productId);
+      return {...report(productId),version:snapshot.version,issues:snapshot.version===version?['旧缺项']:[]};
+    }});
+  const result=await service.check(target,ids[0]);
+  assert.equal(checks,2);assert.equal(result.version,changed);assert.deepEqual(result.issues,[]);
+});
 test('商品库历史不可用时实时检查，但不能把不完整结果作为可复用缓存',async()=>{
   const written=[];const service=new ListingInspector({cloud,auth:{accountKey},vendor:{},fetcher:async()=>{},
     history:async()=>{throw new Error('network');},inspect:async({productId})=>report(productId),onCheck:item=>written.push(item)});
