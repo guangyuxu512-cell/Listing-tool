@@ -18,6 +18,7 @@ function showCarrierStatus(state){
 }
 function applyConfig(c){
   config=c;$('cloudBase').value=c.cloudBase;$('bitPort').value=c.bitPort;
+  $('vendorConcurrency').value=c.vendorConcurrency??4;
   $('cloudToken').value='';$('cloudToken').placeholder=c.hasCloudToken?'已保存':'商品库 Token';
   $('bitKey').value='';$('bitKey').placeholder=c.hasBitKey?'已保存':'API 密钥（可选）';
   $('vendorStatus').textContent=c.hasVendor?c.profileName+' · 已保存':'';
@@ -132,7 +133,7 @@ function drawShops(){
 function setBusy(value){
   busy=value;
   document.querySelectorAll('button,input,select').forEach(el=>{
-    if(el.id!=='stop' && el.id!=='openWorkspace' && !el.closest('#workspaceDialog'))el.disabled=value;
+    if(!['stop','openWorkspace','vendorConcurrency','saveConcurrency'].includes(el.id) && !el.closest('#workspaceDialog'))el.disabled=value;
   });
   if(config.boundProfileId)$('window').disabled=true;
   $('stop').hidden=!value;$('stop').disabled=!value;drawShops();
@@ -211,6 +212,15 @@ async function saveNotice(disable){
   applyConfig(next);
 }
 $('saveFeishu').onclick=()=>task('保存飞书通知…',()=>saveNotice(false));
+$('vendorConcurrency').oninput=()=>{$('concurrencyStatus').textContent='';};
+$('saveConcurrency').onclick=async()=>{
+  try{
+    const value=$('vendorConcurrency').value;
+    if(!/^\d+$/.test(value))throw new Error('请输入 1 至 20 的整数');
+    applyConfig(await call(publisher.vendorConcurrency,{value:Number(value)}));
+    $('concurrencyStatus').textContent='已保存';
+  }catch(error){$('concurrencyStatus').textContent=error.message;}
+};
 $('disableFeishu').onclick=()=>task('停用飞书通知…',()=>saveNotice(true));
 $('remotePair').onclick=()=>task('配对中…',async()=>{
   const next=await call(publisher.remotePair,{base:$('remoteBase').value,pairCode:$('remotePairCode').value});

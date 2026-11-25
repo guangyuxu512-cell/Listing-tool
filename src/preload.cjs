@@ -1,7 +1,7 @@
 const {contextBridge,ipcRenderer} = require('electron');
 const call = (name,input) => ipcRenderer.invoke('publisher:' + name,input);
 contextBridge.exposeInMainWorld('publisher',Object.freeze({
-  config:()=>call('config'),windows:()=>call('windows'),bit:input=>call('bit',input),
+  config:()=>call('config'),windows:()=>call('windows'),bit:input=>call('bit',input),vendorConcurrency:input=>call('vendor-concurrency',input),
   openProfile:input=>call('open-profile',input),feishu:input=>call('feishu',input),
   vendorConnect:input=>call('vendor-connect',input),shops:input=>call('shops',input),previous:()=>call('previous'),freight:input=>call('freight',input),
   cloudConnect:input=>call('cloud-connect',input),groups:()=>call('groups'),

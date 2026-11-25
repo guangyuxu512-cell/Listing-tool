@@ -73,6 +73,44 @@ test('同一比特窗口可并行请求，且不超过并发上限',async()=>{
   release();await running;assert.equal(started,3);assert.equal(maxActive,2);
 });
 
+test('运行中降低并发时，已发出的请求完成后才释放新请求',async()=>{
+  const releases=[],starts=[];
+  const gate=createVendorPacer({concurrency:3,minGap:0});
+  const fetcher=gate.wrap(async address=>{
+    starts.push(address);
+    await new Promise(resolve=>releases.push(resolve));
+    return reply({success:true});
+  });
+  const jobs=Array.from({length:4},(_,i)=>fetcher(url+'?'+i));
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(starts.length,3);
+  gate.setConcurrency(1);assert.equal(gate.concurrency(),1);
+  releases[0]();releases[1]();await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(starts.length,3);
+  releases[2]();await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(starts.length,4);
+  releases[3]();await Promise.all(jobs);
+  assert.throws(()=>gate.setConcurrency(0),/1 至 20/);
+  assert.throws(()=>gate.setConcurrency(21),/1 至 20/);
+  assert.equal(gate.concurrency(),1);
+});
+
+test('运行中提高并发时，只释放到新的上限',async()=>{
+  const releases=[],starts=[];
+  const gate=createVendorPacer({concurrency:1,minGap:0});
+  const fetcher=gate.wrap(async address=>{
+    starts.push(address);
+    await new Promise(resolve=>releases.push(resolve));
+    return reply({success:true});
+  });
+  const jobs=Array.from({length:3},(_,i)=>fetcher(url+'?'+i));
+  await new Promise(resolve=>setTimeout(resolve,20));assert.equal(starts.length,1);
+  gate.setConcurrency(2);
+  await new Promise(resolve=>setTimeout(resolve,20));assert.equal(starts.length,2);
+  releases[0]();await new Promise(resolve=>setTimeout(resolve,20));assert.equal(starts.length,3);
+  releases[1]();releases[2]();await Promise.all(jobs);
+});
+
 test('已发送的请求取消后，仍占用并发位置直到请求真正结束',async()=>{
   let release,started=0,firstReady;
   const hold=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{firstReady=resolve;});

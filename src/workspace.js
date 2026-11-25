@@ -17,7 +17,7 @@ import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from 
 import {validSaleType} from './sale-mode.js';
 import {journalRevision,retryBackupJobs,carrierPendingInAccount,readAccountJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
-import {createVendorPacer} from './vendor-pacer.js';
+import {createVendorPacer,validVendorConcurrency,VENDOR_REQUEST_CONCURRENCY} from './vendor-pacer.js';
 import {createWorkspaceRemoteAgent} from './workspace-remote.js';
 import {createWorkspaceRemoteJobs} from './workspace-remote-jobs.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
@@ -52,6 +52,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   let carrierTimer=null;
   let autoResumePending=false,resumeTimer=null,resumeAttempts=0,resumeCancelled=false,resumeContext=null;
   const vendorPacer=createVendorPacer();
+  const vendorPacerReady=store.read().then(state=>{
+    const saved=state.performance?.vendorConcurrency;
+    vendorPacer.setConcurrency(validVendorConcurrency(saved)?saved:VENDOR_REQUEST_CONCURRENCY);
+  });
   const shopCache=new BatchCache();
   const handlers = new Map();
   const register = (name, fn) => { handlers.set(name, fn); };
@@ -60,7 +64,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(runner||starting||preflightRunning)throw new Error('任务进行中，请先停止或等待完成');
   }
   async function config() {
-    const [state, shared] = await Promise.all([store.read(), notificationStore.read()]);
+    const [state, shared] = await Promise.all([store.read(), notificationStore.read(),vendorPacerReady]);
     const feishu = shared.feishu || {};
     return {bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
       hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
@@ -71,6 +75,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         (state.selected.shopId?[state.selected.shopId]:[]),groupId:state.selected.groupId,
       shopSettings:state.selected.shopSettings || {},freightByShop:state.selected.freightByShop || {},
       carrierPreparation:carrierPreparationEnabled?carrierPreparation.status():null,
+      vendorConcurrency:vendorPacer.concurrency(),
       remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:!!state.remote?.workerToken,
         enabled:!!state.remote?.enabled,status:remoteAgent?.status||'未配对'}};
   }
@@ -85,7 +90,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
-  const vendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure});
+  const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure});
+  const vendorFetcher=async (...args)=>{await vendorPacerReady;return openVendorFetcher(...args);};
   const carrierPreparation=new CarrierPreparation({directoryFor,
     getAuth:async()=>{
       const state=await store.read();
@@ -348,6 +354,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   }
 
   register('config', config);
+  register('vendor-concurrency', async input => {
+    await vendorPacerReady;
+    const value=input?.value;
+    if(!validVendorConcurrency(value))throw new Error('聚水潭请求并发数须为 1 至 20 的整数');
+    await store.update(state=>{state.performance={...state.performance,vendorConcurrency:value};});
+    vendorPacer.setConcurrency(value);
+    return config();
+  });
   register('open-product', async input => {
     const id=String(input.productId||'');
     if(!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id))throw new Error('商品 ID 无效');

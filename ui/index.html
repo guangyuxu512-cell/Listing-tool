@@ -21,6 +21,7 @@
           <div class="line"><input id="cloudBase" aria-label="商品库地址" placeholder="商品库地址"><input id="cloudToken" type="password" autocomplete="new-password" placeholder="商品库 Token"><button id="cloudConnect" class="primary">连接</button></div>
         </section>
       </div>
+      <details class="api concurrency"><summary>并发设置</summary><div class="line"><label for="vendorConcurrency">聚水潭请求并发</label><input id="vendorConcurrency" type="number" min="1" max="20" step="1" aria-label="聚水潭请求并发"><button id="saveConcurrency">保存</button><span id="concurrencyStatus" class="subtle" role="status"></span></div></details>
       <details id="feishuSettings" class="api"><summary>飞书通知 <span id="feishuStatus"></span></summary>
         <div class="line"><input id="feishuWebhook" type="password" autocomplete="new-password" aria-label="飞书机器人 Webhook" placeholder="飞书机器人 Webhook"><input id="feishuSecret" type="password" autocomplete="new-password" aria-label="飞书签名密钥" placeholder="签名密钥（可选）"><button id="saveFeishu">保存并启用</button><button id="disableFeishu">停用</button></div>
       </details>
