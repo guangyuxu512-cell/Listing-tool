@@ -5,13 +5,20 @@ export function uncertainResult(message,cause){
   const paused=isVendorFatal(cause);
   const error=new Error(paused?message+'。'+cause.message:message);
   error.uncertain=true;
-  if(paused)error.code=cause.code;
+  if(paused){
+    error.code=cause.code;
+    if(cause.rateLimited===true)error.rateLimited=true;
+    if(cause.vendorCode)error.vendorCode=cause.vendorCode;
+  }
   return error;
 }
 
 function rejected(message){
   const error=new Error(message);
-  if(/操作过于频繁|风控|安全验证|安全认证|登录失效|授权失效/.test(message))error.code='VENDOR_PAUSE';
+  if(/操作过于频繁|风控|安全验证|安全认证|登录失效|授权失效/.test(message)){
+    error.code='VENDOR_PAUSE';
+    if(/操作过于频繁/.test(message))error.rateLimited=true;
+  }
   return error;
 }
 

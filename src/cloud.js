@@ -16,9 +16,11 @@ export class CloudClient {
         headers:{Authorization:'Bearer ' + this.token, Accept:'application/json',...(body===undefined?{}:{'Content-Type':'application/json'})},
         body:body===undefined?undefined:JSON.stringify(body),redirect:'error', signal:signal?AbortSignal.any([signal,timeout]):timeout});
     } catch {if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
-      throw new Error('商品库连接失败，请检查网络'); }
-    if (response.status === 401 || response.status === 403) throw new Error('商品库 Token 无效或权限不足');
-    if (!response.ok) throw Object.assign(new Error('商品库请求失败（' + response.status + '）'),{status:response.status});
+      throw Object.assign(new Error('商品库连接失败，请检查网络'),{code:'CLOUD_NETWORK'}); }
+    if (response.status === 401 || response.status === 403)
+      throw Object.assign(new Error('商品库 Token 无效或权限不足'),{code:'CLOUD_AUTH'});
+    if (!response.ok) throw Object.assign(new Error('商品库请求失败（' + response.status + '）'),{
+      status:response.status,...(response.status>=500?{code:'CLOUD_NETWORK'}:{})});
     let data;
     try { data = await response.json(); } catch { throw new Error('商品库返回格式无效'); }
     if (!data || typeof data !== 'object') throw new Error('商品库返回格式无效');
@@ -52,4 +54,13 @@ export class CloudClient {
   }
   async detail(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)),options); }
   async edit(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)) + '/edit',options); }
+}
+
+// A worker may lose its parent while a product-library request is in flight.
+// Preserve any per-request signal and also cancel when that worker stops.
+export function withRequestSignal(cloud,signal){
+  const scoped=Object.create(cloud);
+  scoped.request=(path,body,options={})=>cloud.request(path,body,{...options,
+    signal:options.signal&&options.signal!==signal?AbortSignal.any([options.signal,signal]):signal});
+  return scoped;
 }

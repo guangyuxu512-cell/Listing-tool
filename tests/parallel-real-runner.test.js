@@ -25,6 +25,7 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
   const vendor=async(address,options={})=>{
     inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
     try{
+      await new Promise(resolve=>setTimeout(resolve,1));
       const url=new URL(address),body=options.body?JSON.parse(options.body):null;
       const endpoint=url.pathname.split('/').at(-1);
       switch(endpoint){
@@ -76,10 +77,50 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
   assert.equal(job.status,'finished');assert.equal(job.tasks.length,total);assert.equal(pids.size,1);
   assert.equal(startedShops.size,shopCount);assert.equal(firstSuccessStarted,shopCount);assert.ok(maxEngines>1&&maxEngines<=4);
   assert.equal(job.tasks.filter(row=>row.status==='success').length,total);
-  assert.equal(submitted.length,total);assert.equal(new Set(submitted).size,total);assert.equal(maxInFlight,1);
+  assert.equal(submitted.length,total);assert.equal(new Set(submitted).size,total);
+  assert.ok(maxInFlight>1&&maxInFlight<=4,`平台请求并发数 ${maxInFlight}`);
   for(const row of job.tasks){assert.equal(row.result.productId,'posted-'+row.productId);assert.match(row.productId,new RegExp('^product-'+row.shopId+'-'));}
   assert.equal(coordinator.carriers.size,0);
 }
 
 test('一个比特 Worker 并发 20 家店、1000 件模拟商品，资料和结果不串用', {timeout:180000},t=>stress(t,20,50));
 test('一个比特 Worker 用 5000 条候选资料并发 50 店、1000 件模拟商品', {timeout:180000},t=>stress(t,50,20,5000));
+
+test('发送上架请求后中途停止时保留待确认，不把它当成可重试商品', {timeout:30000},async t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'parallel-aborted-write-'));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const coordinator=new PublishingCoordinator(),saved=new Map();let reached,submits=0;
+  const sent=new Promise(resolve=>{reached=resolve;});
+  const vendor=async(address,options={})=>{
+    const url=new URL(address),body=options.body?JSON.parse(options.body):null,endpoint=url.pathname.split('/').at(-1);
+    switch(endpoint){
+      case 'queryFreightTemplateList':return success({defaultExpressId:'77',expressTemplateDetailVOS:[{id:'77',templateName:'运费',calculateType:2}]});
+      case 'getCateProperty':return success([{property_id:'0',property_name:'品牌',required:true}]);
+      case 'selectStoresInfo':return success([{shopId:'1',enabled:true,supplierId:'88',sessionStatus:2}]);
+      case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
+        {id:'record-'+body.itemSpuId,itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+      case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
+      case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
+      case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));
+      case 'upsertPlatformData':saved.set(JSON.stringify([body.itemSpuId,body.itemCoId]),{...body,id:'record-'+body.itemSpuId});return success({});
+      case 'singleShelvesDouDian':
+        submits++;reached();return new Promise((_,reject)=>{
+          if(options.signal.aborted)return reject(Object.assign(new Error('已取消'),{code:'STOPPED'}));
+          options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('已取消'),{code:'STOPPED'})),{once:true});
+        });
+      default:throw new Error('unexpected endpoint '+endpoint);
+    }
+  };
+  const runner=new PublisherProcess({script,directory,
+    acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
+    tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),
+    vendorFetch:createVendorPacer({minGap:0}).wrap(vendor)});
+  const plan=[{shop:{id:'1',name:'店1'},groupId:'group',freightId:'77',productIds:['product-1-0','product-1-1']}];
+  const results=[{shopId:'1',reports:plan[0].productIds.map(id=>({id,title:id,version:'v1',category:[{id:'11',name:'类目'}],issues:[]}))}];
+  const running=runner.run({directory,auth:{accountKey:'a'.repeat(64),token:'test',gwfp:'test'},
+    prepared:{saleType:1,plan,results,carrierCandidates:[{spu:'carrier-1',co:'88'},{spu:'carrier-2',co:'88'}]},
+    template:{coId:'88',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}});
+  await sent;runner.stop();const job=await running;
+  assert.equal(job.status,'stopped');assert.equal(submits,1);
+  assert.deepEqual(job.tasks.map(row=>row.status),['uncertain','queued']);
+});

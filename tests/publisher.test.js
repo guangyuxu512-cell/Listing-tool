@@ -243,11 +243,21 @@ test('读取失败也计算间隔，不能连续请求下一件商品',async()=>
   assert.ok(waits.includes(15000));assert.equal(f.stats().submits,1);
 });
 
-test('货源读取遇到限频后暂停，后续商品保持待处理',async()=>{
+test('货源读取遇到限频后暂停，未提交的商品保持待处理',async()=>{
   const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('操作过于频繁'),{code:'VENDOR_PAUSE'});};
   const job=await f.runner.run(f.prepared);
-  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(row=>row.status),['failed','queued']);
+  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(row=>row.status),['queued','queued']);
   assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('货源或商品库网络暂断时，未提交商品保留排队并记录原因',async()=>{
+  for(const code of ['VENDOR_NETWORK','CLOUD_NETWORK']){
+    const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('网络连接中断'),{code});};
+    const job=await f.runner.run(f.prepared);
+    assert.equal(job.status,'stopped');assert.equal(job.stopReason.kind,'network');
+    assert.deepEqual(job.tasks.map(row=>row.status),['queued','queued']);
+    assert.equal(f.stats().submits,0);
+  }
 });
 
 test('等待下一件商品间隔时可以立即停止并保留未处理记录',async()=>{
@@ -462,6 +472,15 @@ test('平台返回安全验证时展示原因并暂停，避免反复提交',asy
   assert.equal(job.status,'stopped');
   assert.deepEqual(job.tasks.map(x=>x.status),['failed','queued']);
   assert.equal(f.stats().submits,1);
+});
+
+test('店铺明确达到每日发品额度时仅暂停该店，剩余商品保持排队',async()=>{
+  const f=fixture();let accountPauses=0;
+  f.runner.onAccountFatal=()=>accountPauses++;
+  f.runner.api.submit=async()=>{throw Object.assign(new Error('今日店铺已达到发品上限'),{code:'110102163'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');assert.equal(job.stopReason.kind,'quota');
+  assert.deepEqual(job.tasks.map(item=>item.status),['failed','queued']);assert.equal(accountPauses,0);
 });
 
 test('验证等待时停止不会写入商品或继续下一家店',async()=>{

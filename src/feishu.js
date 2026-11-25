@@ -41,6 +41,7 @@ export function completionText(job, profileName) {
   const lines = [`聚水潭抖音上架 · ${statusText[job.status] || '任务结束'}`,
     `${shortName(profileName) || '比特窗口'} · ${saleText[job.saleType] || '上架任务'}`,
     `共 ${tasks.length} 件 · ${countTasks(tasks)}`];
+  if(job.stopReason?.message)lines.push('停止原因：'+shortName(job.stopReason.message));
   for (const {name, tasks:rows} of [...byShop.values()].slice(0, 30)) lines.push(`${name}  ${countTasks(rows)}`);
   if (byShop.size > 30) lines.push(`另有 ${byShop.size - 30} 家店铺已计入汇总`);
   return lines.join('\n');

@@ -5,6 +5,7 @@ import {sameAccount} from './pending.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
 import {writeJournal} from './journal-store.js';
+import {stopReason as describeStop} from './job-stop-reason.js';
 
 function safeReason(error){
   return String(error?.message||'连接失败').replace(/Bearer\s+\S+/gi,'[已隐藏]')
@@ -42,7 +43,11 @@ export function mergeStoreJournals(directory,job,accountKey){
       job.tasks[index]={...row};changed=true;
     }
   }
-  if(job.status==='running'){job.status='stopped';changed=true;}
+  if(['running','waiting'].includes(job.status)){
+    job.status='stopped';
+    job.stopReason ||= job.lastPauseReason || describeStop(Object.assign(new Error('上架工作进程意外中断'),{code:'WORKER_INTERRUPTED'}));
+    changed=true;
+  }
   if(job.status==='stopped')for(const task of job.tasks||[]){
     if(['preparing','checking'].includes(task.status)){task.status='queued';task.message='工作进程中断，未提交';changed=true;}
     else if(['upserting','submitting','watching'].includes(task.status)){

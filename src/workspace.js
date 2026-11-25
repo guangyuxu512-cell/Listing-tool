@@ -26,6 +26,10 @@ import {safeMessage} from './safe-message.js';
 import {CarrierPreparation} from './carrier-preparation.js';
 import {RemoteCarrierLock} from './remote-carrier-lock.js';
 import {BatchCache} from './batch-cache.js';
+import {restoreResumePlan} from './resume-plan.js';
+import {stopReason as describeStop,manualStopReason} from './job-stop-reason.js';
+import {writeJournal} from './journal-store.js';
+import path from 'node:path';
 
 export {safeMessage} from './safe-message.js';
 
@@ -40,6 +44,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false,startController=null;
   let remoteAgent=null,remoteSender=null;
   let carrierTimer=null;
+  let autoResumePending=false,resumeTimer=null,resumeAttempts=0,resumeCancelled=false,resumeContext=null;
   const vendorPacer=createVendorPacer();
   const shopCache=new BatchCache();
   const handlers = new Map();
@@ -137,6 +142,170 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     } catch (error) { localRelease(); throw error; }
   }
 
+  // Start and restart use the same worker, result feedback and locks.
+  function launchPrepared({chosen,sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory}){
+    resumeContext={file:path.join(directory,'publisher-job.json'),accountKey:auth.accountKey,profileId:vendor.profileId};
+    const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
+    const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
+    const onRecover=async task=>{
+      queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
+      if(!task.carrierLeaseId||!sharedCarrierLock)return false;
+      try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
+    };
+    const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
+    let workerInput=chosen;
+    if(publisherScript){
+      runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
+        acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
+        tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
+        onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),
+        onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
+      workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
+        template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
+    }else{
+      if(chosen.resumeJob)throw new Error('当前版本无法恢复多店任务');
+      runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
+        acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
+        tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
+    }
+    const current=runner;
+    const finish=async (job,error)=>{
+      let resumeAfter=false;
+      try {
+        const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
+        resumeAfter=!!finished.autoResume && finished.tasks?.some(task=>task.status==='queued') &&
+          (finished.status==='stopped'||finished.status==='error');
+        queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
+        const notification=await notifyCompletion(finished,vendor.profileName);
+        const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
+          shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
+        const reason=finished.stopReason||null;
+        const result=error ? {status:'error',error:safeMessage(error),stopReason:reason,tasks} :
+          {status:job.status,stopReason:reason,tasks};
+        if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
+      } finally {
+        transport.close();release();if(runner===current)runner=null;autoResumePending=false;startCarrierPreparation();
+        if(resumeAfter&&!resumeCancelled)scheduleResume(sender);
+      }
+    };
+    current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
+  }
+
+  function resumeNotice(sender,state,message=''){
+    if(sender&&!sender.isDestroyed())sender.send('publisher:resume-state',{state,message});
+  }
+  function scheduleResume(sender){
+    if(resumeCancelled||resumeTimer)return;
+    autoResumePending=true;resumeAttempts++;
+    const wait=Math.min(900000,60000*2**Math.min(resumeAttempts-1,4));
+    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(sender);},wait);
+    resumeTimer.unref?.();
+  }
+  function retryResumeNow(){
+    if(!autoResumePending||resumeCancelled||!remoteSender)return;
+    if(resumeTimer)clearTimeout(resumeTimer);
+    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(remoteSender);},0);
+    resumeTimer.unref?.();
+  }
+  async function markSavedJobStopped(){
+    try{
+      const context=resumeContext;
+      if(!context)return;
+      const {file,accountKey,profileId}=context;
+      const job=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(job.accountKey!==accountKey||job.resumePlan?.profileId!==profileId||!job.autoResume)return;
+      job.status='stopped';job.autoResume=false;job.stopReason=manualStopReason();delete job.nextRetryAt;
+      writeJournal(file,job);
+    }catch{}
+  }
+  async function resumeSavedJob(sender){
+    if(resumeCancelled||sender.isDestroyed())return;
+    if(runner||starting||preflightRunning||connecting){scheduleResume(sender);return;}
+    starting=true;startCancelled=false;startController=new AbortController();
+    let release,transport,file,job,directory,expectedRevision,eligible=false;
+    const cancelled=()=>{if(resumeCancelled||startCancelled)throw Object.assign(new Error('已停止'),{code:'STOPPED'});};
+    try{
+      const state=await store.read();
+      if(!state.vendor?.secret || !state.vendor.profileId || (boundProfile&&state.vendor.profileId!==boundProfile.id))return;
+      const savedAuth=await vendorAuth({refresh:false});directory=directoryFor(savedAuth.accountKey);
+      file=path.join(directory,'publisher-job.json');
+      if(!fs.existsSync(file))return;
+      expectedRevision=journalRevision(directory);
+      job=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(job.accountKey!==savedAuth.accountKey||!['running','waiting','stopped'].includes(job.status) ||
+        job.stopReason?.kind==='manual'||!job.tasks?.some(task=>task.status==='queued'))return;
+      if(!job.autoResume||job.resumePlan?.version!==1||job.resumePlan?.profileId!==state.vendor.profileId)return;
+      eligible=true;autoResumePending=true;
+      if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
+      resumeContext={file,accountKey:savedAuth.accountKey,profileId:state.vendor.profileId};
+      let chosen=restoreResumePlan(job,state.vendor.profileId);
+      if(!chosen)return;
+      validateListingTargets(chosen.plan.map(target=>({shopId:target.shop.id,groupId:target.groupId,freightId:target.freightId})),{freight:true});
+      if(!validSaleType(chosen.saleType))throw new Error('原任务上架方式无效');
+      resumeNotice(sender,'checking','正在恢复上次未执行商品');
+      await carrierPreparation.stop();cancelled();
+      const auth=await vendorAuth({refresh:true}),cloud=await cloudClient(),{vendor}=await store.read();
+      if(auth.accountKey!==job.accountKey||vendor.profileId!==state.vendor.profileId)throw new Error('原任务账号已变化');
+      release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
+        shopIds:chosen.plan.map(target=>target.shop.id)});
+      if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
+      transport=await vendorFetcher(auth,{verification:{},isCancelled:()=>resumeCancelled||startCancelled||!!runner?.stopRequested,
+        onVerification:value=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state:value});}});
+      const api=new VendorApi(auth,transport.fetcher);
+      job=await recoverPrevious({directory,api,accountKey:auth.accountKey});cancelled();
+      chosen=restoreResumePlan(job,vendor.profileId);
+      if(!chosen||!job.tasks.some(task=>task.status==='queued')){eligible=false;return;}
+      const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
+      await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,
+        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
+      const recoveredRevision=journalRevision(directory);
+      expectedRevision=recoveredRevision;
+      const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
+      const relatedPending=pendingTasks(job).filter(task=>sameAccount(task,auth.accountKey));
+      const locks=relatedPending.length?await pendingLocks({tasks:relatedPending,cloud,template}):{unknown:false,keys:[]};
+      if(locks.unknown)throw new Error('上次提交的商品资料待确认，暂不能安全恢复');
+      const [shops,groups]=await Promise.all([listShops(auth,transport.fetcher),cloud.groups()]);
+      for(const target of chosen.plan){
+        if(!shops.some(shop=>shop.enabled&&shop.id===target.shop.id))throw new Error(target.shop.name+'店铺未授权或已停用');
+        if(!groups.some(group=>group.id===target.groupId))throw new Error(target.shop.name+'原商品分组不可用');
+        const freight=await listFreight(auth,target.shop.id,transport.fetcher);
+        if(!freight.items.some(item=>item.id===target.freightId))throw new Error(target.shop.name+'原运费模板不可用');
+      }
+      cancelled();
+      // Recovery itself writes confirmed results. Re-read only if another
+      // actor changed the journal after that recovery, never replace it blindly.
+      if(journalRevision(directory)!==recoveredRevision)throw new Error('原任务记录已变化');
+      chosen.resumeJob=job;chosen.pendingLocks=locks;chosen.verification={};
+      if(job.remoteTaskId)chosen.remoteTaskId=job.remoteTaskId;
+      if(carrierPreparationEnabled){
+        chosen.carrierCandidates=await carrierPreparation.ensureFirstPage(auth.accountKey,api,startController.signal);
+        chosen.requirePreparedCarriers=true;
+      }
+      cancelled();
+      if(journalRevision(directory)!==recoveredRevision)throw new Error('原任务记录已变化');
+      resumeNotice(sender,'running','正在继续上次未执行商品');
+      launchPrepared({chosen,sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory});
+      transport=null;release=null;resumeAttempts=0;
+    }catch(error){
+      if(eligible&&!resumeCancelled&&error?.code!=='STOPPED'){
+        const reason=describeStop(error);
+        // Preserve the last known task snapshot and only update the reason
+        // while this workspace owns the account's publishing lock.
+        if(release&&file&&job){try{
+          if(journalRevision(directory)===expectedRevision){job.status='stopped';job.stopReason=reason;writeJournal(file,job);}
+        }catch{}}
+        resumeNotice(sender,'waiting',reason.message+'，稍后自动重试');scheduleResume(sender);
+      }
+    }finally{
+      if(eligible&&resumeCancelled&&!runner)await markSavedJobStopped();
+      transport?.close();release?.();starting=false;startController=null;
+      if(!runner&&!resumeTimer){
+        if(autoResumePending)resumeNotice(sender,'stopped',resumeCancelled?'已停止自动恢复':'上次任务无需继续');
+        autoResumePending=false;startCarrierPreparation();
+      }
+    }
+  }
+
   register('config', config);
   register('open-product', async input => {
     const id=String(input.productId||'');
@@ -226,14 +395,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       prepared=null;
       connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false;if(connected)startCarrierPreparation(); }
+    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();} }
   });
   register('shops', async (input,event) => {const auth=await vendorAuth({refresh:true});
     try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
     if(input?.force===true)shopCache.delete(['shops',auth.accountKey]);
     return withVendorFetcher(auth,fetcher=>shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher)));});
   register('previous', async () => {
-    if(runner || preflightRunning || starting)return null;
+    if(runner || preflightRunning || starting || autoResumePending)return null;
     const auth=await vendorAuth({refresh:true});
     const {vendor}=await store.read();
     const release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey});
@@ -269,6 +438,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       state.cloud={base:cloud.base,secret};
     });
     prepared=null;
+    retryResumeNow();
     return {groups,config:await config()};
   });
   register('groups', async () => (await cloudClient()).groups());
@@ -355,6 +525,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('preflight', async (input,event) => {
     requireIdle();
+    if(autoResumePending)throw new Error('上次任务正在等待自动恢复，请先停止该任务');
     if(!validSaleType(input.saleType))throw new Error('请选择上架方式');
     if(input.allowRepeat!==undefined && typeof input.allowRepeat!=='boolean')throw new Error('重复上架设置无效');
     if(input.stream!==undefined && typeof input.stream!=='boolean')throw new Error('检查模式无效');
@@ -429,6 +600,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('start', async (input,event) => {
     requireIdle();
+    if(autoResumePending)throw new Error('上次任务正在等待自动恢复，请先停止该任务');
+    resumeCancelled=false;
     if(!prepared || String(input.planId||'')!==prepared.id)throw new Error('请重新检查当前商品');
     if(!prepared.results.some(result=>result.reports.some(report=>!report.issues.length)))throw new Error('没有通过检查的商品');
     starting=true;startCancelled=false;startController=new AbortController();
@@ -453,57 +626,26 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const chosen=prepared;prepared=null;
       if(carrierPreparationEnabled){chosen.carrierCandidates=carrierCandidates;chosen.requirePreparedCarriers=true;}
-      const sender=event.sender;
-      const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
-      const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
-      const onRecover=async task=>{
-        queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
-        if(!task.carrierLeaseId||!sharedCarrierLock)return false;
-        try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
-      };
-      const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
-      let workerInput=chosen;
-      if(publisherScript){
-        runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
-          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
-          tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
-          onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
-        workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
-          template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
-      }else{
-        runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
-          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
-          tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
-      }
-      const current=runner,currentTransport=transport,releaseRun=release;
-      const finish=async (job,error)=>{
-        try {
-          const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
-          queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
-          const notification=await notifyCompletion(finished,vendor.profileName);
-          const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
-            shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
-          const result=error ? {status:'error',error:safeMessage(error),tasks} : {status:job.status,tasks};
-          if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
-        } finally {
-          currentTransport.close();releaseRun();if(runner===current)runner=null;startCarrierPreparation();
-        }
-      };
-      current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
+      launchPrepared({chosen,sender:event.sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory});
       transport=null;release=null;
       return {started:true};
     } finally {transport?.close();release?.();starting=false;startController=null;if(!runner)startCarrierPreparation();}
   });
   register('stop', async () => {
+    resumeCancelled=true;
+    if(resumeTimer){clearTimeout(resumeTimer);resumeTimer=null;}
     if(preflightRunning)preflightCancelled=true;
     if(starting){startCancelled=true;startController?.abort();}
     if(runner)runner.stop();
-    return {stopping:!!(runner||preflightRunning||starting)};
+    if(autoResumePending&&!runner&&!starting)await markSavedJobStopped();
+    const stopping=!!(runner||preflightRunning||starting||autoResumePending);
+    if(!runner&&!starting){autoResumePending=false;resumeNotice(remoteSender,'stopped','已停止自动恢复');}
+    return {stopping};
   });
 
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,
-    isBusy:()=>!!(runner||preflightRunning||starting||connecting),options:remoteAgentOptions});
+    isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),options:remoteAgentOptions});
   register('remote-pair',async input=>{
     requireIdle();
     if(!await remoteAgent.isReady())throw new Error('请先打开所选比特窗口');
@@ -518,8 +660,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
 
   return {handlers, get busy(){return !!(runner || preflightRunning || starting);},
     stop:()=>handlers.get('stop')(),startRemote:sender=>{
-      remoteSender=sender;remoteAgent.start();startCarrierPreparation();
+      remoteSender=sender;resumeCancelled=false;
+      void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();});
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
-    closeRemote:()=>{remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
+    closeRemote:()=>{resumeCancelled=true;if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
+      remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
 }

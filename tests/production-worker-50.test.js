@@ -26,7 +26,7 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
     version:'v1',category:[{id:'11',name:'类目'}],issues:[]}]}));
   const candidates=Array.from({length:1000},(_,i)=>({spu:'carrier-'+i,co:'88'}));
   const coordinator=new PublishingCoordinator(),saved=new Map(),progress=new Map(),submitted=[];
-  let counter=0;const started=new Set();let startedBeforeFirst=0;
+  let counter=0,active=0,maxActive=0;const started=new Set();let startedBeforeFirst=0;
   const vendor=async(address,options={})=>{
     const url=new URL(address),body=options.body?JSON.parse(options.body):null,endpoint=url.pathname.split('/').at(-1);
     switch(endpoint){
@@ -60,10 +60,15 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
       default:throw new Error('unexpected '+endpoint);
     }
   };
+  const concurrentVendor=async(...args)=>{
+    active++;maxActive=Math.max(maxActive,active);
+    try{await new Promise(resolve=>setTimeout(resolve,5));return await vendor(...args);}
+    finally{active--;}
+  };
   const runner=new PublisherProcess({script,directory,
     acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
     tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),
-    vendorFetch:createVendorPacer({minGap:0}).wrap(vendor),onProgress:value=>{
+    vendorFetch:createVendorPacer({minGap:0}).wrap(concurrentVendor),onProgress:value=>{
       if(value.shopId&&value.completed===0)started.add(value.shopId);
       if(value.success>0&&!startedBeforeFirst)startedBeforeFirst=started.size;
     }});
@@ -78,6 +83,7 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
   assert.equal(job.status,'finished');assert.equal(job.tasks.length,50);assert.equal(startedBeforeFirst,50);
   assert.deepEqual(job.tasks.filter(row=>row.status!=='success').map(row=>({shop:row.shopId,status:row.status,message:row.message})),[]);
   assert.equal(new Set(submitted).size,50);assert.equal(coordinator.carriers.size,0);
+  assert.ok(maxActive>1&&maxActive<=4,`平台请求并发数 ${maxActive}`);
   for(const row of job.tasks)assert.equal(row.result.productId,'posted-'+row.shopId);
 });
 

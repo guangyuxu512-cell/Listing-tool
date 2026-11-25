@@ -25,21 +25,35 @@ export class VendorApi {
     try {response=await this.fetcher('https://gyl.scm121.com'+path+suffix,{method,redirect:'error',...timing,
       headers:{...this.headers,...(body===undefined?{}:{'Content-Type':'application/json'})},
       body:body===undefined?undefined:JSON.stringify(body)});}
-    catch (cause) {if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
-      if(cause?.code==='VENDOR_PAUSE'){if(write && !cause.beforeRequest)cause.uncertain=true;throw cause;}
+    catch (cause) {
+      // A cancellation can race a request already sent to 聚水潭. Only an
+      // explicit transport guarantee that it was not sent permits replay.
       if(cause?.beforeRequest)throw cause;
-      const error=new Error(write?'请求结果待确认，请勿重复提交':'聚水潭连接失败');error.uncertain=write;throw error;}
+      if(cause?.code==='VENDOR_PAUSE'){if(write)cause.uncertain=true;throw cause;}
+      if(write){
+        const error=new Error('请求结果待确认，请勿重复提交');error.uncertain=true;
+        if(signal?.aborted||cause?.code==='STOPPED')error.code='STOPPED';
+        throw error;
+      }
+      if(signal?.aborted||cause?.code==='STOPPED')throw Object.assign(new Error('已停止'),{code:'STOPPED'});
+      throw Object.assign(new Error('聚水潭连接失败'),{code:'VENDOR_NETWORK'});
+    }
     if(response.status===429){const error=vendorRateLimitError();error.uncertain=write;throw error;}
-    if(!response.ok){const error=new Error('聚水潭请求失败（'+response.status+'）');error.code=String(response.status);error.uncertain=write&&response.status>=500;throw error;}
+    if(!response.ok){const error=new Error('聚水潭请求失败（'+response.status+'）');
+      error.code=!write&&response.status>=500?'VENDOR_NETWORK':String(response.status);
+      error.uncertain=write&&response.status>=500;throw error;}
     let result;try{result=await response.json();}catch{const error=new Error('聚水潭返回格式无效');error.uncertain=write;throw error;}
     if(result?.success!==true){
-      if(isVendorRateLimited(result))throw vendorRateLimitError();
+      if(isVendorRateLimited(result)){
+        const error=vendorRateLimitError();if(write)error.uncertain=true;throw error;
+      }
       const code=String(result?.code??'');
       if(code==='1020200' && path==='/api/goods/goods/queryGoodsDetail')
         throw Object.assign(new Error('聚水潭商品详情读取失败（1020200），任务已暂停，请稍后重试'),{code:'VENDOR_PAUSE',vendorCode:code});
       const message=String(result?.message||result?.msg||'').replace(/<[^>]*>/g,'').replace(/&nbsp;/gi,' ')
         .replace(/pdc_[A-Za-z0-9_-]+/g,'[已隐藏]').slice(0,180);
-      const error=new Error(code==='10209998'?'聚水潭要求安全验证，请在聚水潭页面完成验证后重试':('聚水潭未成功'+(message?'：'+message:'')));
+      const error=new Error(code==='10209998'?'聚水潭要求安全验证，请在聚水潭页面完成验证后重试':
+        ('聚水潭未成功'+(code?'（'+code+'）':'')+(message?'：'+message:'')));
       error.code=code;throw error;
     }
     return result.data;

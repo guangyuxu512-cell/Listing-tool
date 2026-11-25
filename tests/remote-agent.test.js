@@ -53,6 +53,16 @@ test('程序中断且没有完整本地结果时标记待核对，不自动重�
   assert.equal(f.seen.updates.at(-1).status,'attention');assert.equal(f.seen.updates.at(-1).requiresReview,true);
 });
 
+test('原窗口正在自动恢复时，AI 任务保持执行中，不提前回传终态',async()=>{
+  const f=fixture();await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.store.data.remote.active={taskId,lease:f.store.encrypt(lease)};
+  f.agent.busy=()=>true;
+  await f.agent.tick();
+  assert.equal(f.seen.updates.length,0);assert.equal(f.store.data.remote.active.taskId,taskId);
+  f.agent.busy=()=>false;f.agent.recover=async()=>({status:'finished',tasks:[{shopId:'1',productId:'x',status:'success'}]});
+  await f.agent.tick();assert.equal(f.seen.updates.at(-1).status,'completed');
+});
+
 test('同一浏览器切换聚水潭账号后不会沿用旧远程凭证',async()=>{
   const f=fixture();await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
   f.store.data.vendor.secret='enc:'+JSON.stringify({token:jwt('another-user')});

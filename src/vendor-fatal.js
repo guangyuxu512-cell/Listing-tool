@@ -1,4 +1,5 @@
-const codes = new Set(['10209998','1006','401','403','AUTH','RISK','LIVE_CONTEXT','STOPPED','VENDOR_PAUSE']);
+const codes = new Set(['10209998','1006','401','403','AUTH','RISK','LIVE_CONTEXT','STOPPED','VENDOR_PAUSE',
+  'VENDOR_NETWORK','CLOUD_NETWORK','CLOUD_AUTH']);
 
 export const isVendorFatal = error => codes.has(String(error?.code || ''));
 

@@ -6,7 +6,7 @@ import {requestTiming} from '../src/network-timeout.js';
 const url='https://gyl.scm121.com/api/test';
 const reply=body=>({ok:true,status:200,clone:()=>({json:async()=>body}),json:async()=>body});
 
-test('同一窗口的平台请求串行且至少间隔两秒',async()=>{
+test('同一窗口的平台请求限制开始间隔',async()=>{
   let clock=1000;const starts=[];
   const gate=createVendorPacer({now:()=>clock,sleep:async ms=>{clock+=ms;}});
   const fetcher=gate.wrap(async()=>{starts.push(clock);return reply({success:true});});
@@ -52,7 +52,7 @@ test('独立浏览器窗口各用自己的请求队列',async()=>{
 test('取消排队请求不会让后面的请求越过仍在执行的请求',async()=>{
   let clock=1000,release;const starts=[];
   const first=new Promise(resolve=>{release=resolve;});
-  const gate=createVendorPacer({now:()=>clock,sleep:async ms=>{clock+=ms;}});
+  const gate=createVendorPacer({concurrency:1,now:()=>clock,sleep:async ms=>{clock+=ms;}});
   const fetcher=gate.wrap(async value=>{starts.push(value);if(value===url+'?first')await first;return reply({success:true});});
   const a=fetcher(url+'?first',{});await new Promise(resolve=>setImmediate(resolve));
   const controller=new AbortController();const b=fetcher(url+'?cancel',{signal:controller.signal});
@@ -60,6 +60,40 @@ test('取消排队请求不会让后面的请求越过仍在执行的请求',asy
   await assert.rejects(b,error=>error.code==='STOPPED'&&error.beforeRequest);
   assert.deepEqual(starts,[url+'?first']);release();await Promise.all([a,c]);
   assert.deepEqual(starts,[url+'?first',url+'?last']);
+});
+
+test('同一比特窗口可并行请求，且不超过并发上限',async()=>{
+  let active=0,maxActive=0,release,started=0,ready;
+  const hold=new Promise(resolve=>{release=resolve;}),both=new Promise(resolve=>{ready=resolve;});
+  const gate=createVendorPacer({concurrency:2,minGap:0});
+  const fetcher=gate.wrap(async()=>{active++;started++;maxActive=Math.max(maxActive,active);
+    if(started===2)ready();await hold;active--;return reply({success:true});});
+  const running=Promise.all([fetcher(url+'?shop=1'),fetcher(url+'?shop=2'),fetcher(url+'?shop=3')]);
+  await both;assert.equal(started,2);assert.equal(maxActive,2);
+  release();await running;assert.equal(started,3);assert.equal(maxActive,2);
+});
+
+test('已发送的请求取消后，仍占用并发位置直到请求真正结束',async()=>{
+  let release,started=0,firstReady;
+  const hold=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{firstReady=resolve;});
+  const gate=createVendorPacer({concurrency:1,minGap:0}),controller=new AbortController();
+  const fetcher=gate.wrap(async()=>{started++;if(started===1){firstReady();await hold;}return reply({success:true});});
+  const first=fetcher(url+'?first',{signal:controller.signal});await ready;controller.abort();
+  const second=fetcher(url+'?second');await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(started,1);release();await Promise.all([first,second]);assert.equal(started,2);
+});
+
+test('并发请求遇到限频后不发送排队中的写入',async()=>{
+  let release,started=0,ready;
+  const hold=new Promise(resolve=>{release=resolve;}),both=new Promise(resolve=>{ready=resolve;});
+  const gate=createVendorPacer({concurrency:2,minGap:0});
+  const fetcher=gate.wrap(async address=>{started++;if(started===2)ready();await both;
+    if(address.endsWith('first'))return reply({success:false,message:'请求过于频繁'});
+    await hold;return reply({success:true});});
+  const first=fetcher(url+'?first'),second=fetcher(url+'?second'),third=fetcher(url+'?third');
+  await assert.rejects(first,error=>error.rateLimited===true&&error.beforeRequest===false);
+  await assert.rejects(third,error=>error.rateLimited===true&&error.beforeRequest===true);
+  assert.equal(started,2);release();await second;
 });
 
 test('只读请求遇到平台限频，冷却后继续同一请求',async()=>{

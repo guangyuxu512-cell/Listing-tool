@@ -5,6 +5,7 @@ import {JOB_FILENAME} from './account-journal.js';
 import {safeMessage} from './safe-message.js';
 import {mergeStoreJournals} from './recovery.js';
 import {writeJournal} from './journal-store.js';
+import {stopReason as describeStop} from './job-stop-reason.js';
 
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
@@ -23,7 +24,7 @@ export class PublisherProcess {
     if(!fs.existsSync(this.script))return Promise.reject(new Error('上架工作进程不存在'));
     const started=Date.now();
     return new Promise((resolve,reject)=>{
-      let outcome=null,finished=false;
+      let outcome=null,finished=false,exited=false,disconnected=false;
       const child=this.forkChild(this.script,[],{execPath:process.execPath,windowsHide:true,
         env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},stdio:['ignore','ignore','ignore','ipc']});
       this.child=child;
@@ -48,6 +49,10 @@ export class PublisherProcess {
             if(fs.statSync(file).mtimeMs>=started-1000){
               this.job=JSON.parse(fs.readFileSync(file,'utf8'));
               if(mergeStoreJournals(this.directory,this.job,this.job.accountKey)){
+                writeJournal(file,this.job);
+              }
+              if(!this.job.stopReason){
+                this.job.stopReason=describeStop(Object.assign(new Error('上架工作进程意外退出'),{code:'WORKER_INTERRUPTED'}));
                 writeJournal(file,this.job);
               }
             }
@@ -133,7 +138,13 @@ export class PublisherProcess {
       });
       child.on('error',()=>{outcome||={error:{message:'无法启动上架工作进程'}};if(!child.pid)finish();});
       // IPC messages can still be delivered after exit. Wait for all process
-      // channels to close before treating a missing result as a crash.
+      // channels to close before treating a missing result as a crash. Some
+      // Windows/Node combinations do not emit close after an IPC disconnect;
+      // both exit and disconnect together also prove there are no more IPC
+      // messages, so use them as a fallback.
+      const afterExitAndDisconnect=()=>{if(exited&&disconnected)finish();};
+      child.on('exit',()=>{exited=true;afterExitAndDisconnect();});
+      child.on('disconnect',()=>{disconnected=true;afterExitAndDisconnect();});
       child.on('close',finish);
       try{child.send({type:'start',input});if(this.stopRequested)child.send({type:'stop'});}
       catch{outcome={error:{message:'无法启动上架工作进程'}};child.kill();}

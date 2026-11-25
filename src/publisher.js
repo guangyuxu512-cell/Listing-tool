@@ -17,6 +17,8 @@ import {prepareListing} from './listing-preparation.js';
 import {submitListing} from './listing-submission.js';
 import {readCloudProduct,loadCheckedProduct} from './product-snapshot.js';
 import {writeJournal} from './journal-store.js';
+import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
+import {safeMessage} from './safe-message.js';
 export {validatePayload} from './listing-payload.js';
 export {supplierSkuMap} from './supplier-source.js';
 
@@ -43,7 +45,14 @@ export class PublisherRunner {
     writeJournal(this.journalPath,this.job);
     this.onJournal();
   }
-  stop(){this.stopRequested=true;this.stopSignal.abort();}
+  stop(reason){
+    this.stopRequested=true;
+    if(this.job){
+      this.job.stopReason=reason?.kind?reason:(reason?describeStop(reason):manualStopReason());
+      this.save();
+    }
+    this.stopSignal.abort();
+  }
   update(target){
     const tasks=this.job.tasks.filter(x=>x.shopId===target.shop.id),done=tasks.filter(x=>['success','failed','uncertain','deferred'].includes(x.status));
     const current=tasks.find(x=>['watching','checking','preparing'].includes(x.status));
@@ -183,8 +192,10 @@ export class PublisherRunner {
           record.title=report.title||record.title;record.productVersion=report.version||'';
           record.issueDetails=report.issueDetails||[];
         }catch(error){
-          record.status=error?.code==='STOPPED'?'queued':'failed';record.message=String(error?.message||'检查失败').slice(0,240);
-          if(isVendorFatal(error)||error?.code==='VENDOR_PAUSE'){this.stopRequested=true;this.stopSignal.abort();
+          record.status=isVendorFatal(error)?'queued':'failed';
+          record.message=safeMessage(error||new Error('检查失败'));
+          if(isVendorFatal(error)||error?.code==='VENDOR_PAUSE'){
+            if(!this.stopRequested)this.stop(error);
             if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}}
           this.save();this.update(target);if(this.stopRequested)break;continue;
         }
@@ -212,13 +223,22 @@ export class PublisherRunner {
       try{
         const result=await this.one(target,report,record,saleType,lease,prefetch,onWatching);record.status='success';record.result=result;
       }catch(error){
-        record.status=error?.uncertain?'uncertain':(error?.code==='STOPPED'||this.stopRequested)?'queued':error?.code==='CARRIER_WAITING'?'deferred':'failed';record.message=String(error?.message||'上架失败').slice(0,240);
+        const safeToRetry=isVendorFatal(error) && !error?.uncertain &&
+          (error?.beforeRequest===true || ['preparing','checking'].includes(record.status));
+        record.status=error?.uncertain?'uncertain':(error?.code==='STOPPED'||this.stopRequested||safeToRetry)?'queued':
+          error?.code==='CARRIER_WAITING'?'deferred':'failed';record.message=safeMessage(error||new Error('上架失败'));
         if(error?.uncertain && record.carrier){
           const key=carrierKey(record.carrier);
           if(!this.pendingLocks.keys.includes(key))this.pendingLocks.keys.push(key);
         }
-        if((error?.uncertain&&!record.carrier) || isVendorFatal(error) || error?.code==='VENDOR_PAUSE'){
-          this.stopRequested=true;this.stopSignal.abort();if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}
+        const quota=!error?.uncertain && !this.stopRequested && isShopDailyQuota(error);
+        if(quota){
+          // An explicit final quota rejection is a failure for this item. The
+          // remaining queued products wait for this shop's next platform day.
+          this.stop(error);
+        }else if((error?.uncertain&&!record.carrier) || isVendorFatal(error) || error?.code==='VENDOR_PAUSE'){
+          if(!this.stopRequested)this.stop(error);
+          if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}
         }
       } finally {
         // Make the prior outcome visible before another window can use this carrier.
