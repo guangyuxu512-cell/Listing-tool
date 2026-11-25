@@ -42,5 +42,8 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
   const baseCheck=checkProduct(detail,snapshot,target.groupId);
   if(baseCheck.issues.length)throw new Error(baseCheck.issues.join('；'));
+  // Older shared precheck records may not have a title. The confirmed
+  // product snapshot supplies it for this shop's progress and AI result.
+  record.title=String(detail.product.title||record.title||'');
   return {detail,snapshot,report};
 }

@@ -361,6 +361,13 @@ test('商品库返回了其他商品的资料时，不写入聚水潭',async()=>
   assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
 });
 
+test('复用旧预检记录缺少商品名时，从已核对的商品资料填充回传名称',async()=>{
+  const f=fixture();f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.results[0].reports[0].title='';
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.equal(job.tasks[0].title,'测试商品');
+});
+
 test('逐件检查返回其他商品时，不写入聚水潭',async()=>{
   const f=fixture(),report=f.prepared.results[0].reports[0];
   f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
