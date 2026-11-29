@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,7 +37,7 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
           const key=JSON.stringify([body.itemSpuId,body.itemCoId]);
           return success(saved.get(key)||{id:'record-'+body.itemSpuId,itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
         }
-        case 'queryProductUpdateRule':return success({});
+        case 'queryProductUpdateRule':return success(openSkuRule('规格'));
         case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
         case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
         case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));
@@ -77,7 +78,8 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
   const total=shopCount*perShop;
   assert.equal(job.status,'finished');assert.equal(job.tasks.length,total);assert.equal(pids.size,1);
   assert.equal(startedShops.size,shopCount);assert.equal(firstSuccessStarted,shopCount);assert.ok(maxEngines>1&&maxEngines<=4);
-  assert.equal(job.tasks.filter(row=>row.status==='success').length,total);
+  assert.equal(job.tasks.filter(row=>row.status==='success').length,total,
+    JSON.stringify(job.tasks.filter(row=>row.status!=='success').slice(0,3).map(({status,message})=>({status,message}))));
   assert.equal(submitted.length,total);assert.equal(new Set(submitted).size,total);
   assert.ok(maxInFlight>1&&maxInFlight<=4,`平台请求并发数 ${maxInFlight}`);
   for(const row of job.tasks){assert.equal(row.result.productId,'posted-'+row.productId);assert.match(row.productId,new RegExp('^product-'+row.shopId+'-'));}
@@ -100,7 +102,7 @@ test('发送上架请求后中途停止时保留待确认，不把它当成可�
       case 'selectStoresInfo':return success([{shopId:'1',enabled:true,supplierId:'88',sessionStatus:2}]);
       case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
         {id:'record-'+body.itemSpuId,itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
-      case 'queryProductUpdateRule':return success({});
+      case 'queryProductUpdateRule':return success(openSkuRule('规格'));
       case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
       case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
       case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));

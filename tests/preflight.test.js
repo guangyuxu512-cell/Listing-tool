@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {checkProduct,resolveCategory,inspectProduct} from '../src/preflight.js';
+import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
 
 const groupId='12345678-1234-1234-1234-123456789012';
 const sample=()=>({product:{product_id:'manual:123456789',group_id:groupId,title:'测试商品',category_path:'箱包 → 功能箱包 → 功能包'},
@@ -51,7 +52,7 @@ test('类目名称、父子关系和叶子 ID 必须一致',async()=>{
 
 test('使用选中店铺的真实类目属性报告缺失项',async()=>{
   let selectedShop='';
-  const report=await inspectProduct({cloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+  const report=await inspectProduct({cloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
     fetcher:async url=>{const parsed=new URL(url);selectedShop=parsed.searchParams.get('shopId');
       if(parsed.pathname.endsWith('/getCategory')){const parent=parsed.searchParams.get('cid');return {ok:true,json:async()=>({success:true,
         data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:x.enabled}))})};}
@@ -65,7 +66,7 @@ test('使用选中店铺的真实类目属性报告缺失项',async()=>{
 test('可选属性无法转换时提示留空，不阻止商品上架',async()=>{
   const detail=sample();detail.sourceAttributes.push({id:'20',name:'商品尺寸',values:['长25cm×宽19cm']});
   const localCloud={...cloud,detail:async()=>detail};
-  const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+  const report=await inspectProduct({cloud:localCloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
     fetcher:async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
       return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
       return {ok:true,json:async()=>({success:true,data:[{property_id:'20',property_name:'商品尺寸',required:false,type:'measure'}]})};}});
@@ -76,7 +77,7 @@ test('商品库未保存类目属性时，使用聚水潭原商品的真实资�
   const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='资料一';
   detail.product.category_path='';detail.sourceCategoryId='';detail.sourceAttributes=[];
   const localCloud={...cloud,detail:async()=>detail};
-  const vendor={findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1001','1002','1003'],brandName:'无品牌',
+  const vendor={productRule:async()=>openSkuRule('颜色分类'),findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1001','1002','1003'],brandName:'无品牌',
     newProductFormat:{1479:{property_id:'1479',property_name:'产品名称',type:'text',value:'收纳包'}}}),platform:async()=>null};
   const report=await inspectProduct({cloud:localCloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
     fetcher:async url=>{const parsed=new URL(url);if(parsed.pathname.endsWith('/getCategory')){const parent=parsed.searchParams.get('cid');
@@ -113,7 +114,7 @@ test('品牌缺失只对本次上架补无品牌，不改商品库读取结果',
   const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
     return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
     return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
-  const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
+  const report=await inspectProduct({cloud:localCloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.deepEqual(report.issues,[]);assert.equal(JSON.stringify(detail),original);
   assert.ok(report.supplierAttributes.some(x=>x.name==='品牌'&&x.values[0]==='无品牌'));
 });

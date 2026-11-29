@@ -1,0 +1,35 @@
+{
+  "fixtureNote": "2026-11-29 聚水潭 queryProductUpdateRule 真实返回的脱敏摘录；颜色 55 项和尺码 783 项仅保留抽查选项，不能用本文件判断未列出的值是否无效。",
+  "categoryId": "1000008509",
+  "productSpecRule": {
+    "skuStandardization": true,
+    "supportPropertyDiy": false,
+    "maxSpecNumLimit": 3,
+    "specCombinationLimit": 450,
+    "requiredSpecDetails": [
+      {
+        "sellPropertyId": "2752",
+        "sellPropertyName": "颜色分类",
+        "required": true,
+        "supportDiy": true,
+        "needPagingQueryValue": false,
+        "propertyValues": [
+          { "sellPropertyValueName": "白色", "sellPropertyValueId": "35497" },
+          { "sellPropertyValueName": "乳白色", "sellPropertyValueId": "23838" }
+        ]
+      },
+      {
+        "sellPropertyId": "4704",
+        "sellPropertyName": "尺码大小",
+        "required": true,
+        "supportDiy": false,
+        "needPagingQueryValue": false,
+        "propertyValues": [
+          { "sellPropertyValueName": "XXXS", "sellPropertyValueId": "238951" },
+          { "sellPropertyValueName": "均码", "sellPropertyValueId": "38314" },
+          { "sellPropertyValueName": "大码", "sellPropertyValueId": "20270" }
+        ]
+      }
+    ]
+  }
+}

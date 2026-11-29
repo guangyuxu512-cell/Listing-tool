@@ -5,7 +5,7 @@ import {clearWhiteGroundImage} from './product-images.js';
 import {applySizeTemplate,chooseSizeTemplate} from './size-template.js';
 import {validatePayload} from './listing-payload.js';
 import {mergePlatformAttributes,platformAttributes} from './source-data.js';
-import {planSkuRules,applySkuRuleExtras} from './spec-rule.js';
+import {planSkuRules,applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {fillMissingSkuCodes} from './sku-codes.js';
@@ -56,8 +56,7 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   const skuCodeSnapshot=snapshot;
   const skuPlan=planSkuRules(snapshot,rule);
   const ruleIssues=platformRuleIssues(rule,snapshot);
-  if(skuPlan.issues.length)ruleIssues.unshift({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
-    message:'SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；')});
+  ruleIssues.unshift(...skuRuleIssues(skuPlan));
   const attrs=inspectCategoryAttributes(detail,properties);
   ruleIssues.push(...attrs.issueDetails);
   if(ruleIssues.length)throw Object.assign(new Error(ruleIssues.map(issue=>issue.message).join('；')),{issueDetails:ruleIssues});

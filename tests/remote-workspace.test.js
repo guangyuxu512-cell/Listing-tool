@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -158,7 +159,7 @@ function fakePlatform(originalFetch,calls){
       case 'queryBaseData':return success({id:'321',itemSpuId:'source-spu',itemCoId:'88',categoryData:['11'],brandName:'无品牌'});
       case 'queryPlatformData':return success({id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11'],brandName:'无品牌'});
       case 'getCategory':return success([{id:'11',name:'类目',parent_id:'0',is_leaf:true,enable:true}]);
-      case 'queryProductUpdateRule':return success({});
+      case 'queryProductUpdateRule':return success(openSkuRule('规格'));
       case 'getCateProperty':return success([{property_id:'0',property_name:'品牌',required:true}]);
       case 'selectStoresInfo':return success([{shopId:'101',shopName:'测试店',enabled:true,supplierId:'88',sessionStatus:2}]);
       case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});

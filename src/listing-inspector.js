@@ -6,7 +6,7 @@ import {isVendorFatal} from './vendor-fatal.js';
 import {safeMessage} from './safe-message.js';
 import {SharedProductChecks} from './shared-product-checks.js';
 import {BatchCache} from './batch-cache.js';
-import {planSkuRules} from './spec-rule.js';
+import {planSkuRules,skuCheckResult,skuRuleIssues} from './spec-rule.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {chooseSizeTemplate} from './size-template.js';
 import {categoryProperties} from './shops.js';
@@ -105,9 +105,10 @@ export class ListingInspector {
           this.currentRuleCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(this.auth,target.shop.id,leaf,this.fetcher))]);
         this.propertyCache.set(String(target.shop.id)+'|'+String(leaf),properties);
         const skuPlan=planSkuRules(snapshot,rule);
+        report.skuCheck=skuCheckResult(skuPlan,leaf);
+        report.skuCheckShopId=String(target.shop.id);
         issues.push(...platformRuleIssues(rule,snapshot));
-        if(skuPlan.issues.length)issues.unshift({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
-          message:'SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；')});
+        issues.unshift(...skuRuleIssues(skuPlan));
         const data=mergePlatformAttributes(mergePlatformAttributes(detail,report.supplierAttributes||[]),
           [{id:'0',name:'品牌',values:['无品牌']}]);
         const attrs=inspectCategoryAttributes(data,properties);
@@ -132,8 +133,16 @@ export class ListingInspector {
         // it back so the product library shows the current outcome.
         report.reusedCheck=false;
       }
+    }else if(report.reusedCheck){
+      const skuPlan=planSkuRules(null,null);
+      report.skuCheck=skuCheckResult(skuPlan,leaf);
+      report.skuCheckShopId=String(target.shop.id);
+      const issues=skuRuleIssues(skuPlan);
+      report.issues.push(...issues.map(issue=>issue.message));report.issueDetails.push(...issues);
+      report.reusedCheck=false;
     }
-    if(notify&&(!report.reusedCheck||report.sourceRefreshShopId===String(target.shop.id)))await this.onCheck({shopId:target.shop.id,shopName:target.shop.name,
+    if(notify&&(!report.reusedCheck||report.sourceRefreshShopId===String(target.shop.id)||
+      report.skuCheckShopId===String(target.shop.id)))await this.onCheck({shopId:target.shop.id,shopName:target.shop.name,
       groupId:target.groupId,reports:[report]});
     return report;
   }

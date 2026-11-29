@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -37,7 +38,7 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
         const key=JSON.stringify([body.itemSpuId,body.itemCoId]);
         return success(saved.get(key)||{id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
       }
-      case 'queryProductUpdateRule':return success({});
+      case 'queryProductUpdateRule':return success(openSkuRule('规格'));
       case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
       case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true,categoryRecommendId:'rec'}]}]}]);
       case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));
@@ -111,7 +112,7 @@ test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
       case 'getCateProperty':return success([{property_id:'0',property_name:'品牌',required:true}]);
       case 'selectStoresInfo':return success(shops.map(shopId=>({shopId,shopName:'店'+shopId,enabled:true,supplierId:'88',sessionStatus:2})));
       case 'queryPlatformData':return success(saved.get(body.itemSpuId)||{id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
-      case 'queryProductUpdateRule':return success({});
+      case 'queryProductUpdateRule':return success(openSkuRule('规格'));
       case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
       case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true,categoryRecommendId:'rec'}]}]}]);
       case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));
