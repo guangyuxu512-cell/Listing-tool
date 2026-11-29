@@ -1,6 +1,6 @@
 // A passed product check is shared across shops and computers. The product
 // version is the fence; shop-specific publishing data is never carried over.
-export const CHECK_CACHE_VERSION='2026.11.24.1';
+export const CHECK_CACHE_VERSION='2026.11.29.1';
 export const CHECK_CACHE_MAX_AGE_MS=7*24*60*60*1000;
 const accountPattern=/^[a-f0-9]{64}$/;
 const safeText=(v,max=200,allowEmpty=false)=>{
@@ -47,13 +47,15 @@ export function cachedCheck(history,{productId,shopId,groupId,accountKey,snapsho
   for(const check of ready){
     const cache=check.checkCache,sourceShop=String(check.shopId||'');
     const sameAccount=cache?.accountKey===accountKey;
+    const safeSource=cache?.schemaVersion===1&&cache.adapterVersion===CHECK_CACHE_VERSION&&sameAccount;
+    const safeCategory=cache?.schemaVersion===1&&cache.adapterVersion===CHECK_CACHE_VERSION;
     let data={id:String(productId),title:cache?.title||'',version:check.version,
-      category:cache?.schemaVersion===1?cache.category:snapshot?.category,
-      supplierAttributes:sameAccount?cache.supplierAttributes:[],
-      sizeTemplate:sameAccount?cache.sizeTemplate:null,warnings:cache?.warnings||[],issues:[],issueDetails:[]};
+      category:safeCategory?cache.category:snapshot?.category,
+      supplierAttributes:safeSource?cache.supplierAttributes:[],
+      sizeTemplate:sameAccount?cache.sizeTemplate:null,warnings:safeCategory?(cache?.warnings||[]):[],issues:[],issueDetails:[]};
     // Old server records contain the pass but no conversion detail. The
     // product library's current edit snapshot supplies its verified category.
-    let reconstructed=!cache || !sameAccount;
+    let reconstructed=!cache || !sameAccount || !safeCategory;
     if(!makeCheckCache(data,accountKey)){
       if(!snapshot || snapshot.version!==check.version)continue;
       data={...data,title:'',category:snapshot.category,supplierAttributes:[],sizeTemplate:null,warnings:[]};
@@ -62,7 +64,7 @@ export function cachedCheck(history,{productId,shopId,groupId,accountKey,snapsho
     }
     return {...data,reusedCheck:true,reusedFromShopId:sourceShop,
       sizeTemplateShopId:sourceShop,sizeTemplateAccountMatches:sameAccount,
-      templateStateUnknown:reconstructed};
+      templateStateUnknown:reconstructed,sourceAttributesUnknown:!safeSource||reconstructed};
   }
   // A product-specific rejection may still be reused for its original shop.
   const check=rows.filter(row=>String(row.shopId)===String(shopId)&&String(row.groupId)===String(groupId)&&

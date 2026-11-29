@@ -36,6 +36,16 @@ test('旧通过标记可结合商品库快照跨店复用，变更和异常时�
   assert.equal(cachedCheck([{...old,clockAdjusted:true}],{...context,snapshot}),null);
   assert.equal(cachedCheck([history({stale:true})],context),null);
 });
+
+test('旧规则下通过的商品沿用通过状态，但不沿用可能串品的类目和货源属性',()=>{
+  const old={...makeCheckCache(ready,account),adapterVersion:'2026.11.24.1',
+    category:[{id:'99',name:'另一商品类目'}],supplierAttributes:[{id:'1',name:'材质',values:['另一商品材质']}]};
+  const row=history({checkCache:old}),snapshot={version,category:ready.category};
+  const result=cachedCheck([row],{...context,snapshot});
+  assert.equal(result.reusedCheck,true);assert.deepEqual(result.category,ready.category);
+  assert.deepEqual(result.supplierAttributes,[]);assert.equal(result.sourceAttributesUnknown,true);
+  assert.equal(cachedCheck([row],context),null);
+});
 test('旧缓存损坏时仍可使用同版本商品库快照，不沿用损坏字段',()=>{
   const broken=history({checkCache:{...makeCheckCache(ready,account),category:[{id:'11',name:'https://bad'}]}});
   const result=cachedCheck([broken],{...context,snapshot:{version,category:ready.category}});

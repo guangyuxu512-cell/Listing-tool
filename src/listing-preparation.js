@@ -33,11 +33,12 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   if(channel && ((channel.itemSpuId!=null&&String(channel.itemSpuId)!==carrier.spu)||
     (channel.itemCoId!=null&&String(channel.itemCoId)!==carrier.co)))
     throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:usingPool?'CARRIER_INVALID':''});
-  let sourceBase=channel;
-  if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;}}
+  let sourceBase=channel,originalSupplier=false;
+  if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;originalSupplier=true;}}
   if(!sourceBase || typeof sourceBase!=='object'||Array.isArray(sourceBase))
     throw Object.assign(new Error('聚水潭商品资料不可用'),{code:usingPool?'CARRIER_INVALID':''});
-  if(requiresSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
+  // channel is a mutable publishing carrier, not evidence of original goods.
+  if(requiresSupplier && originalSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
   detail=mergePlatformAttributes(detail,[{id:'0',name:'品牌',values:['无品牌']}]);
   carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
   const category=report.category;

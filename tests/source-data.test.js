@@ -37,6 +37,19 @@ test('只从当前账号找到的原商品读取，并在多店时复用结果',
   assert.equal(calls,1);assert.deepEqual(a.categoryIds,['1']);assert.equal(a.attributes[0].values[0],'无品牌');assert.deepEqual(a,b);
 });
 
+test('同一承载资料已被改写时，只读取原货源而不混入另一件商品的属性和类目',async()=>{
+  let platformCalls=0;
+  const vendor={findSource:async()=>({spu:'s',co:'c'}),
+    supplier:async()=>({categoryData:['11'],newProductFormat:{1:{property_id:'1',property_name:'材质',type:'text',value:'原商品材质'}}}),
+    detail:async()=>({brandName:'原商品品牌'}),
+    platform:async()=>{platformCalls++;return {categoryData:['99'],brandName:'其他商品品牌',
+      newProductFormat:{1:{property_id:'1',property_name:'材质',type:'text',value:'其他商品材质'}}};}};
+  const result=await sourcePlatformData(vendor,'原资料编码');
+  assert.equal(platformCalls,0);assert.deepEqual(result.categoryIds,['11']);
+  assert.deepEqual(result.attributes,[{id:'1',name:'材质',values:['原商品材质']},
+    {id:'0',name:'品牌',values:['原商品品牌']}]);
+});
+
 test('原商品详情有品牌但平台资料缺失时，使用详情中的真实品牌',async()=>{
   const vendor={findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1']}),
     platform:async()=>null,detail:async()=>({brandName:'无品牌',categoryId:'另一个平台的类目'})};

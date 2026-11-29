@@ -59,13 +59,15 @@ export async function sourcePlatformData(vendor,code,cache=new Map()){
   if(!cache.has(key))cache.set(key,(async()=>{
     try{
       const carrier=await vendor.findSource(key),foundAt=Date.now();
-      // 品牌有时只保存在原商品详情中，不在抖音平台资料里。
+      // 品牌有时只保存在原商品详情中。
       // Check the original detail first so a verification is resolved before
       // requesting the remaining platform data for the same product.
       const [detailResult]=await Promise.allSettled([typeof vendor.detail==='function'?vendor.detail(carrier):Promise.resolve(null)]);
       let fatal=[detailResult].find(result=>result.status==='rejected' && isVendorFatal(result.reason));
       if(fatal)throw fatal.reason;
-      const results=await Promise.allSettled([vendor.supplier(carrier),vendor.platform(carrier)]);
+      // 平台资料可能是已被其他商品复用和覆盖的承载资料：即使商品 ID
+      // 一样，内容也未必属于原货源。只从原货源接口和原详情读取。
+      const results=await Promise.allSettled([vendor.supplier(carrier)]);
       results.push(detailResult);
       fatal=results.find(result=>result.status==='rejected' && isVendorFatal(result.reason));
       if(fatal)throw fatal.reason;

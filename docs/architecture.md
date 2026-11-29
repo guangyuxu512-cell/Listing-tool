@@ -20,6 +20,7 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 商品库批量预读 | `src/product-batch-cache.js`、`src/product-snapshot.js` | 选品完成后后台读取本次选中的商品；同一账号的店铺共享商品快照，读取并发受控。使用前复核商品版本，变更则重新读取；每店结束或停止后释放其引用。 |
 | 平台与商品库 | `src/vendor-api.js`、`src/vendor-transport.js`、`src/vendor.js`、`src/cloud.js`、`src/shops.js` | 封装服务请求、会话和响应；聚水潭限速、验证通过已有传输层处理。 |
 | 资料准备 | `src/carrier-catalog.js`、`src/carrier-preparation.js`、`src/carrier-selection.js` | 分账号后台收集、缓存和抽取资料标识；写入前重新确认资料和店铺。缓存不包含 Cookie、Token、商品图片或完整商品包。 |
+| 原货源资料 | `src/source-data.js`、`src/listing-source.js` | 按资料编码查找原货源，原货源接口及详情提供可核实的属性；已复用的上架承载资料只用作提交结构，不能视作原商品属性。旧版检查结果仍可在商品版本不变时复用，旧来源属性会重新读取。 |
 | 任务执行 | `src/publisher-process.js`、`src/publisher-child.js`、`src/account-supervisor.js`、`src/parallel-store-runner.js`、`src/publisher.js` | 每个比特窗口一个账号 Worker，支持中途增加独立任务，最多 50 家店同时处理；各任务有独立状态、日志和停止控制，共享该账号的平台传输与限速。 |
 | 单商品处理 | `src/product-snapshot.js`、`src/listing-source.js`、`src/listing-preparation.js`、`src/listing-submission.js`、`src/listing-outcome.js` | 分别负责商品版本复核、来源识别、资料准备、一次提交和只读结果确认；结果不明确时不重复提交。资料准备可能调用平台图片接口，但不提交商品或修改商品库。 |
 | 资源协调 | `src/coordinator.js`、`src/remote-carrier-lock.js`、`src/conversion-queue.js`、`remote-control/carrier_registry.py` | 同一程序内及已配对服务的跨电脑资料占用；用 `p-queue` 限制转换组件进程数量，不限制店铺任务并发数量。已启动的转换要真正结束后才归还名额。 |
@@ -34,6 +35,7 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 - 窗口、账号、店铺和货源锁不可跨任务误用。已提交但结果不明确时先查询结果，不能直接重复提交；服务端已进入写入的资料占用不会因客户端离线自动过期。
 - 同一任务服务内，不同窗口的 AI 任务对同一店铺排队，并将成功、待确认商品结果记录到共享服务；后续选品以店铺和商品为键排除。未配对、旧版或不走 AI 服务的其他电脑仍无法获得此项跨电脑去重保障。
 - 原始商品资料、SKU 图片、库存和类目不能在转换中凭空补造；品牌的“无品牌”仅按现有上架规则处理。
+- 承载资料可能被其他商品改写，不应把它的类目或属性当作原货源。缺少可信原货源数据时报告缺项，不能以承载资料补充。
 - 预检只记录检查结论，不等于聚水潭或抖店已接受上架。白底图不得从主图或旧模板补充。
 - 平台接口访问、重试及验证应复用现有客户端和控制组件；不要在界面或转换代码里重新实现。
 - 商品库反馈和本地任务日志各自负责自己的状态。反馈失败不能伪造成功，也不能因为重发反馈重复上架。

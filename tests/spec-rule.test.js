@@ -155,6 +155,22 @@ test('完整准备流程将安全转换后的规格和备注交给发布载荷�
   assert.equal(result.payload.upsertDouYinData.skuInfo.goodsSkuDetail.length,6);
 });
 
+test('准备原货源上架时不能把已复用承载资料的其他商品属性当作原商品属性',async()=>{
+  const snapshot=shelf(),category=[{id:'11',name:'类目'}];
+  const detail={product:{title:'测试商品'},images:[],sourceAttributes:[],targetAttributes:[]};
+  const api={productRule:async()=>shelfRule(),store:async()=>({shopId:'99'}),
+    platform:async()=>({id:'321',itemSpuId:'123',itemCoId:'456',newProductFormat:{
+      42:{property_id:'42',property_name:'材质',type:'text',value:'其他商品材质'}}})};
+  const fetcher=async url=>({ok:true,json:async()=>String(url).includes('queryFreightTemplateList')?
+    {success:true,data:{expressTemplateDetailVOS:[{id:'77',templateName:'运费'}]}}:
+    {success:true,data:[{property_id:'42',property_name:'材质',required:true,type:'text'}]}});
+  await assert.rejects(prepareListing({api,auth:{token:'x',gwfp:'y'},fetcher,engine:async()=>{throw new Error('不得生成载荷');},
+    template:{},metadataCache:new BatchCache(),mediaCache:mediaCache(),isStopped:()=>false,
+    target:{shop:{id:'99'},freightId:'77'},report:{category},detail,snapshot,
+    carrier:{spu:'123',co:'456'},supplierSkus:{},requiresSupplier:true,saleType:0,usingPool:false}),/缺少必填属性：材质/);
+  assert.deepEqual(detail.targetAttributes,[]);
+});
+
 test('固定属性不能安全迁移时不删除，也不让不同 SKU 合并',()=>{
   for(const change of [
     x=>{x.specGroups[1].values[0].name='很长的描述'.repeat(6);},

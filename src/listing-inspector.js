@@ -10,7 +10,7 @@ import {planSkuRules} from './spec-rule.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {chooseSizeTemplate} from './size-template.js';
 import {categoryProperties} from './shops.js';
-import {mergePlatformAttributes} from './source-data.js';
+import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 
 // Owns read-only inspection and its short-lived lookup caches. Publication and
@@ -66,6 +66,24 @@ export class ListingInspector {
       const existing=cachedCheck(previous.rows,{productId,shopId:target.shop.id,groupId:target.groupId,
         accountKey:this.auth.accountKey,snapshot});
       const report=existing||await this.checkFresh(target,productId,{past:previous,notify:false,applyHistory:false});
+      // Reuse the product's pass, but refresh old/untrusted supplier fields once
+      // for all shops; older carrier-derived attributes may belong to another product.
+      if(existing && report.sourceAttributesUnknown){
+        const detail=await this.cachedCloud.detail(productId);
+        if(detail?.product?.source_platform==='jushuitan' && detail.product.source_product_id){
+          try{
+            const source=await sourcePlatformData(this.vendor,detail.product.source_product_id,this.sourceCache);
+            if(source){report.supplierAttributes=source.attributes;report.sourceEvidence=source.sourceEvidence;
+              report.sourceRefreshShopId=String(target.shop.id);}
+          }catch(error){
+            if(error?.code!=='SOURCE_FORBIDDEN')throw error;
+            const message=String(error.message||'供应商已禁止分销该商品');
+            report.issues.push(message);report.issueDetails.push({kind:'platform',code:'supplier_forbidden',message});
+            report.reusedCheck=false;
+          }
+        }
+        report.sourceAttributesUnknown=false;
+      }
       // This query includes every shop's report for the product. Keep it
       // alongside the shared product result, then apply it independently.
       return {...report,_productHistory:previous.rows.filter(row=>String(row?.productId)===String(productId))};
@@ -90,7 +108,8 @@ export class ListingInspector {
         issues.push(...platformRuleIssues(rule,snapshot));
         if(skuPlan.issues.length)issues.unshift({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
           message:'SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；')});
-        const data=mergePlatformAttributes(detail,report.supplierAttributes||[]);
+        const data=mergePlatformAttributes(mergePlatformAttributes(detail,report.supplierAttributes||[]),
+          [{id:'0',name:'品牌',values:['无品牌']}]);
         const attrs=inspectCategoryAttributes(data,properties);
         issues.push(...attrs.issueDetails);
         report.warnings=[...new Set([...(report.warnings||[]),...attrs.warnings])];
@@ -114,7 +133,7 @@ export class ListingInspector {
         report.reusedCheck=false;
       }
     }
-    if(notify&&!report.reusedCheck)await this.onCheck({shopId:target.shop.id,shopName:target.shop.name,
+    if(notify&&(!report.reusedCheck||report.sourceRefreshShopId===String(target.shop.id)))await this.onCheck({shopId:target.shop.id,shopName:target.shop.name,
       groupId:target.groupId,reports:[report]});
     return report;
   }
