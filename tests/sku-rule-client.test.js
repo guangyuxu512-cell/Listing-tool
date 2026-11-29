@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {BatchCache} from '../src/batch-cache.js';
 import {productSkuPlan} from '../src/sku-rule-client.js';
+import {applySkuRuleExtras} from '../src/spec-rule.js';
 
 const version='a'.repeat(64),accountKey='b'.repeat(64);
 const rule={productSpecRule:{supportPropertyDiy:false,requiredSpecDetails:[]}};
@@ -46,4 +48,17 @@ test('商品库不可用、版本不一致或平台未给规则时停止，不�
     {...answer(body),version:'c'.repeat(64)}};
   await assert.rejects(productSkuPlan(input(cloud,cache)),/结果不匹配/);
   assert.equal((await productSkuPlan({...input(cloud,new BatchCache()),getRule:async()=>({})})).status,'rule_unavailable');
+});
+
+test('商品库真实输出的转换计划能组装标准选项 ID，保留本地 SKU 关联',()=>{
+  const result=JSON.parse(fs.readFileSync(new URL('./fixtures/sku-plan-from-product-library.json',import.meta.url),'utf8'));
+  const original=structuredClone(result.plan.snapshot);
+  const payload={upsertDouYinData:{skuInfo:{goodsSku:[
+    {name:'local-color',value:[{value:'c',label:'花纹款'}]},
+    {name:'local-size',value:[{value:'s',label:'均码'}]}],
+    goodsSkuDetail:[{skus:[{kid:'local-color',vid:'c'},{kid:'local-size',vid:'s'}]}]}}};
+  applySkuRuleExtras(payload,result.plan);
+  assert.equal(payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].skus[1].realVid,'38314');
+  assert.equal(payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].skus[1].vid,'s');
+  assert.deepEqual(result.plan.snapshot,original);
 });
