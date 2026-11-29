@@ -48,6 +48,29 @@ test('跨店复用预检时仍核对目标店最新规格规则，变化时回�
   assert.equal(records[0].issues[0].code,'sku_platform_rule');
 });
 
+test('50 家店复用商品结果时各自核对规则，仅不匹配的店回写失败',async()=>{
+  const sharedChecks=new SharedProductChecks(),written=[];let checks=0,historyReads=0,ruleReads=0;
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[],checkCache:makeCheckCache(report(ids[0]),accountKey)};
+  const snapshot={version,category:[{id:'10',name:'家居'}],
+    specGroups:[{name:'规格',values:[{id:'a',name:'单件',url:''}]}],skus:[{specIds:['a']}]};
+  const sharedCloud={...cloud,edit:async()=>structuredClone(snapshot)};
+  const vendor={productRule:async shop=>{ruleReads++;await new Promise(resolve=>setTimeout(resolve,Number(shop)%4));
+    return {productSpecRule:Number(shop)%2?{supportPropertyDiy:true,requiredSpecDetails:[]}:
+      {supportPropertyDiy:false,requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true}]}};}};
+  const fetcher=async()=>({ok:true,json:async()=>({success:true,data:[]})});
+  const make=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,sharedChecks,
+    history:async()=>{historyReads++;await new Promise(resolve=>setTimeout(resolve,5));return [row];},
+    inspect:async()=>{checks++;throw new Error('不应重复商品预检');},onCheck:async value=>written.push(value)});
+  const shops=Array.from({length:50},(_,i)=>String(101+i));
+  const results=await Promise.all(shops.map(id=>make().check({...target,shop:{id,name:'店'+id}},ids[0])));
+  for(let i=0;i<shops.length;i++)assert.equal(results[i].issues.length>0,Number(shops[i])%2===0,shops[i]);
+  assert.equal(historyReads,1);assert.equal(checks,0);assert.equal(ruleReads,50);assert.equal(written.length,25);
+  const reports=checkReports(written,undefined,{accountKey});
+  assert.equal(reports.length,25);assert.ok(reports.every(item=>Number(item.shopId)%2===0&&item.status==='blocked'));
+  assert.equal(new Set(reports.map(item=>item.shopId)).size,25);
+});
+
 test('旧的商品库通过记录在 50 家店并发时只读取一次，不请求平台预检',async()=>{
   const sharedChecks=new SharedProductChecks();let checks=0,queries=0,edits=0;
   const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
