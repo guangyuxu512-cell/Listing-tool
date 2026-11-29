@@ -22,6 +22,81 @@ test('复用商品库的记录，只对未命中商品执行实时检查和回�
   assert.equal(queries,1);assert.equal(checks,1);assert.equal(written.length,1);
 });
 
+test('跨店复用预检时仍核对目标店最新规格规则，变化时回写目标店且不污染其他店',async()=>{
+  const written=[],calls=[];
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[],checkCache:makeCheckCache(report(ids[0]),accountKey)};
+  const snapshot={version,category:[{id:'10',name:'家居'}],
+    specGroups:[{name:'款式',values:[{id:'a',name:'单件'}]}],skus:[{specIds:['a']}]};
+  const vendor={productRule:async shop=>{calls.push(shop);return {productSpecRule:shop==='101'?
+    {supportPropertyDiy:true,requiredSpecDetails:[]}:
+    {supportPropertyDiy:false,requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true}]}};}};
+  const fetcher=async url=>({ok:true,json:async()=>({success:true,data:new URL(url).searchParams.get('shopId')==='102'?
+    [{property_id:'42',property_name:'材质',required:true,type:'text'}]:[]})});
+  const service=new ListingInspector({cloud:{...cloud,edit:async()=>structuredClone(snapshot)},auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,
+    history:async()=>[row],onCheck:async item=>written.push(item)});
+  const first=await service.check(target,ids[0]);
+  const other={...target,shop:{id:'102',name:'另一家店'}};
+  const second=await service.check(other,ids[0]);await service.check(other,ids[0]);
+  assert.deepEqual(first.issues,[]);assert.equal(first.reusedCheck,true);
+  assert.match(second.issues.join(''),/缺少平台必填规格“颜色分类”/);
+  assert.match(second.issues.join(''),/缺少必填属性：材质/);
+  assert.equal(second.reusedCheck,false);
+  assert.deepEqual(calls,['101','102']);
+  const records=checkReports([written[0]],undefined,{accountKey});
+  assert.equal(records.length,1);assert.equal(records[0].shopId,'102');assert.equal(records[0].status,'blocked');
+  assert.equal(records[0].issues[0].code,'sku_platform_rule');
+});
+
+test('50 家店复用商品结果时各自核对规则，仅不匹配的店回写失败',async()=>{
+  const sharedChecks=new SharedProductChecks(),written=[];let checks=0,historyReads=0,ruleReads=0;
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[],checkCache:makeCheckCache(report(ids[0]),accountKey)};
+  const snapshot={version,category:[{id:'10',name:'家居'}],
+    specGroups:[{name:'规格',values:[{id:'a',name:'单件',url:''}]}],skus:[{specIds:['a']}]};
+  const sharedCloud={...cloud,edit:async()=>structuredClone(snapshot)};
+  const vendor={productRule:async shop=>{ruleReads++;await new Promise(resolve=>setTimeout(resolve,Number(shop)%4));
+    return {productSpecRule:Number(shop)%2?{supportPropertyDiy:true,requiredSpecDetails:[]}:
+      {supportPropertyDiy:false,requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true}]}};}};
+  const fetcher=async()=>({ok:true,json:async()=>({success:true,data:[]})});
+  const make=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,sharedChecks,
+    history:async()=>{historyReads++;await new Promise(resolve=>setTimeout(resolve,5));return [row];},
+    inspect:async()=>{checks++;throw new Error('不应重复商品预检');},onCheck:async value=>written.push(value)});
+  const shops=Array.from({length:50},(_,i)=>String(101+i));
+  const results=await Promise.all(shops.map(id=>make().check({...target,shop:{id,name:'店'+id}},ids[0])));
+  for(let i=0;i<shops.length;i++)assert.equal(results[i].issues.length>0,Number(shops[i])%2===0,shops[i]);
+  assert.equal(historyReads,1);assert.equal(checks,0);assert.equal(ruleReads,50);assert.equal(written.length,25);
+  const reports=checkReports(written,undefined,{accountKey});
+  assert.equal(reports.length,25);assert.ok(reports.every(item=>Number(item.shopId)%2===0&&item.status==='blocked'));
+  assert.equal(new Set(reports.map(item=>item.shopId)).size,25);
+});
+
+test('50 家店复用旧通过记录时仅刷新一次原货源属性，避免沿用承载资料的其他商品属性',async()=>{
+  const sharedChecks=new SharedProductChecks(),written=[];let sourceReads=0,platformReads=0,checks=0;
+  const old={...makeCheckCache(report(ids[0]),accountKey),adapterVersion:'2026.11.24.1',
+    supplierAttributes:[{id:'42',name:'材质',values:['其他商品材质']}]};
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[],checkCache:old};
+  const snapshot={version,category:[{id:'10',name:'家居'}],
+    specGroups:[{name:'款式',values:[{id:'a',name:'单件'}]}],skus:[{specIds:['a']}]};
+  const sharedCloud={...cloud,edit:async()=>structuredClone(snapshot),detail:async id=>({product:{product_id:id,
+    source_platform:'jushuitan',source_product_id:'真实资料编码'},targetAttributes:[],sourceAttributes:[]})};
+  const vendor={findSource:async()=>{sourceReads++;return {spu:'123',co:'456'};},
+    supplier:async()=>({newProductFormat:{42:{property_id:'42',property_name:'材质',type:'text',value:'原商品材质'}}}),
+    platform:async()=>{platformReads++;return {brandName:'其他商品品牌'};},
+    productRule:async()=>({productSpecRule:{supportPropertyDiy:true,requiredSpecDetails:[]}})};
+  const fetcher=async()=>({ok:true,json:async()=>({success:true,data:[{property_id:'42',property_name:'材质',required:true,type:'text'}]})});
+  const make=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,sharedChecks,
+    history:async()=>[row],inspect:async()=>{checks++;throw new Error('不应重复商品预检');},onCheck:async value=>written.push(value)});
+  const results=await Promise.all(Array.from({length:50},(_,i)=>make().check({...target,shop:{id:String(201+i)}},ids[0])));
+  assert.equal(sourceReads,1);assert.equal(platformReads,0);assert.equal(checks,0);
+  assert.ok(results.every(item=>item.reusedCheck&&item.issues.length===0));
+  assert.ok(results.every(item=>item.supplierAttributes[0].values[0]==='原商品材质'));
+  const feedback=checkReports(written,undefined,{accountKey});
+  assert.equal(feedback.length,1);assert.equal(feedback[0].status,'ready');assert.equal(feedback[0].shopId,'201');
+  assert.equal(feedback[0].checkCache.supplierAttributes[0].values[0],'原商品材质');
+});
+
 test('旧的商品库通过记录在 50 家店并发时只读取一次，不请求平台预检',async()=>{
   const sharedChecks=new SharedProductChecks();let checks=0,queries=0,edits=0;
   const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,

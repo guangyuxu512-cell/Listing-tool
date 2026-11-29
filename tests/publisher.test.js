@@ -7,6 +7,7 @@ import {PublisherRunner,validatePayload} from '../src/publisher.js';
 import {carrierKey} from '../src/pending.js';
 import {recoverPrevious} from '../src/recovery.js';
 import {PublishingCoordinator} from '../src/coordinator.js';
+import {publishReports} from '../src/listing-feedback.js';
 
 function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false}={}){
   const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
@@ -22,7 +23,8 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
     resizeImages:async items=>items.map(({url})=>({oldUrl:url,newUrl:url+'?square=1'})),
     platform:async(carrier)=>({id:'321',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}),
     detail:async()=>({itemSkuList:missingSku?[]:[{itemCode:'货号一',supplyPrice:'3.12',dealPriceNinetyMax:null}]}),
-    brand:async()=>({brandId:'5',brandName:'无品牌'}),forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
+    brand:async()=>({brandId:'5',brandName:'无品牌'}),productRule:async()=>({}),
+    forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
     upsert:async payload=>{writes++;updated=true;sentModes.push(['update',payload.saleType]);},
     submit:async payload=>{submits++;sentModes.push(['submit',payload.saleType,payload.upsertDouYinData.saleType]);if(uncertain){const e=new Error('结果待确认');e.uncertain=true;throw e;}return {progressId:'p1'};},
     progress:async()=>progressResponses?.shift()||({progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]})};
@@ -53,6 +55,26 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
   assert.equal(f.progress.filter(p=>p.completed===1).length,2);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
+});
+
+test('旧预检之后目标店规则变化时不写入平台，并将具体规格问题回写到对应商品',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.api.productRule=async()=>({productSpecRule:{supportPropertyDiy:false,requiredSpecDetails:[
+    {sellPropertyName:'颜色分类',required:true,supportDiy:true}]}});
+  const originalFetch=f.runner.fetcher;
+  f.runner.fetcher=async url=>String(url).includes('getCateProperty')?
+    {ok:true,json:async()=>({success:true,data:[{property_id:'42',property_name:'材质',type:'text',required:true}]})}:
+    originalFetch(url);
+  const job=await f.runner.run(f.prepared),task=job.tasks[0];
+  assert.equal(task.status,'failed');assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+  assert.equal(task.issueDetails[0].code,'sku_platform_rule');
+  assert.ok(task.issueDetails.some(issue=>issue.code==='missing_attribute'&&issue.fieldId==='42'));
+  const group='12345678-1234-1234-1234-123456789012',version='b'.repeat(64);
+  const feedback=publishReports({tasks:[{...task,productVersion:version}]},
+    {results:[{shopId:'1',groupId:group,reports:[{id:task.productId,version}]}]});
+  assert.equal(feedback.length,1);assert.equal(feedback[0].issues[0].tab,'sku');
+  assert.equal(feedback[0].issues[0].code,'sku_platform_rule');
 });
 
 test('执行时逐店核实运费，失效模板的店不写入，其他店继续',async()=>{

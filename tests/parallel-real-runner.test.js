@@ -36,6 +36,7 @@ async function stress(t,shopCount,perShop,candidateCount=1000){
           const key=JSON.stringify([body.itemSpuId,body.itemCoId]);
           return success(saved.get(key)||{id:'record-'+body.itemSpuId,itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
         }
+        case 'queryProductUpdateRule':return success({});
         case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
         case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
         case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));
@@ -99,6 +100,7 @@ test('发送上架请求后中途停止时保留待确认，不把它当成可�
       case 'selectStoresInfo':return success([{shopId:'1',enabled:true,supplierId:'88',sessionStatus:2}]);
       case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
         {id:'record-'+body.itemSpuId,itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+      case 'queryProductUpdateRule':return success({});
       case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
       case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
       case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));

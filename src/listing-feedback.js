@@ -55,7 +55,8 @@ function base(productId,version,groupId,shopId,shopName,stage,observedAt){
 export function checkReports(results,observedAt=new Date().toISOString(),{accountKey}={}){
   return (results||[]).flatMap(row=>(row.reports||[]).flatMap(report=>{
     // Reused results remain attached to the shop that actually checked them.
-    if(report.reusedCheck && String(report.reusedFromShopId||'')!==String(row.shopId))return [];
+    if(report.reusedCheck && String(report.reusedFromShopId||'')!==String(row.shopId) &&
+      String(report.sourceRefreshShopId||'')!==String(row.shopId))return [];
     const entry=base(report.id,report.version,row.groupId,row.shopId,row.shopName,'check',observedAt);
     if(!entry)return [];
     const issues=Array.isArray(report.issueDetails)&&report.issueDetails.length?report.issueDetails.map(fromDetail):

@@ -3,7 +3,10 @@ import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {selectMainImages} from './product-images.js';
 import {chooseSizeTemplate} from './size-template.js';
-import {adaptAttributes} from './attribute-adapter.js';
+import {planSkuRules} from './spec-rule.js';
+import {platformRuleIssues} from './platform-rules.js';
+import {inspectCategoryAttributes} from './category-attributes.js';
+import {BatchCache} from './batch-cache.js';
 
 function baseIssue(message){
   const images=/主图|图片/.test(message),sku=/SKU|规格/.test(message);
@@ -89,7 +92,7 @@ async function forecastSourceCategory(vendor,shopId,source,detail){
 }
 
 export async function inspectProduct({cloud,auth,shopId,groupId,productId,categoryCache=new Map(),propertyCache=new Map(),
-  ruleCache=new Map(),sizeTemplateCache=new Map(),
+  ruleCache=new BatchCache(),sizeTemplateCache=new BatchCache(),
   vendor=null,sourceCache=new Map(),fetcher=fetch}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
   let source=null,sourceIssue=null;
@@ -131,57 +134,27 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
     report.category=category;
     const leaf=category.at(-1).id,key=shopId+'|'+leaf;
     if(typeof vendor?.productRule==='function'){
-      if(!ruleCache.has(key))ruleCache.set(key,vendor.productRule(shopId,leaf));
-      const rule=await ruleCache.get(key);
+      const rule=await ruleCache.get(['rule',shopId,leaf],()=>vendor.productRule(shopId,leaf));
       if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
-      if(rule.goldPriceRule?.required===true){const message='此类目需要金价信息，当前程序尚不支持';report.issues.push(message);
-        report.issueDetails.push({kind:'compatibility',code:'gold_price_unsupported',message});}
-      const afterSale=rule.afterSaleService;
-      if(afterSale?.supplyDayReturnRule?.support===true&&Array.isArray(afterSale.supplyDayReturnRule.options)&&
-          !afterSale.supplyDayReturnRule.options.some(option=>String(option?.value)==='7-1')){
-        const message='此类目的售后选项与当前上架设置不匹配';report.issues.push(message);
-        report.issueDetails.push({kind:'compatibility',code:'after_sale_option',message});
+      const skuPlan=planSkuRules(snapshot,rule);
+      if(skuPlan.issues.length){
+        const message='SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；');
+        report.issues.push(message);
+        report.issueDetails.push({kind:'compatibility',code:'sku_platform_rule',message,tab:'sku'});
       }
-      if(afterSale?.threeGuaranteesRule?.support===true&&afterSale.threeGuaranteesRule.required===true){
-        const message='此类目需要三包服务，上架工具尚未配置';report.issues.push(message);
-        report.issueDetails.push({kind:'compatibility',code:'after_sale_guarantee',message});
-      }
+      for(const issue of platformRuleIssues(rule,snapshot)){report.issues.push(issue.message);report.issueDetails.push(issue);}
       if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
         try {
-          if(!sizeTemplateCache.has(shopId))sizeTemplateCache.set(shopId,vendor.sizeTemplates(shopId));
-          report.sizeTemplate=chooseSizeTemplate(rule,await sizeTemplateCache.get(shopId),snapshot);
+          const templates=await sizeTemplateCache.get(['size-templates',shopId],()=>vendor.sizeTemplates(shopId));
+          report.sizeTemplate=chooseSizeTemplate(rule,templates,snapshot);
         } catch(error){if(isVendorFatal(error))throw error;const message=String(error.message||'读取尺码模板失败');
           report.issues.push(message);report.issueDetails.push({kind:'shop',code:'size_template',message});}
       }
     }
-    let props=propertyCache.get(key);
-    if(!props){props=await categoryProperties(auth,shopId,leaf,fetcher);propertyCache.set(key,props);}
-    detail=adaptAttributes(detail,props);
-    const attributes=(Array.isArray(detail.targetAttributes)&&detail.targetAttributes.length)?detail.targetAttributes:
-      (Array.isArray(detail.sourceAttributes)?detail.sourceAttributes:[]);
-    const missing=[],invalid=[],omitted=[];
-    for(const prop of props){
-      const pid=String(prop.property_id),name=String(prop.property_name||pid);
-      const related=attributes.filter(attr=>String(attr.id??'')===pid || String(attr.name||'').trim()===name.trim());
-      let values=related.flatMap(attr=>Array.isArray(attr.values)?attr.values:[]).map(x=>String(x||'').trim()).filter(Boolean);
-      if(!values.length)values=related.flatMap(attr=>Array.isArray(attr.valueItems)?attr.valueItems:[]).map(x=>String(x.name||'').trim()).filter(Boolean);
-      if(!values.length){if(prop.required){missing.push(name);report.issueDetails.push({kind:'product',code:'missing_attribute',
-        message:'缺少必填属性：'+name,tab:'attributes',fieldId:pid});}continue;}
-      if(pid==='0')continue;
-      const kind=prop.type||'text',allowed=new Set((prop.options||[]).map(x=>String(x.name||'').trim()));
-      if(kind==='multi_select')values=values.flatMap(value=>{
-        const parts=value.split(/[|,，]/).map(x=>x.trim()).filter(Boolean);
-        return !allowed.has(value)&&parts.length>1&&parts.every(x=>allowed.has(x))?parts:[value];
-      });
-      const invalidSelect=['select','multi_select'].includes(kind)&&String(prop.diy_type||0)!=='1'&&values.some(x=>!allowed.has(x));
-      const invalidMeasure=['measure','multi_value_measure','multi_value'].includes(kind)&&!(/\d+(?:\.\d+)?\s*%\s*$/.test(values[0]));
-      if(invalidSelect||invalidMeasure){(prop.required?invalid:omitted).push(name);
-        if(prop.required)report.issueDetails.push({kind:'compatibility',code:'attribute_unmatched',
-          message:'必填属性无法匹配：'+name,tab:'attributes',fieldId:pid});}
-    }
-    if(missing.length)report.issues.push('缺少必填属性：'+missing.join('、'));
-    if(invalid.length)report.issues.push('必填属性无法匹配：'+invalid.join('、'));
-    if(omitted.length)report.warnings.push('可选属性无法转换，将留空：'+omitted.join('、'));
+    const props=await ruleCache.get(['properties',shopId,leaf],()=>categoryProperties(auth,shopId,leaf,fetcher));
+    propertyCache.set(key,props);
+    const checked=inspectCategoryAttributes(detail,props);
+    report.issues.push(...checked.issues);report.issueDetails.push(...checked.issueDetails);report.warnings.push(...checked.warnings);
   } catch(error) {if(isVendorFatal(error))throw error;const message=String(error.message||'类目检查失败');report.issues.push(message);
     const category=/缺少完整的抖音类目|缺少抖音叶子类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message);
     report.issueDetails.push({kind:category?'product':'platform',code:category?'category':'check_unavailable',message,...(category?{tab:'base',fieldId:'category'}:{})});}

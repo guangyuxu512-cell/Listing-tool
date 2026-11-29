@@ -220,6 +220,7 @@ export class PublisherRunner {
       try{
         const result=await this.one(target,report,record,saleType,lease,batch.get(report.id));record.status='success';record.result=result;
       }catch(error){
+        if(Array.isArray(error?.issueDetails))record.issueDetails=error.issueDetails;
         const safeToRetry=isVendorFatal(error) && !error?.uncertain &&
           (error?.beforeRequest===true || ['preparing','checking'].includes(record.status));
         record.status=error?.uncertain?'uncertain':(error?.code==='STOPPED'||this.stopRequested||safeToRetry)?'queued':
