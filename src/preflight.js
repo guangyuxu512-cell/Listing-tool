@@ -3,7 +3,7 @@ import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {selectMainImages} from './product-images.js';
 import {chooseSizeTemplate} from './size-template.js';
-import {planSkuRules} from './spec-rule.js';
+import {planSkuRules,skuCheckResult,skuRuleIssues} from './spec-rule.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {BatchCache} from './batch-cache.js';
@@ -137,11 +137,9 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
       const rule=await ruleCache.get(['rule',shopId,leaf],()=>vendor.productRule(shopId,leaf));
       if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
       const skuPlan=planSkuRules(snapshot,rule);
-      if(skuPlan.issues.length){
-        const message='SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；');
-        report.issues.push(message);
-        report.issueDetails.push({kind:'compatibility',code:'sku_platform_rule',message,tab:'sku'});
-      }
+      report.skuCheck=skuCheckResult(skuPlan,leaf);
+      report.skuCheckShopId=String(shopId);
+      for(const issue of skuRuleIssues(skuPlan)){report.issues.push(issue.message);report.issueDetails.push(issue);}
       for(const issue of platformRuleIssues(rule,snapshot)){report.issues.push(issue.message);report.issueDetails.push(issue);}
       if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
         try {
@@ -150,6 +148,11 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
         } catch(error){if(isVendorFatal(error))throw error;const message=String(error.message||'读取尺码模板失败');
           report.issues.push(message);report.issueDetails.push({kind:'shop',code:'size_template',message});}
       }
+    }else{
+      const skuPlan=planSkuRules(snapshot,null);
+      report.skuCheck=skuCheckResult(skuPlan,leaf);
+      report.skuCheckShopId=String(shopId);
+      for(const issue of skuRuleIssues(skuPlan)){report.issues.push(issue.message);report.issueDetails.push(issue);}
     }
     const props=await ruleCache.get(['properties',shopId,leaf],()=>categoryProperties(auth,shopId,leaf,fetcher));
     propertyCache.set(key,props);

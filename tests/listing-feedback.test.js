@@ -28,6 +28,22 @@ test('跨店复用已有通过标记时，不伪造目标店做过一次新的�
   assert.deepEqual(checkReports([{shopId:'101',shopName:'目标店',groupId,reports:[report]}],at,{accountKey:'b'.repeat(64)}),[]);
 });
 
+test('逐店核实的 SKU 规则随当前店铺和商品版本回传，未知规则不能标为通过',()=>{
+  const skuCheck={schemaVersion:1,categoryId:'1000008509',status:'verified',dimensions:[
+    {sourceName:'尺码大小',platformName:'尺码大小',platformId:'4704',required:true,allowCustom:false,
+      values:[{name:'均码',status:'standard',optionId:'38314'}],cookie:'secret'}]};
+  const report={id:'manual:12345678',version,issues:[],issueDetails:[],reusedCheck:true,reusedFromShopId:'100',
+    skuCheckShopId:'101',skuCheck,category:[{id:'1000008509',name:'围裙'}]};
+  const [entry]=checkReports([{shopId:'101',shopName:'目标店',groupId,reports:[report]}],at,{accountKey:'b'.repeat(64)});
+  assert.equal(entry.shopId,'101');assert.equal(entry.status,'ready');assert.equal(entry.skuCheck.dimensions[0].allowCustom,false);
+  assert.equal(entry.skuCheck.dimensions[0].values[0].optionId,'38314');assert.doesNotMatch(JSON.stringify(entry),/secret/);
+  report.skuCheck={...skuCheck,status:'unknown',dimensions:[]};
+  const [unknown]=checkReports([{shopId:'101',shopName:'目标店',groupId,reports:[report]}],at);
+  assert.equal(unknown.status,'unknown');assert.equal(unknown.issues[0].code,'sku_rule_unknown');
+  report.skuCheckShopId='102';
+  assert.deepEqual(checkReports([{shopId:'101',shopName:'目标店',groupId,reports:[report]}],at),[]);
+});
+
 test('检查异常使用已经读取的正确商品版本，无法确认时提醒且不伪造反馈',async()=>{
   const id='manual:12345678',detailCache=new Map([[id,Promise.resolve({product:{product_id:id,group_id:groupId,title:'商品'}})]]);
   const editCache=new Map([[id,Promise.resolve({version})]]);
@@ -72,11 +88,15 @@ test('旧商品库不支持缓存时仍保存状态，并提示升级',async()=>
   try{
     const outbox=new FeedbackOutbox(dir),account='a'.repeat(64);
     const [record]=checkReports([{...results[0],reports:[{id:'manual:12345678',version,issues:[],issueDetails:[],
-      title:'测试',category:[{id:'11',name:'家居'}]}]}],at,{accountKey:account});
-    assert.ok(record.checkCache);outbox.enqueue([record]);let calls=0;
+      title:'测试',category:[{id:'11',name:'家居'}],skuCheckShopId:'101',
+      skuCheck:{schemaVersion:1,categoryId:'11',status:'verified',dimensions:[{
+        sourceName:'款式',platformName:'款式',platformId:'1',required:false,allowCustom:true,
+        values:[{name:'单件',status:'custom',optionId:null}]}]}}]}],at,{accountKey:account});
+    assert.ok(record.checkCache);assert.ok(record.skuCheck);outbox.enqueue([record]);let calls=0;
     const result=await outbox.flush({request:async(_path,{reports})=>{
       calls++;if(calls===1)throw Object.assign(new Error('旧版服务器'),{status:422});
-      assert.equal(Object.hasOwn(reports[0],'checkCache'),false);return {saved:1,stale:[],unavailable:[]};
+      assert.equal(Object.hasOwn(reports[0],'checkCache'),false);
+      assert.equal(Object.hasOwn(reports[0],'skuCheck'),false);return {saved:1,stale:[],unavailable:[]};
     }});
     assert.equal(result.cacheUnsupported,1);assert.deepEqual(outbox.read(),[]);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}

@@ -45,6 +45,30 @@ function fromDetail(issue){
   return {kind,code,message:clean(issue?.message)||'结果待确认',...(tab?{tab}:{}),
     ...(tab&&issue?.fieldId?{fieldId:String(issue.fieldId).slice(0,100)}:{})};
 }
+const safeSkuText=value=>typeof value==='string' && value.trim().length>0 && value.length<=200 &&
+  !/[\x00-\x1f]|https?:\/\/|pdc_[A-Za-z0-9_-]+|Bearer\s+|\b(?:cookie|token|authorization)\s*[:=]/i.test(value);
+function safeSkuCheck(value){
+  if(!value || value.schemaVersion!==1 || !/^[1-9]\d{0,29}$/.test(String(value.categoryId||'')) ||
+    !['verified','invalid','unknown'].includes(value.status) || !Array.isArray(value.dimensions) || value.dimensions.length>3)return null;
+  if(value.status==='verified'&&(!value.dimensions.length||value.dimensions.some(dimension=>!dimension.values?.length)))return null;
+  for(const dimension of value.dimensions){
+    if(!safeSkuText(dimension?.sourceName) || (dimension.platformName!==null&&!safeSkuText(dimension.platformName)) ||
+      (dimension.platformId!==null&&!/^[1-9]\d{0,29}$/.test(String(dimension.platformId))) ||
+      ![true,false,null].includes(dimension.required) || ![true,false,null].includes(dimension.allowCustom) ||
+      !Array.isArray(dimension.values) || dimension.values.length>500)return null;
+    for(const item of dimension.values){
+      if(!safeSkuText(item?.name) || !['standard','custom','measure','invalid','unknown'].includes(item.status) ||
+        (item.status==='standard' ? !/^[1-9]\d{0,29}$/.test(String(item.optionId||'')) : item.optionId!==null) ||
+        (value.status==='verified'&&(['invalid','unknown'].includes(item.status)||
+          (item.status==='custom'&&dimension.allowCustom!==true))))return null;
+    }
+  }
+  return {schemaVersion:1,categoryId:String(value.categoryId),status:value.status,
+    dimensions:value.dimensions.map(dimension=>({sourceName:dimension.sourceName,platformName:dimension.platformName,
+      platformId:dimension.platformId===null?null:String(dimension.platformId),required:dimension.required,
+      allowCustom:dimension.allowCustom,values:dimension.values.map(item=>({name:item.name,status:item.status,
+        optionId:item.optionId===null?null:String(item.optionId)}))}))};
+}
 function base(productId,version,groupId,shopId,shopName,stage,observedAt){
   if(!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(String(productId||''))||String(productId).length>128||
     !validVersion(version)||!/^[a-f0-9-]{36}$/i.test(String(groupId||''))||!/^\d{1,30}$/.test(String(shopId||'')))return null;
@@ -56,13 +80,22 @@ export function checkReports(results,observedAt=new Date().toISOString(),{accoun
   return (results||[]).flatMap(row=>(row.reports||[]).flatMap(report=>{
     // Reused results remain attached to the shop that actually checked them.
     if(report.reusedCheck && String(report.reusedFromShopId||'')!==String(row.shopId) &&
-      String(report.sourceRefreshShopId||'')!==String(row.shopId))return [];
+      String(report.sourceRefreshShopId||'')!==String(row.shopId) &&
+      String(report.skuCheckShopId||'')!==String(row.shopId))return [];
     const entry=base(report.id,report.version,row.groupId,row.shopId,row.shopName,'check',observedAt);
     if(!entry)return [];
     const issues=Array.isArray(report.issueDetails)&&report.issueDetails.length?report.issueDetails.map(fromDetail):
       (report.issues||[]).map(classifyListingIssue);
+    const skuCheck=String(report.skuCheckShopId||'')===String(row.shopId)?safeSkuCheck(report.skuCheck):null;
+    if(report.skuCheckShopId && !skuCheck)issues.push({kind:'platform',code:'sku_rule_unknown',
+      message:'SKU 规格规则结果无法安全记录',tab:'sku'});
+    if(skuCheck?.status==='unknown'&&!issues.some(issue=>issue.code==='sku_rule_unknown'))
+      issues.push({kind:'platform',code:'sku_rule_unknown',message:'SKU 规格规则尚未确认',tab:'sku'});
+    if(skuCheck?.status==='invalid'&&!issues.some(issue=>issue.code==='sku_platform_rule'))
+      issues.push({kind:'compatibility',code:'sku_platform_rule',message:'SKU 规格不符合平台规则',tab:'sku'});
     const checkCache=makeCheckCache({...report,issueDetails:issues},accountKey);
-    return [{...entry,status:issues.length?'blocked':'ready',issues:issues.slice(0,100),...(checkCache?{checkCache}:{})}];
+    const status=issues.some(issue=>issue.code!=='sku_rule_unknown')?'blocked':issues.length?'unknown':'ready';
+    return [{...entry,status,issues:issues.slice(0,100),...(checkCache?{checkCache}:{}),...(skuCheck?{skuCheck}:{})}];
   }));
 }
 
@@ -107,10 +140,10 @@ export class FeedbackOutbox{
       catch(error){
         // Older product-library servers reject unknown fields. Keep reporting
         // statuses even when they cannot yet store reusable check details.
-        if(error?.status!==422||!batch.some(item=>item.checkCache))throw error;
+        if(error?.status!==422||!batch.some(item=>item.checkCache||item.skuCheck))throw error;
         response=await cloud.request('/api/v1/listing-readiness/reports',{
-          reports:batch.map(({checkCache,...item})=>item)});
-        cacheUnsupported+=batch.filter(item=>item.checkCache).length;
+          reports:batch.map(({checkCache,skuCheck,...item})=>item)});
+        cacheUnsupported+=batch.filter(item=>item.checkCache||item.skuCheck).length;
       }
       stale+=Array.isArray(response?.stale)?response.stale.length:0;
       unavailable+=Array.isArray(response?.unavailable)?response.unavailable.length:0;

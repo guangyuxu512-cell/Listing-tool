@@ -3,6 +3,8 @@
 const text=value=>String(value??'').trim();
 const clean=value=>text(value).replace(/\s*[|^,]+\s*/g,'/').replace(/^\/+|\/+$/g,'');
 const nameOf=value=>clean(value).split('（')[0];
+const validPlatformId=id=>/^[1-9]\d{0,29}$/.test(String(id??''))&&
+  (typeof id!=='number'||Number.isSafeInteger(id));
 const aliases=new Map([
   ['颜色','颜色分类'],
   ['容量','总容量'],
@@ -108,37 +110,53 @@ function prepareGenericGroups(snapshot,fields,restricted){
 // use exactly the same rules, and all unresolved problems can be reported at once.
 export function planSkuRules(snapshot,productRule){
   const rule=productRule?.productSpecRule;
-  if(!rule || typeof rule!=='object')return {snapshot,issues:[],measures:[],notes:[],standards:[]};
-  const fields=Array.isArray(rule.requiredSpecDetails)?rule.requiredSpecDetails:[];
-  const issues=[],measures=[],standards=[],used=new Set();
+  if(!rule || typeof rule!=='object' || Array.isArray(rule))
+    return {snapshot,issues:[],unverified:['平台未返回销售规格规则'],measures:[],notes:[],standards:[],dimensions:[]};
+  const rawFields=Array.isArray(rule.requiredSpecDetails)?rule.requiredSpecDetails:[];
+  const fields=rawFields.filter(field=>field&&typeof field==='object'&&!Array.isArray(field));
+  const issues=[],unverified=[],measures=[],standards=[],dimensions=[],used=new Set();
+  if(!Array.isArray(rule.requiredSpecDetails))unverified.push('平台未返回完整的销售规格字段');
+  if(typeof rule.supportPropertyDiy!=='boolean')unverified.push('平台未返回规格类型的自定义规则');
+  if(fields.length!==rawFields.length || fields.some(field=>!text(field.sellPropertyName) || typeof field.required!=='boolean'))
+    unverified.push('平台未完整返回规格字段名称或必填规则');
   const restricted=rule.supportPropertyDiy===false || (rule.skuStandardization===true&&rule.supportPropertyDiy!==true);
   const prepared=prepareGenericGroups(snapshot,fields,restricted);snapshot=prepared.snapshot;
   const groups=Array.isArray(snapshot?.specGroups)?snapshot.specGroups:[];
+  if(!groups.length)unverified.push('商品没有可核对的规格类型');
   const max=Number(rule.maxSpecNumLimit),maxRows=Number(rule.specCombinationLimit);
   if(max>0&&groups.length>max)issues.push(`规格维度 ${groups.length} 个，平台最多允许 ${max} 个`);
   if(maxRows>0&&(snapshot?.skus||[]).length>maxRows)issues.push(`SKU 数量 ${(snapshot?.skus||[]).length} 个，平台最多允许 ${maxRows} 个`);
-  if(restricted&&!fields.length)issues.push('平台未返回可用的标准规格字段');
+  if(restricted&&!fields.length)unverified.push('平台未返回可用的标准规格字段');
   const adaptedGroups=groups.map((group,index)=>{
     const source=nameOf(group.name),target=aliases.get(source);
-    const overlong=(Array.isArray(group.values)?group.values:[]).filter(value=>clean(value.name).length>50).length;
-    if(overlong)issues.push(`规格“${source}”有 ${overlong} 个值超过平台 50 字限制`);
+    const values=Array.isArray(group.values)?group.values:[];
+    if(!values.length)unverified.push(`规格“${source}”没有可核对的规格值`);
+    const dimension={sourceName:source,platformName:null,platformId:null,required:null,allowCustom:null,
+      values:values.map(value=>({name:clean(value.name),status:'unknown',optionId:null}))};
+    dimensions.push(dimension);
     let matches=fields.filter(field=>text(field.sellPropertyName)===source);
     if(!matches.length&&target)matches=fields.filter(field=>text(field.sellPropertyName)===target);
     if(matches.length!==1){
-      if(matches.length>1)issues.push(`规格“${source}”对应了多个平台字段`);
-      else if(restricted)issues.push(`规格“${source}”无法对应平台标准字段`);
+      if(matches.length>1)unverified.push(`规格“${source}”对应了多个平台字段`);
+      else if(restricted&&fields.length)issues.push(`规格“${source}”无法对应平台标准字段`);
+      else unverified.push(`规格“${source}”的值规则未返回`);
       return group;
     }
     const field=matches[0],name=text(field.sellPropertyName);
+    dimension.platformName=name;
+    dimension.platformId=validPlatformId(field.sellPropertyId)?String(field.sellPropertyId):null;
+    dimension.required=typeof field.required==='boolean'?field.required:null;
+    dimension.allowCustom=typeof field.supportDiy==='boolean'?field.supportDiy:null;
     if(used.has(name)){issues.push(`多个规格对应平台字段“${name}”`);return group;}
     used.add(name);
-    const values=Array.isArray(group.values)?group.values:[],adaptedValues=values.slice();
+    const adaptedValues=values.slice();
     let valuesChanged=false;
     if(Array.isArray(field.measureTemplates)&&field.measureTemplates.length){
       for(const [valueIndex,value] of values.entries()){
         const result=measurement(value.name,field);
-        if(!result)issues.push(`“${name}”的值“${clean(value.name)}”无法匹配平台数值和单位`);
+        if(!result)unverified.push(`“${name}”的值“${clean(value.name)}”无法确认平台数值和单位规则`);
         else{
+          dimension.values[valueIndex].status='measure';
           measures.push({index,valueIndex,info:result.info});
           if(result.label!==clean(value.name)){adaptedValues[valueIndex]={...value,name:result.label};valuesChanged=true;}
         }
@@ -146,18 +164,27 @@ export function planSkuRules(snapshot,productRule){
       if(new Set(adaptedValues.map(value=>clean(value.name))).size!==adaptedValues.length)
         issues.push(`“${name}”的数值转换后出现重复规格`);
     }else{
-      const options=Array.isArray(field.propertyValues)?field.propertyValues:[];
+      const rawOptions=Array.isArray(field.propertyValues)?field.propertyValues:[];
+      const options=rawOptions.filter(option=>option&&typeof option==='object'&&!Array.isArray(option));
+      const complete=field.needPagingQueryValue===false && Array.isArray(field.propertyValues) && options.length>0 &&
+        options.length===rawOptions.length && options.every(option=>text(option.sellPropertyValueName)&&validPlatformId(option.sellPropertyValueId));
       const invalid=[];
       for(const [valueIndex,value] of values.entries()){
         const label=clean(value.name),matches=options.filter(option=>text(option.sellPropertyValueName)===label);
         if(matches.length===1){
-          const id=matches[0].sellPropertyValueId,validId=/^[1-9]\d{0,29}$/.test(String(id??''))&&
-            (typeof id!=='number'||Number.isSafeInteger(id));
-          if(validId)standards.push({index,valueIndex,id});
-          else if(field.supportDiy!==true)issues.push(`“${name}”的标准值“${label}”缺少有效的平台选项 ID`);
-        }else if(field.supportDiy!==true){
-          if(matches.length>1)issues.push(`“${name}”的标准值“${label}”对应多个平台选项`);
-          else invalid.push(label);
+          const id=matches[0].sellPropertyValueId;
+          if(validPlatformId(id)){standards.push({index,valueIndex,id});dimension.values[valueIndex].status='standard';
+            dimension.values[valueIndex].optionId=String(id);}
+          else if(field.supportDiy===true)dimension.values[valueIndex].status='custom';
+          else unverified.push(`“${name}”的标准值“${label}”缺少有效的平台选项 ID`);
+        }else if(matches.length>1){
+          unverified.push(`“${name}”的标准值“${label}”对应多个平台选项`);
+        }else if(field.supportDiy===true){
+          dimension.values[valueIndex].status='custom';
+        }else if(field.supportDiy===false && complete){
+          dimension.values[valueIndex].status='invalid';invalid.push(label);
+        }else{
+          unverified.push(`“${name}”的值“${label}”尚无法确认平台规则或完整选项`);
         }
       }
       if(invalid.length)issues.push(`“${name}”有 ${invalid.length} 个值不在平台标准选项中：${invalid.slice(0,3).join('、')}`);
@@ -168,12 +195,29 @@ export function planSkuRules(snapshot,productRule){
     const name=text(field.sellPropertyName);
     if(field.required===true&&name&&!used.has(name))issues.push(`缺少平台必填规格“${name}”`);
   }
-  return {snapshot:{...snapshot,specGroups:adaptedGroups},issues:[...new Set(issues)],measures,notes:prepared.notes,standards};
+  return {snapshot:{...snapshot,specGroups:adaptedGroups},issues:[...new Set(issues)],unverified:[...new Set(unverified)],
+    measures,notes:prepared.notes,standards,dimensions};
+}
+
+export function skuCheckResult(plan,categoryId){
+  if(!/^[1-9]\d{0,29}$/.test(String(categoryId??'')))return null;
+  return {schemaVersion:1,categoryId:String(categoryId),
+    status:plan.issues.length?'invalid':plan.unverified.length?'unknown':'verified',dimensions:plan.dimensions};
+}
+
+export function skuRuleIssues(plan){
+  const result=[];
+  if(plan.issues.length)result.push({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
+    message:'SKU 规格不符合聚水潭规则：'+plan.issues.join('；')});
+  if(plan.unverified.length)result.push({kind:'platform',code:'sku_rule_unknown',tab:'sku',
+    message:'SKU 规格规则未确认：'+plan.unverified.join('；')});
+  return result;
 }
 
 // The measurement and remark format mirrors the platform's own SKU form.
 export function applySkuRuleExtras(payload,plan){
   if(plan.issues.length)throw new Error('SKU 规格不符合聚水潭规则：'+plan.issues.join('；'));
+  if(plan.unverified?.length)throw new Error('SKU 规格规则未确认：'+plan.unverified.join('；'));
   const dimensions=payload?.upsertDouYinData?.skuInfo?.goodsSku;
   for(const item of plan.measures){
     const value=dimensions?.[item.index]?.value?.[item.valueIndex];

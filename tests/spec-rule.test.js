@@ -24,7 +24,7 @@ const mug=()=>({version:'v1',specGroups:[
     stock:i,merchantCode:'code'+i,enabled:i!==2}))});
 const apronRule=()=>({productSpecRule:{supportPropertyDiy:false,maxSpecNumLimit:3,requiredSpecDetails:[
   {sellPropertyName:'颜色分类',required:true,supportDiy:true,propertyValues:[]},
-  {sellPropertyName:'尺码大小',required:true,supportDiy:false,propertyValues:[
+  {sellPropertyName:'尺码大小',required:true,supportDiy:false,needPagingQueryValue:false,propertyValues:[
     {sellPropertyValueName:'均码',sellPropertyValueId:'1'},{sellPropertyValueName:'大码',sellPropertyValueId:'2'}]}
 ]}});
 const shelfRule=()=>({productSpecRule:{supportPropertyDiy:false,maxSpecNumLimit:3,requiredSpecDetails:[
@@ -90,6 +90,32 @@ test('只能选择标准值时必须精确匹配，不把加大自动猜成均�
   assert.match(plan.issues.join(''),/不在平台标准选项中/);
 });
 
+test('真实围裙类目的颜色可自定义、尺码使用真实标准 ID',()=>{
+  const rule=JSON.parse(fs.readFileSync(new URL('./fixtures/douyin-apron-sku-rule-20261129.json',import.meta.url),'utf8'));
+  const input={specGroups:[{name:'颜色分类',values:[{id:'c',name:'花纹款'}]},
+    {name:'尺码大小',values:[{id:'s',name:'均码'}]}],skus:[{specIds:['c','s']}]};
+  const before=structuredClone(input),plan=planSkuRules(input,rule);
+  assert.deepEqual(input,before);assert.deepEqual(plan.issues,[]);assert.deepEqual(plan.unverified,[]);
+  assert.equal(plan.dimensions[0].allowCustom,true);assert.equal(plan.dimensions[0].values[0].status,'custom');
+  assert.equal(plan.dimensions[1].allowCustom,false);assert.equal(plan.dimensions[1].platformId,'4704');
+  assert.deepEqual(plan.dimensions[1].values[0],{name:'均码',status:'standard',optionId:'38314'});
+});
+
+test('自定义标记缺失或选项分页不完整时不伪造平台拒绝或通过',()=>{
+  const input={specGroups:[{name:'尺码大小',values:[{id:'s',name:'未匹配尺码'}]}],skus:[{specIds:['s']}]};
+  const rule=apronRule();rule.productSpecRule.requiredSpecDetails.shift();
+  const field=rule.productSpecRule.requiredSpecDetails[0];
+  delete field.supportDiy;
+  let plan=planSkuRules(input,rule);assert.deepEqual(plan.issues,[]);assert.ok(plan.unverified.length);
+  assert.equal(plan.dimensions[0].allowCustom,null);assert.equal(plan.dimensions[0].values[0].status,'unknown');
+  field.supportDiy=false;field.needPagingQueryValue=true;
+  plan=planSkuRules(input,rule);assert.deepEqual(plan.issues,[]);assert.ok(plan.unverified.length);
+  assert.throws(()=>applySkuRuleExtras({},plan),/规则未确认/);
+  field.needPagingQueryValue=false;
+  plan=planSkuRules(input,rule);assert.match(plan.issues.join(''),/不在平台标准选项中/);
+  assert.equal(plan.dimensions[0].values[0].status,'invalid');
+});
+
 test('标准规格值带上平台真实选项 ID，同时保留本地 SKU 组合和图片对应',()=>{
   const input={specGroups:[{name:'颜色分类',values:[{id:'c1',name:'红色',url:'https://example.test/red.jpg'},
     {id:'c2',name:'蓝色',url:'https://example.test/blue.jpg'}]},
@@ -113,21 +139,21 @@ test('标准值缺少 ID 或同名对应多个 ID 时报告问题，不能随意
     {name:'尺码大小',values:[{id:'s',name:'均码'}]}],skus:[{specIds:['c','s']}]};
   const rule=apronRule(),sizes=rule.productSpecRule.requiredSpecDetails[1].propertyValues;
   delete sizes[0].sellPropertyValueId;
-  assert.match(planSkuRules(input,rule).issues.join(''),/缺少有效的平台选项 ID/);
+  assert.match(planSkuRules(input,rule).unverified.join(''),/缺少有效的平台选项 ID/);
   sizes[0].sellPropertyValueId='1';sizes.push({sellPropertyValueName:'均码',sellPropertyValueId:'2'});
-  assert.match(planSkuRules(input,rule).issues.join(''),/对应多个平台选项/);
+  assert.match(planSkuRules(input,rule).unverified.join(''),/对应多个平台选项/);
   sizes.pop();sizes[0].sellPropertyValueId=9007199254740992;
-  assert.match(planSkuRules(input,rule).issues.join(''),/缺少有效的平台选项 ID/);
+  assert.match(planSkuRules(input,rule).unverified.join(''),/缺少有效的平台选项 ID/);
 });
 
 test('容量必须有真实单位、满足精度和范围，不完整多模块规则不会乱填',()=>{
   const input=mug();for(const bad of ['300','300克','0ml','10001ml','3.141ml']){
     input.specGroups[1].values[0].name=bad;
-    assert.match(planSkuRules(input,mugRule()).issues.join(''),/无法匹配平台数值和单位/);
+    assert.match(planSkuRules(input,mugRule()).unverified.join(''),/无法确认平台数值和单位规则/);
   }
   input.specGroups[1].values[0].name='300ml';const rule=mugRule();
   rule.productSpecRule.requiredSpecDetails[1].measureTemplates[0].valueModules.push({moduleId:'second'});
-  assert.match(planSkuRules(input,rule).issues.join(''),/无法匹配平台数值和单位/);
+  assert.match(planSkuRules(input,rule).unverified.join(''),/无法确认平台数值和单位规则/);
 });
 
 test('按平台模板解析长宽高组合，不能从描述文字中捏造尺寸',()=>{
@@ -146,7 +172,7 @@ test('按平台模板解析长宽高组合，不能从描述文字中捏造尺�
   assert.deepEqual(modules.map(x=>x.unitValue),['10','20','30']);
   assert.deepEqual(modules[2].unit,{label:'cm',value:'39'});
   input.specGroups[0].values[0].name='壁挂收纳、圆润边角';
-  assert.match(planSkuRules(input,rule).issues.join(''),/无法匹配平台数值和单位/);
+  assert.match(planSkuRules(input,rule).unverified.join(''),/无法确认平台数值和单位规则/);
 });
 
 test('通用规格和固定属性能无损合并为平台字段及备注，并保持 SKU 独立',()=>{
@@ -244,15 +270,15 @@ test('平台允许自定义字段时保留原名，仍检查数量及已匹配�
 
 test('平台字段缺失、多个原字段映射同一字段、转换后数据不匹配时阻止写入',()=>{
   const input=mug(),rule=mugRule();rule.productSpecRule.requiredSpecDetails=[];
-  assert.match(planSkuRules(input,rule).issues.join(''),/未返回可用/);
+  assert.match(planSkuRules(input,rule).unverified.join(''),/未返回可用/);
   input.specGroups.push({name:'颜色分类',values:[{id:'other',name:'另一款'}]});
   assert.match(planSkuRules(input,mugRule()).issues.join(''),/多个规格对应/);
   const valid=planSkuRules(mug(),mugRule());
   assert.throws(()=>applySkuRuleExtras({upsertDouYinData:{skuInfo:{goodsSku:[]}}},valid),/度量信息/);
   const unknown=mugRule();delete unknown.productSpecRule.requiredSpecDetails[0].supportDiy;
-  assert.match(planSkuRules(mug(),unknown).issues.join(''),/不在平台标准选项中/);
+  assert.match(planSkuRules(mug(),unknown).unverified.join(''),/无法确认平台规则或完整选项/);
   const long=mug();long.specGroups[0].values[0].name='很'.repeat(51);
-  assert.match(planSkuRules(long,mugRule()).issues.join(''),/超过平台 50 字限制/);
+  assert.deepEqual(planSkuRules(long,mugRule()).issues,[]);
 });
 
 test('真实转换组件生成的 13 个 SKU 可按规则组装，逐项保持价格、库存、图片和店铺',()=>{

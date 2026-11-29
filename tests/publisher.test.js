@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,7 +24,7 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
     resizeImages:async items=>items.map(({url})=>({oldUrl:url,newUrl:url+'?square=1'})),
     platform:async(carrier)=>({id:'321',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}),
     detail:async()=>({itemSkuList:missingSku?[]:[{itemCode:'货号一',supplyPrice:'3.12',dealPriceNinetyMax:null}]}),
-    brand:async()=>({brandId:'5',brandName:'无品牌'}),productRule:async()=>({}),
+    brand:async()=>({brandId:'5',brandName:'无品牌'}),productRule:async()=>openSkuRule('规格'),
     forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
     upsert:async payload=>{writes++;updated=true;sentModes.push(['update',payload.saleType]);},
     submit:async payload=>{submits++;sentModes.push(['submit',payload.saleType,payload.upsertDouYinData.saleType]);if(uncertain){const e=new Error('结果待确认');e.uncertain=true;throw e;}return {progressId:'p1'};},
