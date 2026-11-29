@@ -16,9 +16,11 @@ export function fillMissingSkuCodes(payload,snapshot,productId){
     const hash=createHash('sha256').update(JSON.stringify([id,specIds.map(String)])).digest('hex');
     const code='RUU-'+hash.slice(0,24);
     if(used.has(code))throw new Error('生成的 SKU 商家编码与其他规格冲突');
-    used.add(code);pending.push({index,code});
+    used.add(code);pending.push({index,code,baseSkuId:hash.slice(0,32).toUpperCase()});
   }
-  for(const {index,code} of pending){rows[index].itemNo=code;rows[index].realItemNo=code;}
+  for(const {index,code,baseSkuId} of pending){
+    rows[index].itemNo=code;rows[index].realItemNo=code;rows[index].baseSkuId=baseSkuId;
+  }
   if(pending.length)payload.upsertDouYinData.code=rows.map(row=>String(row.itemNo??'')).join('|');
   return payload;
 }

@@ -22,6 +22,10 @@ test('缺失编码按商品及规格稳定生成，原有中文编码、价格�
   assert.notEqual(rows[0].itemNo,other.payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].itemNo);
   assert.notEqual(rows[0].itemNo,rows[2].itemNo);
   assert.equal(rows[0].realItemNo,rows[0].itemNo);
+  assert.match(rows[0].baseSkuId,/^[A-F0-9]{32}$/);
+  assert.equal(rows[0].baseSkuId,b.payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].baseSkuId);
+  assert.notEqual(rows[0].baseSkuId,other.payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].baseSkuId);
+  assert.notEqual(rows[0].baseSkuId,rows[2].baseSkuId);
   assert.equal(rows[1].itemNo,'中文-货号');assert.equal(rows[1].realItemNo,'中文-货号');
   assert.deepEqual(rows.map(({price,quantity})=>({price,quantity})),[
     {price:1,quantity:3},{price:2,quantity:4},{price:3,quantity:5}]);
