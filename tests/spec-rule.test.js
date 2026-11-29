@@ -2,13 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {spawnSync} from 'node:child_process';
-import {planSkuRules,applySkuRuleExtras} from '../src/spec-rule.js';
+import {planSkuRules} from './fixtures/legacy-sku-rule-planner.js';
+import {applySkuRuleExtras} from '../src/spec-rule.js';
 import {validatePayload} from '../src/listing-payload.js';
 import {platformRuleIssues} from '../src/platform-rules.js';
 import {prepareListing} from '../src/listing-preparation.js';
 import {BatchCache} from '../src/batch-cache.js';
 import {mediaCache} from '../src/product-media.js';
 import {fillMissingSkuCodes} from '../src/sku-codes.js';
+import {mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 
 const mugRule=()=>({productSpecRule:{skuStandardization:true,supportPropertyDiy:false,maxSpecNumLimit:3,
   requiredSpecDetails:[
@@ -191,7 +193,7 @@ test('通用规格和固定属性能无损合并为平台字段及备注，并�
 });
 
 test('完整准备流程将安全转换后的规格和备注交给发布载荷，不改商品库快照',async()=>{
-  const snapshot=shelf();snapshot.skus[5].merchantCode='';
+  const snapshot=shelf();snapshot.version='a'.repeat(64);snapshot.skus[5].merchantCode='';
   const original=structuredClone(snapshot),category=[{id:'11',name:'类目'}];
   const detail={product:{product_id:'manual:12345678',title:'测试商品'},images:[0,1,2].map(i=>({image_type:'main',sort_order:i,
     source_url:`https://images.sursung.com/main${i}.jpg`})),sourceAttributes:[{id:'0',name:'品牌',values:['无品牌']}],targetAttributes:[]};
@@ -203,7 +205,8 @@ test('完整准备流程将安全转换后的规格和备注交给发布载荷�
   const fetcher=async url=>({ok:true,json:async()=>String(url).includes('queryFreightTemplateList')?
     {success:true,data:{expressTemplateDetailVOS:[{id:'77',templateName:'运费',calculateType:2}]}}:
     {success:true,data:[{property_id:'0',property_name:'品牌'}]}});
-  const result=await prepareListing({api,auth:{token:'x',gwfp:'y'},fetcher,
+  const result=await prepareListing({cloud:{skuPlan:mockSkuPlan(()=>snapshot)},api,
+    auth:{accountKey:'b'.repeat(64),token:'x',gwfp:'y'},fetcher,
     engine:async input=>convertFixture(input.snapshot).payload,template:{},metadataCache:new BatchCache(),mediaCache:mediaCache(),
     isStopped:()=>false,target:{shop:{id:'99'},freightId:'77'},report:{category},detail,snapshot,
     carrier:{spu:'123',co:'456'},supplierSkus:{},requiresSupplier:false,saleType:0,usingPool:false});
@@ -220,15 +223,16 @@ test('完整准备流程将安全转换后的规格和备注交给发布载荷�
 });
 
 test('准备原货源上架时不能把已复用承载资料的其他商品属性当作原商品属性',async()=>{
-  const snapshot=shelf(),category=[{id:'11',name:'类目'}];
-  const detail={product:{title:'测试商品'},images:[],sourceAttributes:[],targetAttributes:[]};
+  const snapshot={...shelf(),version:'a'.repeat(64)},category=[{id:'11',name:'类目'}];
+  const detail={product:{product_id:'manual:12345678',title:'测试商品'},images:[],sourceAttributes:[],targetAttributes:[]};
   const api={productRule:async()=>shelfRule(),store:async()=>({shopId:'99'}),
     platform:async()=>({id:'321',itemSpuId:'123',itemCoId:'456',newProductFormat:{
       42:{property_id:'42',property_name:'材质',type:'text',value:'其他商品材质'}}})};
   const fetcher=async url=>({ok:true,json:async()=>String(url).includes('queryFreightTemplateList')?
     {success:true,data:{expressTemplateDetailVOS:[{id:'77',templateName:'运费'}]}}:
     {success:true,data:[{property_id:'42',property_name:'材质',required:true,type:'text'}]}});
-  await assert.rejects(prepareListing({api,auth:{token:'x',gwfp:'y'},fetcher,engine:async()=>{throw new Error('不得生成载荷');},
+  await assert.rejects(prepareListing({cloud:{skuPlan:mockSkuPlan(()=>snapshot)},api,
+    auth:{accountKey:'b'.repeat(64),token:'x',gwfp:'y'},fetcher,engine:async()=>{throw new Error('不得生成载荷');},
     template:{},metadataCache:new BatchCache(),mediaCache:mediaCache(),isStopped:()=>false,
     target:{shop:{id:'99'},freightId:'77'},report:{category},detail,snapshot,
     carrier:{spu:'123',co:'456'},supplierSkus:{},requiresSupplier:true,saleType:0,usingPool:false}),/缺少必填属性：材质/);

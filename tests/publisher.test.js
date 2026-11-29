@@ -1,5 +1,5 @@
 import test from 'node:test';
-import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,7 +17,8 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   const detail={product:{product_id:'manual:123456789',source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'})),
     sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]};
-  const cloud={detail:async id=>{const value=structuredClone(detail);if(id)value.product.product_id=String(id);return value;},edit:async()=>structuredClone(snapshot)};
+  const cloud={detail:async id=>{const value=structuredClone(detail);if(id)value.product.product_id=String(id);return value;},
+    edit:async()=>structuredClone(snapshot),skuPlan:mockSkuPlan(()=>snapshot)};
   let writes=0,submits=0,updated=false;const sentModes=[];
   const api={findSource:async()=>{if(missingSource)throw Object.assign(new Error('未找到货源'),{code:'SOURCE_NOT_FOUND'});return {spu:'source-spu',co:'123'};},store:async(_carrier,shopId)=>({shopId,shopName:'店'+shopId,supplierId:'888',sessionStatus:2}),
     copyImages:async urls=>urls.map(sourceImage=>({sourceImage,ossImage:'https://images.sursung.com/'+encodeURIComponent(sourceImage)})),
@@ -42,7 +43,7 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
           skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
   const progress=[];
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
-  const runner=new PublisherRunner({cloud,api,auth:{token:'x',gwfp:'y'},template,engine,directory,fetcher,
+  const runner=new PublisherRunner({cloud,api,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},template,engine,directory,fetcher,
     onProgress:p=>progress.push(p),sleep:async()=>{},now:()=>100000});
   const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:['manual:123456789']});
   const report={id:'manual:123456789',title:'测试商品',version:'version1',category,issues:[]};

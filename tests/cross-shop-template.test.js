@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import {prepareListing} from '../src/listing-preparation.js';
 import {BatchCache} from '../src/batch-cache.js';
 import {mediaCache} from '../src/product-media.js';
-import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 
 test('跨店复用商品检查时，为目标店匹配自己的尺码模板',async()=>{
   const category=[{id:'11',name:'类目'}],carrier={spu:'123',co:'456'},calls=[];
-  const detail={product:{title:'测试商品'},images:[0,1,2].map(index=>({image_type:'main',sort_order:index,
+  const detail={product:{product_id:'manual:12345678',title:'测试商品'},images:[0,1,2].map(index=>({image_type:'main',sort_order:index,
     source_url:`https://images.sursung.com/${index}.jpg`})),sourceAttributes:[],targetAttributes:[]};
-  const snapshot={specGroups:[{name:'尺码',values:[{id:'v',name:'M',url:''}]}],
+  const snapshot={version:'a'.repeat(64),specGroups:[{name:'尺码',values:[{id:'v',name:'M',url:''}]}],
     skus:[{specIds:['v'],price:'10',stock:4,merchantCode:'code',enabled:true}]};
   const rule={...openSkuRule('尺码大小'),componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:true,supportTemplateSubType:'clothes'}};
   const api={store:async(_carrier,shopId)=>({shopId,supplierId:'456'}),
@@ -32,7 +32,8 @@ test('跨店复用商品检查时，为目标店匹配自己的尺码模板',asy
           skus:[{kid:1,k:'尺码大小',vid:2,v:'M'}]}]}}});
   for(const sizeTemplate of [{id:'source-template'},null]){
     calls.length=0;
-    const result=await prepareListing({api,auth:{token:'x',gwfp:'y'},fetcher,engine,template:{},
+    const result=await prepareListing({cloud:{skuPlan:mockSkuPlan(()=>snapshot)},api,
+      auth:{accountKey:'b'.repeat(64),token:'x',gwfp:'y'},fetcher,engine,template:{},
       metadataCache:new BatchCache(),mediaCache:mediaCache(),isStopped:()=>false,
       target:{shop:{id:'102'},freightId:'77'},report:{category,reusedCheck:true,sizeTemplate,
         sizeTemplateShopId:'101',sizeTemplateAccountMatches:true},detail,snapshot,carrier,supplierSkus:{},

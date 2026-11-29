@@ -7,7 +7,7 @@ import {ParallelStoreRunner} from '../src/parallel-store-runner.js';
 import {PublisherRunner} from '../src/publisher.js';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {SharedProductChecks} from '../src/shared-product-checks.js';
-import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 
 test('50 店同一已预检商品不重复预检，分别提交各店和运费', {timeout:120000},async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'shared-listing-check-'));
@@ -25,7 +25,7 @@ test('50 店同一已预检商品不重复预检，分别提交各店和运费',
     sourceAttributes:[{id:'0',name:'品牌',values:['无品牌']}],targetAttributes:[]};
   let historyReads=0,prechecks=0;
   const cloud={request:async route=>{assert.equal(route,'/api/v1/listing-readiness/query');historyReads++;return {reports:[prior]};},
-    edit:async()=>structuredClone(snapshot),detail:async()=>structuredClone(detail)};
+    edit:async()=>structuredClone(snapshot),detail:async()=>structuredClone(detail),skuPlan:mockSkuPlan(()=>snapshot)};
   const records=new Map(),submitted=[];
   const api={store:async(_carrier,shopId)=>({shopId,supplierId:'88'}),
     platform:async carrier=>records.get(carrier.spu)||{id:'old-'+carrier.spu,itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']},

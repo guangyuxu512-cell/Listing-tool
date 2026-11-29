@@ -3,7 +3,8 @@ import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {selectMainImages} from './product-images.js';
 import {chooseSizeTemplate} from './size-template.js';
-import {planSkuRules,skuCheckResult,skuRuleIssues} from './spec-rule.js';
+import {skuRuleIssues} from './spec-rule.js';
+import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {BatchCache} from './batch-cache.js';
@@ -91,7 +92,7 @@ async function forecastSourceCategory(vendor,shopId,source,detail){
   return matches[0].map(x=>({id:String(x.categoryId),name:String(x.categoryName).trim()}));
 }
 
-export async function inspectProduct({cloud,auth,shopId,groupId,productId,categoryCache=new Map(),propertyCache=new Map(),
+export async function inspectProduct({cloud,auth,shopId,shopName,groupId,productId,categoryCache=new Map(),propertyCache=new Map(),
   ruleCache=new BatchCache(),sizeTemplateCache=new BatchCache(),
   vendor=null,sourceCache=new Map(),fetcher=fetch}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
@@ -134,12 +135,21 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
     report.category=category;
     const leaf=category.at(-1).id,key=shopId+'|'+leaf;
     if(typeof vendor?.productRule==='function'){
-      const rule=await ruleCache.get(['rule',shopId,leaf],()=>vendor.productRule(shopId,leaf));
-      if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
-      const skuPlan=planSkuRules(snapshot,rule);
-      report.skuCheck=skuCheckResult(skuPlan,leaf);
-      report.skuCheckShopId=String(shopId);
-      for(const issue of skuRuleIssues(skuPlan)){report.issues.push(issue.message);report.issueDetails.push(issue);}
+      const checked=await productSkuPlan({cloud,cache:ruleCache,auth,shopId,shopName,categoryId:leaf,productId,snapshot,
+        getRule:()=>vendor.productRule(shopId,leaf)});
+      const rule=checked.rule;
+      if(checked.status!=='rule_unavailable'){
+        const skuPlan=checked.plan;
+        report.skuCheck=checked.skuCheck;
+        report.skuCheckShopId=String(shopId);
+        if(!checked.cached)report.warnings.push('当前 Token 没有共享规格规则缓存权限');
+        for(const issue of skuRuleIssues(skuPlan)){report.issues.push(issue.message);report.issueDetails.push(issue);}
+      }else{
+        const message='平台未返回销售规格规则';
+        report.skuCheck={schemaVersion:1,categoryId:String(leaf),status:'unknown',dimensions:[]};
+        report.skuCheckShopId=String(shopId);
+        report.issues.push(message);report.issueDetails.push({kind:'platform',code:'sku_rule_unknown',tab:'sku',message});
+      }
       for(const issue of platformRuleIssues(rule,snapshot)){report.issues.push(issue.message);report.issueDetails.push(issue);}
       if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
         try {
@@ -149,10 +159,10 @@ export async function inspectProduct({cloud,auth,shopId,groupId,productId,catego
           report.issues.push(message);report.issueDetails.push({kind:'shop',code:'size_template',message});}
       }
     }else{
-      const skuPlan=planSkuRules(snapshot,null);
-      report.skuCheck=skuCheckResult(skuPlan,leaf);
+      const message='平台未返回销售规格规则';
+      report.skuCheck={schemaVersion:1,categoryId:String(leaf),status:'unknown',dimensions:[]};
       report.skuCheckShopId=String(shopId);
-      for(const issue of skuRuleIssues(skuPlan)){report.issues.push(issue.message);report.issueDetails.push(issue);}
+      report.issues.push(message);report.issueDetails.push({kind:'platform',code:'sku_rule_unknown',tab:'sku',message});
     }
     const props=await ruleCache.get(['properties',shopId,leaf],()=>categoryProperties(auth,shopId,leaf,fetcher));
     propertyCache.set(key,props);
