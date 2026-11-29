@@ -77,7 +77,8 @@ function prepareGenericGroups(snapshot,fields,restricted){
       if(!/颜色/.test(text(field.sellPropertyName)))return true;
       const colors=(Array.isArray(field.propertyValues)?field.propertyValues:[])
         .map(option=>text(option.sellPropertyValueName)).filter(name=>name.length>=2&&!/其他/.test(name));
-      return values.every(value=>text(value.url))&&values.some(value=>colors.some(color=>String(value.name).includes(color)));
+      const identified=values.filter(value=>colors.some(color=>String(value.name).includes(color))).length;
+      return identified===values.length || (identified>0&&values.some(value=>text(value.url)));
     });
     if(candidates.length!==1)continue;
     const field=candidates[0];mapped[index]=field;claimed.add(text(field.sellPropertyName));

@@ -159,7 +159,6 @@ test('固定属性不能安全迁移时不删除，也不让不同 SKU 合并',(
   for(const change of [
     x=>{x.specGroups[1].values[0].name='很长的描述'.repeat(6);},
     x=>{x.specGroups[1].values[0].url='https://example.test/attribute.jpg';},
-    x=>{x.specGroups[0].values[0].url='';},
     x=>{x.specGroups[0].values.forEach(value=>{value.name='尺码'+value.id;});},
     x=>{x.skus[1].specIds[0]=x.skus[0].specIds[0];},
     x=>{x.skus[0].specIds[1]='not-the-constant';}
@@ -170,6 +169,14 @@ test('固定属性不能安全迁移时不删除，也不让不同 SKU 合并',(
   }
   const input=shelf(),rule=shelfRule();rule.productSpecRule.requiredSpecDetails[0].supportRemark=false;
   assert.match(planSkuRules(input,rule).issues.join(''),/属性.*无法对应/);
+});
+
+test('平台不强制 SKU 图时保留真实缺图，绝不拿主图补充',()=>{
+  const input=shelf();input.specGroups[0].values[0].url='';
+  const plan=planSkuRules(input,shelfRule());assert.deepEqual(plan.issues,[]);
+  const {payload}=convertFixture(plan.snapshot);applySkuRuleExtras(payload,plan);
+  assert.equal(payload.upsertDouYinData.skuInfo.goodsSku[0].value[0].pic,null);
+  assert.equal(input.specGroups[0].values[0].url,'');
 });
 
 test('平台允许自定义字段时保留原名，仍检查数量及已匹配字段的标准选项',()=>{
