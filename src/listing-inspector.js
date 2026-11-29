@@ -6,7 +6,8 @@ import {isVendorFatal} from './vendor-fatal.js';
 import {safeMessage} from './safe-message.js';
 import {SharedProductChecks} from './shared-product-checks.js';
 import {BatchCache} from './batch-cache.js';
-import {planSkuRules,skuCheckResult,skuRuleIssues} from './spec-rule.js';
+import {skuRuleIssues} from './spec-rule.js';
+import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {chooseSizeTemplate} from './size-template.js';
 import {categoryProperties} from './shops.js';
@@ -27,7 +28,7 @@ export class ListingInspector {
       const cached=this.forceFresh.has(id)?null:await productSnapshot?.(id);
       return cached?.[field]??cloud[field==='snapshot'?'edit':'detail'](id,{signal});
     };
-    this.cachedCloud={categoryTree:(...args)=>cloud.categoryTree(...args),
+    this.cachedCloud={categoryTree:(...args)=>cloud.categoryTree(...args),skuPlan:(...args)=>cloud.skuPlan(...args),
       detail:id=>{if(!this.detailCache.has(id))this.detailCache.set(id,read(id,'detail'));return this.detailCache.get(id);},
       edit:id=>{if(!this.editCache.has(id))this.editCache.set(id,read(id,'snapshot'));return this.editCache.get(id);}};
   }
@@ -98,17 +99,20 @@ export class ListingInspector {
     if(report.reusedCheck && leaf && typeof this.vendor?.productRule==='function'){
       const issues=[];
       try{
-        const rule=await this.currentRuleCache.get(['rule',target.shop.id,leaf],()=>this.vendor.productRule(target.shop.id,leaf));
-        if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
         const [snapshot,detail,properties]=await Promise.all([
           this.cachedCloud.edit(productId),this.cachedCloud.detail(productId),
           this.currentRuleCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(this.auth,target.shop.id,leaf,this.fetcher))]);
         this.propertyCache.set(String(target.shop.id)+'|'+String(leaf),properties);
-        const skuPlan=planSkuRules(snapshot,rule);
-        report.skuCheck=skuCheckResult(skuPlan,leaf);
+        const checked=await productSkuPlan({cloud:this.cloud,cache:this.currentRuleCache,auth:this.auth,
+          shopId:target.shop.id,shopName:target.shop.name,categoryId:leaf,productId,snapshot,
+          getRule:()=>this.vendor.productRule(target.shop.id,leaf)});
+        const rule=checked.rule;
+        const skuPlan=checked.plan;
+        report.skuCheck=checked.skuCheck||{schemaVersion:1,categoryId:String(leaf),status:'unknown',dimensions:[]};
         report.skuCheckShopId=String(target.shop.id);
+        if(checked.status==='checked'&&!checked.cached)report.warnings=[...new Set([...(report.warnings||[]),'当前 Token 没有共享规格规则缓存权限'])];
         issues.push(...platformRuleIssues(rule,snapshot));
-        issues.unshift(...skuRuleIssues(skuPlan));
+        issues.unshift(...(skuPlan?skuRuleIssues(skuPlan):[{kind:'platform',code:'sku_rule_unknown',tab:'sku',message:'平台未返回销售规格规则'}]));
         const data=mergePlatformAttributes(mergePlatformAttributes(detail,report.supplierAttributes||[]),
           [{id:'0',name:'品牌',values:['无品牌']}]);
         const attrs=inspectCategoryAttributes(data,properties);
@@ -134,10 +138,9 @@ export class ListingInspector {
         report.reusedCheck=false;
       }
     }else if(report.reusedCheck){
-      const skuPlan=planSkuRules(null,null);
-      report.skuCheck=skuCheckResult(skuPlan,leaf);
+      report.skuCheck=leaf?{schemaVersion:1,categoryId:String(leaf),status:'unknown',dimensions:[]}:null;
       report.skuCheckShopId=String(target.shop.id);
-      const issues=skuRuleIssues(skuPlan);
+      const issues=[{kind:'platform',code:'sku_rule_unknown',tab:'sku',message:'平台未返回销售规格规则'}];
       report.issues.push(...issues.map(issue=>issue.message));report.issueDetails.push(...issues);
       report.reusedCheck=false;
     }
@@ -151,7 +154,7 @@ export class ListingInspector {
     if(this.cancelled())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
     let report;
     try{
-      report=await this.inspect({cloud:this.cachedCloud,auth:this.auth,shopId:target.shop.id,groupId:target.groupId,
+      report=await this.inspect({cloud:this.cachedCloud,auth:this.auth,shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
         productId,categoryCache:this.categoryCache,propertyCache:this.propertyCache,ruleCache:this.ruleCache,
         sizeTemplateCache:this.sizeTemplateCache,vendor:this.vendor,sourceCache:this.sourceCache,fetcher:this.fetcher});
       if(String(report?.id||'')!==String(productId))throw new Error('商品检查结果与任务商品不一致');

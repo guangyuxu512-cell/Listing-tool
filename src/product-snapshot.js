@@ -24,7 +24,7 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   if(!data)data=await read(report);
   let {detail,snapshot}=data;
   if(!report.version || snapshot.version!==report.version){
-    const latest=await inspect({cloud,auth,shopId:target.shop.id,groupId:target.groupId,
+    const latest=await inspect({cloud,auth,shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
       productId:report.id,vendor:api,fetcher,expectedVersion:snapshot.version});
     if(String(latest?.id||'')!==String(report.id))throw new Error('商品检查结果与任务商品不一致');
     if(!latest?.version||!Array.isArray(latest.issues))throw new Error('商品已更改，重新检查未取得完整结果');

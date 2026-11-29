@@ -54,6 +54,7 @@ export class CloudClient {
   }
   async detail(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)),options); }
   async edit(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)) + '/edit',options); }
+  async skuPlan(body,options) { return this.request('/api/v1/sku-rules/plan',body,options); }
 }
 
 // A worker may lose its parent while a product-library request is in flight.

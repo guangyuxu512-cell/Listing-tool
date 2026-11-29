@@ -4,6 +4,7 @@ import {ParallelStoreRunner} from '../../src/parallel-store-runner.js';
 import {ConversionQueue} from '../../src/conversion-queue.js';
 import {SharedProductChecks} from '../../src/shared-product-checks.js';
 import {ProductBatchCache} from '../../src/product-batch-cache.js';
+import {mockSkuPlan} from './sku-rule-test-helper.js';
 
 let sequence=0,runner;
 const pending=new Map();
@@ -30,7 +31,7 @@ async function acquire(type,key,signal){
 function cloud(){
   const snapshot={version:'v1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
     skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号',enabled:true}]};
-  return {edit:async()=>structuredClone(snapshot),detail:async id=>({product:{product_id:id,source_platform:'douyin',
+  return {edit:async()=>structuredClone(snapshot),skuPlan:mockSkuPlan(()=>snapshot),detail:async id=>({product:{product_id:id,source_platform:'douyin',
     source_product_id:id,group_id:'group',title:id},images:[0,1,2].map(i=>({image_type:'main',sort_order:i,
     source_url:'https://images.sursung.com/'+id+'-'+i+'.jpg'})),sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]})};
 }

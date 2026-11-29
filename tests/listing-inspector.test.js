@@ -4,13 +4,15 @@ import {ListingInspector} from '../src/listing-inspector.js';
 import {makeCheckCache} from '../src/check-cache.js';
 import {checkReports} from '../src/listing-feedback.js';
 import {SharedProductChecks} from '../src/shared-product-checks.js';
+import {mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 
 const group='12345678-1234-1234-1234-123456789012',accountKey='a'.repeat(64),version='b'.repeat(64);
 const ids=['manual:12345678','manual:23456789'],target={shop:{id:'101',name:'测试店'},groupId:group,productIds:ids};
 const report=id=>({id,title:'测试商品',version,issues:[],issueDetails:[],warnings:[],category:[{id:'10',name:'家居'}]});
 const snapshot=()=>({version,category:[{id:'10',name:'家居'}],
   specGroups:[{name:'款式',values:[{id:'a',name:'单件'}]}],skus:[{specIds:['a']}]});
-const cloud={detail:async id=>({product:{product_id:id,group_id:group,title:'测试商品'}}),edit:async()=>snapshot(),categoryTree:async()=>({})};
+const cloud={detail:async id=>({product:{product_id:id,group_id:group,title:'测试商品'}}),edit:async()=>snapshot(),
+  skuPlan:mockSkuPlan(snapshot),categoryTree:async()=>({})};
 const genericRule=()=>({productSpecRule:{supportPropertyDiy:true,requiredSpecDetails:['款式','规格'].map(name=>
   ({sellPropertyName:name,required:false,supportDiy:true,propertyValues:[]}))}});
 const ruleVendor={productRule:async()=>genericRule()};

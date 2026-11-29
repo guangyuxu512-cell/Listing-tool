@@ -1,5 +1,5 @@
 import test from 'node:test';
-import {openSkuRule} from './fixtures/sku-rule-test-helper.js';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -134,18 +134,21 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
 function dataResponse(data){return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});}
 const success=data=>dataResponse({success:true,data});
 function fakePlatform(originalFetch,calls){
+  const snapshot={version:'a'.repeat(64),specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
+    skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
+  const skuPlan=mockSkuPlan(()=>snapshot);
   return async(address,options={})=>{
     const url=new URL(typeof address==='string'?address:address.url);
     if(url.hostname==='127.0.0.1')return originalFetch(address,options);
     const body=options.body?JSON.parse(options.body):null;
     calls.push({origin:url.origin,path:url.pathname,method:options.method||'GET'});
     if(url.origin==='https://example.test'){
+      if(url.pathname.endsWith('/sku-rules/plan'))return dataResponse(await skuPlan(body));
       if(url.pathname.endsWith('/listing-readiness/reports'))return dataResponse({saved:body.reports.length,stale:[],unavailable:[]});
       if(url.pathname.endsWith('/listing-readiness/query'))return dataResponse({reports:[]});
       if(url.pathname.endsWith('/product-groups'))return dataResponse({groups:[{groupId:group,name:'测试分组',productCount:1}]});
       if(url.pathname.endsWith('/products'))return dataResponse({items:[{product_id:product,title:'测试商品'}],total:1});
-      if(url.pathname.endsWith('/edit'))return dataResponse({version:'a'.repeat(64),specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
-        skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]});
+      if(url.pathname.endsWith('/edit'))return dataResponse(snapshot);
       return dataResponse({product:{product_id:product,source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
         images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://images.sursung.com/'+i+'.jpg'})),
         targetCategory:[{id:'11',name:'类目'}],sourceAttributes:[{id:'0',name:'品牌',values:['无品牌']}]});
@@ -206,7 +209,7 @@ test('单独检查整组并回传反馈，不提交上架或修改商品', {time
     const deadline=Date.now()+3000;while(Date.now()<deadline&&!events.some(e=>e.name==='publisher:feedback'))await delay(20);
     assert.ok(calls.some(call=>call.path.endsWith('/listing-readiness/reports')&&call.method==='POST'));
     assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
-    assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/listing-readiness\/(reports|query)$/.test(call.path))
+    assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/(?:listing-readiness\/(?:reports|query)|sku-rules\/plan)$/.test(call.path))
       .every(call=>call.method==='GET'));
   }finally{globalThis.fetch=originalFetch;bit.close();}
 });
@@ -377,7 +380,7 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     assert.equal(result.results.length,1);assert.equal(result.results[0].result.productId,'123456789');
     assert.ok(events.some(event=>event.name==='publisher:remote-state'&&event.value.busy));
     assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
-    assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/listing-readiness\/(reports|query)$/.test(call.path))
+    assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/(?:listing-readiness\/(?:reports|query)|sku-rules\/plan)$/.test(call.path))
       .every(call=>call.method==='GET'));
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });

@@ -127,7 +127,7 @@ export class PublisherRunner {
     record.carrier={spu:carrier.spu,co:carrier.co};
     if(lease?.release?.remoteLeaseId)record.carrierLeaseId=lease.release.remoteLeaseId;
     this.save();
-    const prepared=await prepareListing({api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
+    const prepared=await prepareListing({cloud:this.cloud,api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
       template:this.template,metadataCache:this.metadataCache,mediaCache:this.mediaCache,signal:this.stopSignal.signal,
       isStopped:()=>this.stopRequested,target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
     return submitListing({api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,

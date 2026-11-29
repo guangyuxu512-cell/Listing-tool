@@ -5,7 +5,8 @@ import {clearWhiteGroundImage} from './product-images.js';
 import {applySizeTemplate,chooseSizeTemplate} from './size-template.js';
 import {validatePayload} from './listing-payload.js';
 import {mergePlatformAttributes,platformAttributes} from './source-data.js';
-import {planSkuRules,applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
+import {applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
+import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {fillMissingSkuCodes} from './sku-codes.js';
@@ -24,7 +25,7 @@ function brandName(detail){
 
 // Resolve shop-specific metadata and build a checked payload. This module does
 // not submit a product or write to the product library.
-export async function prepareListing({api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
+export async function prepareListing({cloud,api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
   target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool}){
   const [store,freightData,channel]=await Promise.all([api.store(carrier,target.shop.id),
     metadataCache.get(['freight',target.shop.id],()=>listFreight(auth,target.shop.id,fetcher)),
@@ -48,13 +49,15 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺商品发布规则');
   // Reused preflight results do not prove that another shop has the same SKU
   // rules. This cache is scoped to the current account and expires after 60s.
-  const [rule,properties]=await Promise.all([
-    metadataCache.get(['rule',target.shop.id,leaf],()=>api.productRule(target.shop.id,leaf)),
+  const [checked,properties]=await Promise.all([
+    productSkuPlan({cloud,cache:metadataCache,auth,shopId:target.shop.id,shopName:target.shop.name,
+      categoryId:leaf,productId:detail?.product?.product_id||report.id,snapshot,getRule:()=>api.productRule(target.shop.id,leaf)}),
     metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher))]);
-  if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
+  const rule=checked.rule;
+  if(checked.status==='rule_unavailable')throw new Error('平台未返回销售规格规则');
   // Hash codes from original spec IDs, independent of a shop's conversion.
   const skuCodeSnapshot=snapshot;
-  const skuPlan=planSkuRules(snapshot,rule);
+  const skuPlan=checked.plan;
   const ruleIssues=platformRuleIssues(rule,snapshot);
   ruleIssues.unshift(...skuRuleIssues(skuPlan));
   const attrs=inspectCategoryAttributes(detail,properties);
