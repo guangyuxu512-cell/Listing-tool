@@ -36,6 +36,7 @@ test('一个账号分两轮动态加入 20 店和 50 店，单店失败或结果
         case 'selectStoresInfo':return success(shops.map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
         case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
           {id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+        case 'queryProductUpdateRule':return success({});
         case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
         case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true,categoryRecommendId:'rec'}]}]}]);
         case 'imageResize':return success(body.map(row=>({oldUrl:row.url,newUrl:row.url+'?style=ok'})));

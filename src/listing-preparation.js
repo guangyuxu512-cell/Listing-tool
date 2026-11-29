@@ -3,9 +3,11 @@ import {safeId} from './identifiers.js';
 import {prepareProductMedia} from './product-media.js';
 import {clearWhiteGroundImage} from './product-images.js';
 import {applySizeTemplate,chooseSizeTemplate} from './size-template.js';
-import {adaptAttributes} from './attribute-adapter.js';
 import {validatePayload} from './listing-payload.js';
 import {mergePlatformAttributes,platformAttributes} from './source-data.js';
+import {planSkuRules,applySkuRuleExtras} from './spec-rule.js';
+import {platformRuleIssues} from './platform-rules.js';
+import {inspectCategoryAttributes} from './category-attributes.js';
 
 const clone=value=>JSON.parse(JSON.stringify(value));
 const text=value=>String(value??'').trim();
@@ -40,31 +42,42 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
   const category=report.category;
   if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
+  const leaf=category.at(-1).id;
+  if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺商品发布规则');
+  // Reused preflight results do not prove that another shop has the same SKU
+  // rules. This cache is scoped to the current account and expires after 60s.
+  const [rule,properties]=await Promise.all([
+    metadataCache.get(['rule',target.shop.id,leaf],()=>api.productRule(target.shop.id,leaf)),
+    metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher))]);
+  if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
+  const skuPlan=planSkuRules(snapshot,rule);
+  const ruleIssues=platformRuleIssues(rule,snapshot);
+  if(skuPlan.issues.length)ruleIssues.unshift({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
+    message:'SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；')});
+  const attrs=inspectCategoryAttributes(detail,properties);
+  ruleIssues.push(...attrs.issueDetails);
+  if(ruleIssues.length)throw Object.assign(new Error(ruleIssues.map(issue=>issue.message).join('；')),{issueDetails:ruleIssues});
+  detail=attrs.detail;
+  snapshot=skuPlan.snapshot;
   ({detail,snapshot}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal}));
   if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
   const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
     .sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
   if(!firstImage)throw new Error('商品主图缺失');
-  const leaf=category.at(-1).id,name=brandName(detail);
-  const [properties,brand,forecast]=await Promise.all([
-    metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher)),
+  const name=brandName(detail);
+  const [brand,forecast]=await Promise.all([
     metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
     api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
   ]);
-  detail=adaptAttributes(detail,properties);
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
+  applySkuRuleExtras(payload,skuPlan);
   let sizeTemplate=report.sizeTemplate;
-  const otherShop=report.sizeTemplateShopId && String(report.sizeTemplateShopId)!==String(target.shop.id);
-  const sizeDimension=(snapshot.specGroups||[]).some(group=>/尺码|鞋码|码数/.test(String(group.name||'')));
-  const needsTargetRule=otherShop || report.sizeTemplateAccountMatches===false || report.templateStateUnknown;
-  if(report.reusedCheck && needsTargetRule && (sizeTemplate || sizeDimension)){
-    if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺尺码模板');
-    const rule=await metadataCache.get(['rule',target.shop.id,leaf],()=>api.productRule(target.shop.id,leaf));
-    const requires=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
-    sizeTemplate=requires?chooseSizeTemplate(rule,await metadataCache.get(['size-templates',target.shop.id],
-      ()=>api.sizeTemplates(target.shop.id)),snapshot):null;
-  }
+  const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
+  if(requiresSize && (report.reusedCheck || !sizeTemplate))
+    sizeTemplate=chooseSizeTemplate(rule,await metadataCache.get(['size-templates',target.shop.id],
+      ()=>api.sizeTemplates(target.shop.id)),snapshot);
+  else if(!requiresSize)sizeTemplate=null;
   applySizeTemplate(payload,sizeTemplate);
   validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
   return {sourceBase,payload,category,brand};

@@ -145,3 +145,16 @@ test('平台售后规则需要三包或不支持当前退货选项时，在上�
   assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_option'));
   assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_guarantee'));
 });
+
+test('新版平台 SKU 规则不匹配及必填 3:4 图片，在预检时一起报告',async()=>{
+  const vendor={productRule:async()=>({mainImageThreeFourRule:{required:true},productSpecRule:{supportPropertyDiy:false,
+    requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true},
+      {sellPropertyName:'尺码大小',required:true,supportDiy:false,propertyValues:[{sellPropertyValueName:'均码'}]}]}})};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,
+      is_leaf:x.isLeaf,enable:true}))})};}return {ok:true,json:async()=>({success:true,data:[]})};};
+  const report=await inspectProduct({cloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,
+    productId:'manual:123456789',fetcher});
+  assert.ok(report.issueDetails.some(issue=>issue.code==='sku_platform_rule'&&/尺码大小/.test(issue.message)));
+  assert.ok(report.issueDetails.some(issue=>issue.code==='main_image_three_four'));
+});

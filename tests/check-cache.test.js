@@ -43,11 +43,13 @@ test('旧缓存损坏时仍可使用同版本商品库快照，不沿用损坏�
   assert.deepEqual(result.supplierAttributes,[]);
   assert.equal(result.templateStateUnknown,true);
 });
-test('明确缺失的商品资料可复用，平台或网络暂时错误不能缓存',()=>{
-  const issue={kind:'product',code:'missing_attribute',message:'缺少必填属性：材质',tab:'attributes',fieldId:'12'};
+test('明确缺失的商品资料可复用，类目规则与平台网络问题不能作为固定缺项缓存',()=>{
+  const issue={kind:'product',code:'sku',message:'缺少 SKU 规格',tab:'sku'};
   const blocked={...ready,issues:[issue.message],issueDetails:[issue]};
   const row=history({status:'blocked',issues:[issue],checkCache:makeCheckCache(blocked,account)});
   assert.equal(cachedCheck([row],context).issues[0],issue.message);
+  assert.equal(makeCheckCache({...blocked,issueDetails:[{kind:'product',code:'missing_attribute',
+    message:'缺少必填属性：材质',tab:'attributes',fieldId:'12'}]},account),null);
   assert.equal(makeCheckCache({...blocked,issueDetails:[{kind:'platform',code:'check_unavailable',message:'网络错误'}]},account),null);
 });
 test('缓存不包含 Cookie、Token、链接或来源资料标识',()=>{

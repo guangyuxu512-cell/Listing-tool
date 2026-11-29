@@ -9,7 +9,8 @@ const safeText=(v,max=200,allowEmpty=false)=>{
     !/https?:\/\/|pdc_[A-Za-z0-9_-]+|Bearer\s+|\b(?:cookie|token|authorization)\s*[:=]/i.test(s);
 };
 const stableIssue=issue=>issue?.kind==='product'&&
-  ['product_data','images','category','sku','missing_attribute'].includes(issue.code)&&safeText(issue.message,500);
+  // Required category attributes may change independently of the product.
+  ['product_data','images','category','sku'].includes(issue.code)&&safeText(issue.message,500);
 
 export function makeCheckCache(report,accountKey){
   if(!accountPattern.test(String(accountKey||''))||!report||report.cacheUnavailable||!Array.isArray(report.issues))return null;

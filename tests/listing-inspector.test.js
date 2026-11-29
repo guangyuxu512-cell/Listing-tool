@@ -22,6 +22,32 @@ test('复用商品库的记录，只对未命中商品执行实时检查和回�
   assert.equal(queries,1);assert.equal(checks,1);assert.equal(written.length,1);
 });
 
+test('跨店复用预检时仍核对目标店最新规格规则，变化时回写目标店且不污染其他店',async()=>{
+  const written=[],calls=[];
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[],checkCache:makeCheckCache(report(ids[0]),accountKey)};
+  const snapshot={version,category:[{id:'10',name:'家居'}],
+    specGroups:[{name:'款式',values:[{id:'a',name:'单件'}]}],skus:[{specIds:['a']}]};
+  const vendor={productRule:async shop=>{calls.push(shop);return {productSpecRule:shop==='101'?
+    {supportPropertyDiy:true,requiredSpecDetails:[]}:
+    {supportPropertyDiy:false,requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true}]}};}};
+  const fetcher=async url=>({ok:true,json:async()=>({success:true,data:new URL(url).searchParams.get('shopId')==='102'?
+    [{property_id:'42',property_name:'材质',required:true,type:'text'}]:[]})});
+  const service=new ListingInspector({cloud:{...cloud,edit:async()=>structuredClone(snapshot)},auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,
+    history:async()=>[row],onCheck:async item=>written.push(item)});
+  const first=await service.check(target,ids[0]);
+  const other={...target,shop:{id:'102',name:'另一家店'}};
+  const second=await service.check(other,ids[0]);await service.check(other,ids[0]);
+  assert.deepEqual(first.issues,[]);assert.equal(first.reusedCheck,true);
+  assert.match(second.issues.join(''),/缺少平台必填规格“颜色分类”/);
+  assert.match(second.issues.join(''),/缺少必填属性：材质/);
+  assert.equal(second.reusedCheck,false);
+  assert.deepEqual(calls,['101','102']);
+  const records=checkReports([written[0]],undefined,{accountKey});
+  assert.equal(records.length,1);assert.equal(records[0].shopId,'102');assert.equal(records[0].status,'blocked');
+  assert.equal(records[0].issues[0].code,'sku_platform_rule');
+});
+
 test('旧的商品库通过记录在 50 家店并发时只读取一次，不请求平台预检',async()=>{
   const sharedChecks=new SharedProductChecks();let checks=0,queries=0,edits=0;
   const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,

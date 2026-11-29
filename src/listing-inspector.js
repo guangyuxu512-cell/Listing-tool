@@ -5,6 +5,13 @@ import {cachedCheck} from './check-cache.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {safeMessage} from './safe-message.js';
 import {SharedProductChecks} from './shared-product-checks.js';
+import {BatchCache} from './batch-cache.js';
+import {planSkuRules} from './spec-rule.js';
+import {platformRuleIssues} from './platform-rules.js';
+import {chooseSizeTemplate} from './size-template.js';
+import {categoryProperties} from './shops.js';
+import {mergePlatformAttributes} from './source-data.js';
+import {inspectCategoryAttributes} from './category-attributes.js';
 
 // Owns read-only inspection and its short-lived lookup caches. Publication and
 // durable task state remain with the runner; persistent results stay in PDC.
@@ -12,8 +19,9 @@ export class ListingInspector {
   constructor({cloud,auth,vendor,fetcher,cancelled=()=>false,onCheck=()=>{},inspect=inspectProduct,history=readPlatformHistory,
     formatError=safeMessage,sharedChecks=new SharedProductChecks(),productSnapshot=null,signal}){
     Object.assign(this,{cloud,auth,vendor,fetcher,cancelled,onCheck,inspect,history,formatError,sharedChecks,productSnapshot,signal});
-    this.categoryCache=new Map();this.propertyCache=new Map();this.ruleCache=new Map();
-    this.sizeTemplateCache=new Map();this.sourceCache=new Map();this.detailCache=new Map();this.editCache=new Map();
+    this.currentRuleCache=new BatchCache();
+    this.categoryCache=new Map();this.propertyCache=new Map();this.ruleCache=this.currentRuleCache;
+    this.sizeTemplateCache=this.currentRuleCache;this.sourceCache=new Map();this.detailCache=new Map();this.editCache=new Map();
     this.historyCache=new Map();this.forceFresh=new Set();
     const read=async(id,field)=>{
       const cached=this.forceFresh.has(id)?null:await productSnapshot?.(id);
@@ -67,6 +75,45 @@ export class ListingInspector {
     const leaf=report.category?.at(-1)?.id;
     applyPlatformHistory(report,_productHistory,{shopId:target.shop.id,groupId:target.groupId,
       properties:leaf?(this.propertyCache.get(String(target.shop.id)+'|'+String(leaf))||[]):[]});
+    // A reusable product preflight is not a reusable shop/category rule.
+    // Refresh only the small rule/template metadata, never the full preflight.
+    if(report.reusedCheck && leaf && typeof this.vendor?.productRule==='function'){
+      const issues=[];
+      try{
+        const rule=await this.currentRuleCache.get(['rule',target.shop.id,leaf],()=>this.vendor.productRule(target.shop.id,leaf));
+        if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
+        const [snapshot,detail,properties]=await Promise.all([
+          this.cachedCloud.edit(productId),this.cachedCloud.detail(productId),
+          this.currentRuleCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(this.auth,target.shop.id,leaf,this.fetcher))]);
+        this.propertyCache.set(String(target.shop.id)+'|'+String(leaf),properties);
+        const skuPlan=planSkuRules(snapshot,rule);
+        issues.push(...platformRuleIssues(rule,snapshot));
+        if(skuPlan.issues.length)issues.unshift({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
+          message:'SKU 规格不符合聚水潭规则：'+skuPlan.issues.join('；')});
+        const data=mergePlatformAttributes(detail,report.supplierAttributes||[]);
+        const attrs=inspectCategoryAttributes(data,properties);
+        issues.push(...attrs.issueDetails);
+        report.warnings=[...new Set([...(report.warnings||[]),...attrs.warnings])];
+        if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired){
+          try{
+            const templates=await this.currentRuleCache.get(['size-templates',target.shop.id],()=>this.vendor.sizeTemplates(target.shop.id));
+            report.sizeTemplate=chooseSizeTemplate(rule,templates,snapshot);
+            report.sizeTemplateShopId=String(target.shop.id);report.sizeTemplateAccountMatches=true;
+          }catch(error){if(isVendorFatal(error))throw error;issues.push({kind:'shop',code:'size_template',
+            message:String(error.message||'读取尺码模板失败')});}
+        }else report.sizeTemplate=null;
+      }catch(error){
+        if(isVendorFatal(error)||error?.code==='STOPPED')throw error;
+        issues.push({kind:'platform',code:'check_unavailable',message:String(error.message||'类目规则检查失败')});
+      }
+      if(issues.length){
+        report.issues||=[];report.issueDetails||=[];
+        report.issues.push(...issues.map(issue=>issue.message));report.issueDetails.push(...issues);
+        // This is a new target-shop rejection, not the old shared pass. Write
+        // it back so the product library shows the current outcome.
+        report.reusedCheck=false;
+      }
+    }
     if(notify&&!report.reusedCheck)await this.onCheck({shopId:target.shop.id,shopName:target.shop.name,
       groupId:target.groupId,reports:[report]});
     return report;

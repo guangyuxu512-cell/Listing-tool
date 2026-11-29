@@ -15,7 +15,8 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 界面及入口 | `ui/`、`src/preload.cjs`、`src/main.js` | 展示配置、选择和进度；只通过明确的工作区接口调用业务。 |
 | 工作区 | `src/workspace.js` | 绑定比特窗口，协调连接、检查和任务生命周期；不自行实现 SKU 转换或提交数据校验。 |
 | 选品 | `src/listing-selection.js`、`src/sampling.js`、`src/pending.js` | 验证店铺及分组，排除已成功和待确认商品，按店铺抽样。 |
-| 检查 | `src/listing-inspector.js`、`src/listing-checks.js`、`src/preflight.js`、`src/check-cache.js`、`src/shared-product-checks.js` | 商品资料版本不变时跨店及跨电脑复用已通过的记录；旧通过记录可结合商品库快照重建，单个账号 Worker 中同商品并发检查只执行一次。店铺提交和尺码模板仍分别绑定各自店铺。 |
+| 检查 | `src/listing-inspector.js`、`src/listing-checks.js`、`src/preflight.js`、`src/check-cache.js`、`src/shared-product-checks.js` | 商品资料版本不变时跨店及跨电脑复用已通过的记录；复用时仍以目标店铺和类目重新核对平台规则及属性，短时缓存规则数据。类目属性缺项不能作为永久不变的商品缺项缓存。 |
+| 类目和规格规则 | `src/spec-rule.js`、`src/category-attributes.js`、`src/platform-rules.js` | 根据当前类目规则转换明确的规格名称、标准值与度量单位；仅在可保留全部 SKU 且平台支持备注时迁移固定描述。属性及特殊履约要求各自检查；不确定的信息反馈缺项，不改商品库资料。 |
 | 商品库批量预读 | `src/product-batch-cache.js`、`src/product-snapshot.js` | 选品完成后后台读取本次选中的商品；同一账号的店铺共享商品快照，读取并发受控。使用前复核商品版本，变更则重新读取；每店结束或停止后释放其引用。 |
 | 平台与商品库 | `src/vendor-api.js`、`src/vendor-transport.js`、`src/vendor.js`、`src/cloud.js`、`src/shops.js` | 封装服务请求、会话和响应；聚水潭限速、验证通过已有传输层处理。 |
 | 资料准备 | `src/carrier-catalog.js`、`src/carrier-preparation.js`、`src/carrier-selection.js` | 分账号后台收集、缓存和抽取资料标识；写入前重新确认资料和店铺。缓存不包含 Cookie、Token、商品图片或完整商品包。 |

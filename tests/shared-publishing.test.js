@@ -29,7 +29,8 @@ test('50 店同一已预检商品不重复预检，分别提交各店和运费',
   const api={store:async(_carrier,shopId)=>({shopId,supplierId:'88'}),
     platform:async carrier=>records.get(carrier.spu)||{id:'old-'+carrier.spu,itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']},
     resizeImages:async items=>items.map(item=>({oldUrl:item.url,newUrl:item.url+'?ok=1'})),
-    brand:async()=>({brandId:'5',brandName:'无品牌'}),forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
+    brand:async()=>({brandId:'5',brandName:'无品牌'}),productRule:async()=>({}),
+    forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
     upsert:async body=>{records.set(body.itemSpuId,{...body,id:'new-'+body.itemSpuId});},
     submit:async payload=>{
       const shop=payload.shopReleaseInfo.shopId,expected=String(Number(shop)+700);
