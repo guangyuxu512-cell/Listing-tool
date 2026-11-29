@@ -108,9 +108,9 @@ function prepareGenericGroups(snapshot,fields,restricted){
 // use exactly the same rules, and all unresolved problems can be reported at once.
 export function planSkuRules(snapshot,productRule){
   const rule=productRule?.productSpecRule;
-  if(!rule || typeof rule!=='object')return {snapshot,issues:[],measures:[],notes:[]};
+  if(!rule || typeof rule!=='object')return {snapshot,issues:[],measures:[],notes:[],standards:[]};
   const fields=Array.isArray(rule.requiredSpecDetails)?rule.requiredSpecDetails:[];
-  const issues=[],measures=[],used=new Set();
+  const issues=[],measures=[],standards=[],used=new Set();
   const restricted=rule.supportPropertyDiy===false || (rule.skuStandardization===true&&rule.supportPropertyDiy!==true);
   const prepared=prepareGenericGroups(snapshot,fields,restricted);snapshot=prepared.snapshot;
   const groups=Array.isArray(snapshot?.specGroups)?snapshot.specGroups:[];
@@ -145,10 +145,21 @@ export function planSkuRules(snapshot,productRule){
       }
       if(new Set(adaptedValues.map(value=>clean(value.name))).size!==adaptedValues.length)
         issues.push(`“${name}”的数值转换后出现重复规格`);
-    }else if(field.supportDiy!==true){
-      const options=new Set((Array.isArray(field.propertyValues)?field.propertyValues:[])
-        .map(option=>text(option.sellPropertyValueName)).filter(Boolean));
-      const invalid=values.map(value=>clean(value.name)).filter(value=>!options.has(value));
+    }else{
+      const options=Array.isArray(field.propertyValues)?field.propertyValues:[];
+      const invalid=[];
+      for(const [valueIndex,value] of values.entries()){
+        const label=clean(value.name),matches=options.filter(option=>text(option.sellPropertyValueName)===label);
+        if(matches.length===1){
+          const id=matches[0].sellPropertyValueId,validId=/^[1-9]\d{0,29}$/.test(String(id??''))&&
+            (typeof id!=='number'||Number.isSafeInteger(id));
+          if(validId)standards.push({index,valueIndex,id});
+          else if(field.supportDiy!==true)issues.push(`“${name}”的标准值“${label}”缺少有效的平台选项 ID`);
+        }else if(field.supportDiy!==true){
+          if(matches.length>1)issues.push(`“${name}”的标准值“${label}”对应多个平台选项`);
+          else invalid.push(label);
+        }
+      }
       if(invalid.length)issues.push(`“${name}”有 ${invalid.length} 个值不在平台标准选项中：${invalid.slice(0,3).join('、')}`);
     }
     return name===source&&!valuesChanged?group:{...group,name,...(valuesChanged?{values:adaptedValues}:{})};
@@ -157,7 +168,7 @@ export function planSkuRules(snapshot,productRule){
     const name=text(field.sellPropertyName);
     if(field.required===true&&name&&!used.has(name))issues.push(`缺少平台必填规格“${name}”`);
   }
-  return {snapshot:{...snapshot,specGroups:adaptedGroups},issues:[...new Set(issues)],measures,notes:prepared.notes};
+  return {snapshot:{...snapshot,specGroups:adaptedGroups},issues:[...new Set(issues)],measures,notes:prepared.notes,standards};
 }
 
 // The measurement and remark format mirrors the platform's own SKU form.
@@ -173,6 +184,18 @@ export function applySkuRuleExtras(payload,plan){
     const value=dimensions?.[item.index]?.value?.[item.valueIndex];
     if(!value)throw new Error('SKU 规格备注与商品规格不一致');
     value.labelNote=item.note;
+  }
+  // 聚水潭用本地 kid/vid 关联规格组合；选中平台标准值时另带 realVid。
+  // 不能把本地 vid 直接替换为平台选项 ID，否则组合和图片会错位。
+  const rows=payload?.upsertDouYinData?.skuInfo?.goodsSkuDetail;
+  for(const item of plan.standards||[]){
+    const dimension=dimensions?.[item.index],value=dimension?.value?.[item.valueIndex];
+    if(dimension?.name===undefined||value?.value===undefined||!Array.isArray(rows))
+      throw new Error('平台标准规格与 SKU 组合不一致');
+    for(const row of rows){
+      const selected=(row.skus||[]).find(sku=>String(sku.kid)===String(dimension.name)&&String(sku.vid)===String(value.value));
+      if(selected)selected.realVid=item.id;
+    }
   }
   return payload;
 }

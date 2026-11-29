@@ -89,6 +89,36 @@ test('只能选择标准值时必须精确匹配，不把加大自动猜成均�
   assert.match(plan.issues.join(''),/不在平台标准选项中/);
 });
 
+test('标准规格值带上平台真实选项 ID，同时保留本地 SKU 组合和图片对应',()=>{
+  const input={specGroups:[{name:'颜色分类',values:[{id:'c1',name:'红色',url:'https://example.test/red.jpg'},
+    {id:'c2',name:'蓝色',url:'https://example.test/blue.jpg'}]},
+    {name:'尺码',values:[{id:'size',name:'均码',url:''}]}],
+    skus:[{specIds:['c1','size'],price:'10.00',stock:4,merchantCode:'a',enabled:true},
+      {specIds:['c2','size'],price:'11.00',stock:5,merchantCode:'b',enabled:true}]};
+  const before=structuredClone(input),plan=planSkuRules(input,apronRule());
+  assert.deepEqual(plan.issues,[]);assert.deepEqual(input,before);
+  const {payload,category,carrier}=convertFixture(plan.snapshot),sku=payload.upsertDouYinData.skuInfo;
+  const localSize=sku.goodsSku[1].value[0].value;
+  assert.notEqual(String(localSize),'1');
+  applySkuRuleExtras(payload,plan);
+  assert.ok(sku.goodsSkuDetail.every(row=>row.skus[1].realVid==='1'&&row.skus[1].vid===localSize));
+  assert.deepEqual(sku.goodsSkuDetail.map(row=>row.itemNo),['a','b']);
+  assert.equal(validatePayload(payload,{shopId:'99',freightId:'77',carrier,category,snapshot:plan.snapshot,
+    supplierSkus:{},requiresSupplier:false,saleType:0}),true);
+});
+
+test('标准值缺少 ID 或同名对应多个 ID 时报告问题，不能随意选一个',()=>{
+  const input={specGroups:[{name:'颜色分类',values:[{id:'c',name:'红色'}]},
+    {name:'尺码大小',values:[{id:'s',name:'均码'}]}],skus:[{specIds:['c','s']}]};
+  const rule=apronRule(),sizes=rule.productSpecRule.requiredSpecDetails[1].propertyValues;
+  delete sizes[0].sellPropertyValueId;
+  assert.match(planSkuRules(input,rule).issues.join(''),/缺少有效的平台选项 ID/);
+  sizes[0].sellPropertyValueId='1';sizes.push({sellPropertyValueName:'均码',sellPropertyValueId:'2'});
+  assert.match(planSkuRules(input,rule).issues.join(''),/对应多个平台选项/);
+  sizes.pop();sizes[0].sellPropertyValueId=9007199254740992;
+  assert.match(planSkuRules(input,rule).issues.join(''),/缺少有效的平台选项 ID/);
+});
+
 test('容量必须有真实单位、满足精度和范围，不完整多模块规则不会乱填',()=>{
   const input=mug();for(const bad of ['300','300克','0ml','10001ml','3.141ml']){
     input.specGroups[1].values[0].name=bad;
