@@ -8,6 +8,7 @@ import {mergePlatformAttributes,platformAttributes} from './source-data.js';
 import {planSkuRules,applySkuRuleExtras} from './spec-rule.js';
 import {platformRuleIssues} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
+import {fillMissingSkuCodes} from './sku-codes.js';
 
 const clone=value=>JSON.parse(JSON.stringify(value));
 const text=value=>String(value??'').trim();
@@ -51,6 +52,8 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
     metadataCache.get(['rule',target.shop.id,leaf],()=>api.productRule(target.shop.id,leaf)),
     metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher))]);
   if(!rule || typeof rule!=='object')throw new Error('读取店铺商品发布规则失败');
+  // Hash codes from original spec IDs, independent of a shop's conversion.
+  const skuCodeSnapshot=snapshot;
   const skuPlan=planSkuRules(snapshot,rule);
   const ruleIssues=platformRuleIssues(rule,snapshot);
   if(skuPlan.issues.length)ruleIssues.unshift({kind:'compatibility',code:'sku_platform_rule',tab:'sku',
@@ -73,6 +76,7 @@ export async function prepareListing({api,auth,fetcher,engine,template,metadataC
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
   applySkuRuleExtras(payload,skuPlan);
+  fillMissingSkuCodes(payload,skuCodeSnapshot,detail?.product?.product_id);
   let sizeTemplate=report.sizeTemplate;
   const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
   if(requiresSize && (report.reusedCheck || !sizeTemplate))

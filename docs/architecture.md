@@ -27,6 +27,7 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 记录与恢复 | `src/journal-store.js`、`src/account-journal.js`、`src/recovery.js` | 各店及账号的任务记录使用统一的原子文件写入；待确认资料使用随文件版本失效的内存索引，恢复时按账号、店铺和任务核对，未知结果保留待确认。 |
 | 自动继续 | `src/job-stop-reason.js`、`src/resume-plan.js`、`src/resume-windows.js` | 分别记录停止原因、保存原任务路由并筛选排队商品、重启后恢复原比特窗口；限频和网络中断退避重试，单店明确发品额度用完时只等待该店。 |
 | 数据转换与校验 | `engine/`、`src/product-media.js`、`src/product-images.js`、`src/listing-payload.js` | 在内存或独立转换进程中准备资料，提交前核对店铺、运费、SKU、图片和上架方式；不回写商品包。 |
+| SKU 商家编码 | `src/sku-codes.js` | 保留原有编码；空编码根据商品 ID 和规格 ID 生成稳定值，避免不同商品重复使用序号式临时编码。 |
 | 反馈 | `src/listing-feedback.js`、`src/feedback-delivery.js`、`src/platform-history.js` | 生成、持久化和发送商品库反馈；网络失败时只重发反馈，不重复上架。 |
 | 远程任务 | `remote-control/relay_contract.py`、`remote-control/relay_store.py`、`remote-control/relay_http.py`、`src/remote-agent.js`、`src/store-remote-agent.js`、`src/workspace-remote.js`、`src/workspace-remote-jobs.js` | 服务端分别负责请求校验、任务存储及 HTTP 路由；客户端分别负责领取回传和独立任务的追加恢复，复用桌面端检查和提交逻辑。 |
 
