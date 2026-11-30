@@ -155,6 +155,46 @@ test('候选资料已失效时在写入前换一条，不把商品记为失败',
   assert.equal(coordinator.carriers.size,0);
 });
 
+test('原货源存在但发布资料为空时，写入前切换到其他已准备资料',async t=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;
+  f.prepared.carrierCandidates=[{spu:'source-spu',co:'123'},{spu:'prepared',co:'987'}];
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  const platform=f.runner.api.platform,seen=[];
+  f.runner.api.platform=async carrier=>{seen.push(carrier.spu);return carrier.spu==='source-spu'?null:platform(carrier);};
+  f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success',job.tasks[0].message);
+  assert.deepEqual(job.tasks[0].carrier,{spu:'prepared',co:'987'});
+  assert.equal(job.tasks[0].carrierFallback,true);
+  assert.deepEqual(seen,['source-spu','prepared','prepared']);
+  assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('原货源资料不可用且资料池为空时暂缓，不使用固定资料或写入',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;f.prepared.carrierCandidates=[];
+  f.runner.api.platform=async()=>null;f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.match(job.tasks[0].message,/原货源资料不可用/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('供应商禁止分销时不切换资料绕过限制',async t=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  f.runner.api.findSource=async()=>{throw Object.assign(new Error('供应商已禁止分销该商品'),{code:'SOURCE_FORBIDDEN'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/禁止分销/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);assert.equal(coordinator.carriers.size,0);
+});
+
 test('逐件检查后立即提交，未通过的商品只记录检查失败并继续',async()=>{
   const f=fixture(),first='manual:123456789',second='manual:987654321',third='manual:111111111',order=[];
   const base=f.prepared.results[0].reports[0];

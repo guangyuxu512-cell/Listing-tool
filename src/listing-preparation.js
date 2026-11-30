@@ -32,13 +32,14 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
     api.platform(carrier)]);
   const freight=freightData.items.find(item=>item.id===target.freightId);
   if(!freight)throw new Error('运费模板已不可用');
+  const invalidSourceCode=usingPool?'CARRIER_INVALID':requiresSupplier?'SOURCE_BASE_UNAVAILABLE':'';
   if(channel && ((channel.itemSpuId!=null&&String(channel.itemSpuId)!==carrier.spu)||
     (channel.itemCoId!=null&&String(channel.itemCoId)!==carrier.co)))
-    throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:usingPool?'CARRIER_INVALID':''});
+    throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:invalidSourceCode});
   let sourceBase=channel,originalSupplier=false;
   if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;originalSupplier=true;}}
   if(!sourceBase || typeof sourceBase!=='object'||Array.isArray(sourceBase))
-    throw Object.assign(new Error('聚水潭商品资料不可用'),{code:usingPool?'CARRIER_INVALID':''});
+    throw Object.assign(new Error('聚水潭商品资料不可用'),{code:invalidSourceCode});
   // channel is a mutable publishing carrier, not evidence of original goods.
   if(requiresSupplier && originalSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
   detail=mergePlatformAttributes(detail,[{id:'0',name:'品牌',values:['无品牌']}]);

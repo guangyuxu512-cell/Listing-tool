@@ -190,7 +190,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
       const notification=await notifyCompletion(finished,vendor.profileName);
       const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
-        shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
+        shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,
+        carrierFallback:!!t.carrierFallback,result:t.result||null}));
       const reason=finished.stopReason||null;
       const result=error ? {status:'error',error:safeMessage(error),stopReason:reason,tasks} :
         {status:job.status,stopReason:reason,tasks};
