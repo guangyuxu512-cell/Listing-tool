@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {CarrierCatalog,CARRIER_CACHE_MS} from '../src/carrier-catalog.js';
+import {CarrierCatalog,CARRIER_CACHE_MS,CARRIER_SCAN_GAP_MS} from '../src/carrier-catalog.js';
 
 const account='a'.repeat(64);
 function fixture(){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'carrier-catalog-'));
-  let clock=1_000_000, lists=0, platformReads=0, baseReads=0;
+  let clock=1_000_000, lists=0, platformReads=0, baseReads=0;const waits=[];
   const rows=[{itemSpuId:'商品一',itemCoId:'101'},
     {itemSpuId:'商品一',itemCoId:'101'},{itemSpuId:'商品二',itemCoId:'102'},
     {itemSpuId:'被禁商品',itemCoId:'103',partnerCanSee:false},
@@ -17,8 +17,8 @@ function fixture(){
   const api={listSources:async()=>{lists++;return rows;},
     platform:async row=>{platformReads++;return row.spu==='商品一'?{id:'existing'}:null;},
     supplier:async row=>{baseReads++;return row.spu==='商品二'?{id:'base'}:null;}};
-  const catalog=new CarrierCatalog({directory,accountKey:account,now:()=>clock,pick:()=>0});
-  return {directory,catalog,api,counts:()=>({lists,platformReads,baseReads}),advance:ms=>{clock+=ms;}};
+  const catalog=new CarrierCatalog({directory,accountKey:account,now:()=>clock,pick:()=>0,sleep:async ms=>{waits.push(ms);}});
+  return {directory,catalog,api,waits,counts:()=>({lists,platformReads,baseReads}),advance:ms=>{clock+=ms;}};
 }
 
 test('后台资料准备过滤禁用、无效和重复记录，允许只有基础资料的商品',async t=>{
@@ -75,9 +75,22 @@ test('缓存 5000 条只需分页读取和少量后台核验，不保存图片�
     platform:async()=>{checks++;return {id:'verified'};},supplier:async()=>null};
   const rows=await f.catalog.refresh(api);
   assert.equal(rows.length,5000);assert.equal(pages,250);assert.equal(checks,20);
+  assert.equal(f.waits.length,249+20);assert.ok(f.waits.every(ms=>ms===CARRIER_SCAN_GAP_MS));
   const file=path.join(f.directory,'carrier-catalog.json'),bytes=fs.readFileSync(file);
   assert.ok(bytes.length<750_000);assert.doesNotMatch(bytes.toString(),/never-save|https:/);
   t.diagnostic('5000 条模拟候选标识占用 '+bytes.length+' 字节');
+});
+
+test('后台间隔等待可立即取消，保留已保存的资料',async t=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'carrier-catalog-'));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const controller=new AbortController();let entered;
+  const waiting=new Promise(resolve=>{entered=resolve;});
+  const catalog=new CarrierCatalog({directory,accountKey:account,sleep:async(_ms,_value,{signal})=>{
+    entered();await new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));
+  }});
+  const api={listSources:async()=>Array.from({length:20},(_,i)=>({itemSpuId:String(i+1),itemCoId:'11'}))};
+  const task=catalog.refresh(api,{signal:controller.signal});await waiting;controller.abort();
+  await assert.rejects(task,{code:'STOPPED'});assert.equal(catalog.snapshot().length,20);
 });
 
 test('旧容量缓存升级后重新扫描，新容量完成后短期内复用',async t=>{
