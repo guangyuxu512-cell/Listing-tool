@@ -7,7 +7,7 @@ import {validatePayload} from './listing-payload.js';
 import {mergePlatformAttributes,platformAttributes} from './source-data.js';
 import {applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
 import {productSkuPlan} from './sku-rule-client.js';
-import {platformRuleIssues} from './platform-rules.js';
+import {platformRuleIssues,applyPlatformSkuPictureRule} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {fillMissingSkuCodes} from './sku-codes.js';
 
@@ -78,6 +78,7 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
   applySkuRuleExtras(payload,skuPlan);
+  applyPlatformSkuPictureRule(payload,rule);
   fillMissingSkuCodes(payload,skuCodeSnapshot,detail?.product?.product_id);
   let sizeTemplate=report.sizeTemplate;
   const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;

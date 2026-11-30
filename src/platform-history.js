@@ -44,10 +44,10 @@ export function applyPlatformHistory(report,history,{shopId,groupId,properties=[
     const message='平台上次要求：SKU 最高价不超过最低价的 '+limits[0]+' 倍（商品未更改）';
     report.issues.push(message);report.issueDetails.push({kind:'product',code:'sku_price_ratio',tab:'sku',message});
   }
-  if(messages.some(message=>/sku\s*图无法部分上传/i.test(message))&&
-      !report.issueDetails.some(issue=>issue.code==='sku_images_partial')){
-    const message='平台上次提示 SKU 图片不能部分上传，请核对并补齐或清空 SKU 图片（商品未更改）';
-    report.issues.push(message);report.issueDetails.push({kind:'product',code:'sku_images_partial',tab:'sku',message});
+  if(messages.some(message=>/sku\s*图无法部分上传/i.test(message))){
+    const message='平台上次提示 SKU 图片部分上传，本次会按当前类目规则处理';
+    report.warnings ||= [];
+    if(!report.warnings.includes(message))report.warnings.push(message);
   }
   return report;
 }

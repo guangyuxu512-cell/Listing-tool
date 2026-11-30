@@ -34,3 +34,12 @@ export function platformRuleIssues(rule,snapshot){
     add('after_sale_guarantee','此类目需要三包服务，上架工具尚未配置');
   return issues;
 }
+
+// 聚水潭的表单在此类目不支持明细图时，将每行的 pic 置空；规格值图
+// 和 specPic 仍是独立字段，必须保留商品真实图片。
+export function applyPlatformSkuPictureRule(payload,rule){
+  if(rule?.skuRule?.skuPictureRule?.support!==false)return payload;
+  const rows=payload?.upsertDouYinData?.skuInfo?.goodsSkuDetail;
+  if(Array.isArray(rows))for(const row of rows)row.pic=null;
+  return payload;
+}

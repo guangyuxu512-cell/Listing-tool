@@ -240,6 +240,18 @@ test('数值属性规则从实际发布准备传到转换器，保留商品库�
   assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='2458').values[0],'6.1cm');
 });
 
+test('平台不支持 SKU 明细图时，实际提交前清除明细图字段',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.api.productRule=async()=>({...openSkuRule('规格'),skuRule:{skuPictureRule:{support:false}}});
+  const engine=f.runner.engine,upsert=f.runner.api.upsert;
+  f.runner.engine=async input=>{const payload=await engine(input);
+    payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].pic='https://example.test/real-sku.jpg';return payload;};
+  let picture;f.runner.api.upsert=async update=>{picture=update.skuInfo.goodsSkuDetail[0].pic;return upsert(update);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success',job.tasks[0].message);assert.equal(picture,null);
+});
+
 test('短时间复用预检货源定位，但仍重新读取 SKU 供货价',async()=>{
   const f=fixture();let finds=0,details=0;
   const find=f.runner.api.findSource,detail=f.runner.api.detail;

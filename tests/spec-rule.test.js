@@ -5,7 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {planSkuRules} from './fixtures/legacy-sku-rule-planner.js';
 import {applySkuRuleExtras} from '../src/spec-rule.js';
 import {validatePayload} from '../src/listing-payload.js';
-import {platformRuleIssues} from '../src/platform-rules.js';
+import {platformRuleIssues,applyPlatformSkuPictureRule} from '../src/platform-rules.js';
 import {prepareListing} from '../src/listing-preparation.js';
 import {BatchCache} from '../src/batch-cache.js';
 import {mediaCache} from '../src/product-media.js';
@@ -314,4 +314,23 @@ test('按当前规则检查 SKU 图和店铺履约要求，不用主图冒充 SK
   assert.equal(platformRuleIssues(rule,input).some(issue=>issue.code==='sku_images_missing'),false);
   input.specGroups[0].values[1].url='https://example.test/sku.jpg';
   assert.equal(platformRuleIssues(rule,input).some(issue=>issue.code==='sku_images_missing'),true);
+});
+
+test('类目不支持 SKU 明细图时只清空明细字段，规格图和 SKU 数据保持不变',()=>{
+  const original=mug(),plan=planSkuRules(original,mugRule());
+  const {payload,category,carrier}=convertFixture(plan.snapshot);
+  const sku=payload.upsertDouYinData.skuInfo;
+  const dimensionPictures=structuredClone(sku.goodsSku),specPic=payload.upsertDouYinData.specPic;
+  assert.ok(sku.goodsSkuDetail.some(row=>row.pic));
+  const prices=sku.goodsSkuDetail.map(row=>[row.price,row.quantity,row.itemNo]);
+  applyPlatformSkuPictureRule(payload,{skuRule:{skuPictureRule:{support:false}}});
+  assert.ok(sku.goodsSkuDetail.every(row=>row.pic===null));
+  assert.deepEqual(sku.goodsSku,dimensionPictures);
+  assert.equal(payload.upsertDouYinData.specPic,specPic);
+  assert.deepEqual(sku.goodsSkuDetail.map(row=>[row.price,row.quantity,row.itemNo]),prices);
+  assert.equal(validatePayload(payload,{shopId:'99',freightId:'77',carrier,category,snapshot:plan.snapshot,
+    supplierSkus:{},requiresSupplier:false,saleType:0}),true);
+  const supported={upsertDouYinData:{skuInfo:{goodsSkuDetail:[{pic:'real-sku-image'}]}}};
+  applyPlatformSkuPictureRule(supported,{skuRule:{skuPictureRule:{support:true}}});
+  assert.equal(supported.upsertDouYinData.skuInfo.goodsSkuDetail[0].pic,'real-sku-image');
 });
