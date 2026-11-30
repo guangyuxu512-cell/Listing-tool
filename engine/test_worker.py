@@ -105,6 +105,55 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(value['value'],[])
         self.assertEqual(value['options'],[])
 
+    def test_numeric_measurements_keep_source_values_in_all_payload_copies(self):
+        cases=json.loads((self.root.parent / 'tests' / 'fixtures' / 'category-measure.json').read_text(encoding='utf-8'))
+        self.data['measurePlans']={}
+        for case in cases:
+            prop=case['property']
+            self.data['properties'].append(prop)
+            self.data['detail']['sourceAttributes'].append({'id':str(prop['property_id']),
+                'name':prop['property_name'],'values':[case['value']]})
+            self.data['measurePlans'][str(prop['property_id'])]=case['plan']
+        before=json.dumps(self.data,ensure_ascii=False,sort_keys=True)
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        payload=result['payload']
+        for case in cases:
+            pid=str(case['property']['property_id'])
+            for holder in (payload,payload['product'],payload['upsertDouYinData']):
+                field=holder['newProductFormat'][pid]
+                self.assertEqual(field['value'],case['plan'])
+                self.assertEqual(field['options'][0]['name'],case['value'])
+                self.assertEqual(field['options'][0]['measureInfo']['template_id'],case['plan']['templateId'])
+        self.assertEqual(json.dumps(self.data,ensure_ascii=False,sort_keys=True),before)
+
+    def test_measure_plan_must_match_source_and_shop_rules(self):
+        case=json.loads((self.root.parent / 'tests' / 'fixtures' / 'category-measure.json').read_text(encoding='utf-8'))[0]
+        self.data['properties'].append(case['property'])
+        self.data['detail']['sourceAttributes'].append({'id':'2458','name':'直径','values':['6.1cm']})
+        self.data['measurePlans']={'2458':case['plan']}
+        for mutate in (
+            lambda p:p['moduleList'][0].update(unitValue='8'),
+            lambda p:p['moduleList'][0]['unit'].update(value=90),
+            lambda p:p['moduleList'][0].update(unitValue='6.123'),
+            lambda p:p.update(templateId=999),
+        ):
+            plan=copy.deepcopy(case['plan']);mutate(plan);self.data['measurePlans']['2458']=plan
+            code,result=self.run_worker()
+            self.assertNotEqual(code,0,result)
+            self.assertIn('直径',result['error'])
+
+    def test_legacy_material_percentage_measure_keeps_existing_conversion(self):
+        self.data['detail']['sourceAttributes'].append({'id':'20','name':'面料','values':['棉100%']})
+        self.data['properties'].append({'property_id':20,'property_name':'面料','type':'measure','required':True,
+            'measure_templates':[{'template_id':3,'value_modules':[
+                {'module_id':1,'values':[{'value_name':'棉'}]},
+                {'module_id':2,'units':[{'unit_name':'%','unit_id':'9'}]}]}]})
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        self.assertEqual(result['payload']['newProductFormat']['20']['value'][0]['material'],'棉')
+        self.assertEqual(result['payload']['newProductFormat']['20']['value'][0]['unitValue'],'100')
+
     def use_multiple_dimensions(self):
         self.data['snapshot']['specGroups']=[
             {'name':'颜色','values':[{'id':'r','name':'红','url':''},{'id':'b','name':'蓝','url':''}]},

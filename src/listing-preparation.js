@@ -75,7 +75,7 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
     metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
     api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
   ]);
-  const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,store,freight,brand,carrier,
+  const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
   applySkuRuleExtras(payload,skuPlan);
   fillMissingSkuCodes(payload,skuCodeSnapshot,detail?.product?.product_id);

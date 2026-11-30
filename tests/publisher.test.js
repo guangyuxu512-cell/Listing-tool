@@ -225,6 +225,21 @@ test('确定等价的属性单位同时用于实际提交转换，商品库原�
   assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='20').values[0],'500毫升');
 });
 
+test('数值属性规则从实际发布准备传到转换器，保留商品库原值',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  const originalDetail=f.runner.cloud.detail,originalFetch=f.runner.fetcher,originalEngine=f.runner.engine;
+  const sample=JSON.parse(fs.readFileSync(new URL('./fixtures/category-measure.json',import.meta.url),'utf8'))[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const detail=await originalDetail(...args);
+    detail.sourceAttributes.push({id:'2458',name:'直径',values:['6.1cm']});return detail;};
+  f.runner.fetcher=async(url,options)=>url.includes('getCateProperty')?{ok:true,json:async()=>({success:true,data:[
+    {property_id:'0',property_name:'品牌',required:true},sample.property]})}:originalFetch(url,options);
+  let captured;f.runner.engine=async input=>{captured=structuredClone(input.measurePlans);return originalEngine(input);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.deepEqual(captured['2458'],sample.plan);
+  assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='2458').values[0],'6.1cm');
+});
+
 test('短时间复用预检货源定位，但仍重新读取 SKU 供货价',async()=>{
   const f=fixture();let finds=0,details=0;
   const find=f.runner.api.findSource,detail=f.runner.api.detail;

@@ -39,3 +39,19 @@ test('重复的已有缺项不增加，查询按接口上限分批',async()=>{
     Array.from({length:401},(_,i)=>String(10000000+i)),{cancelled:()=>stopped}),/已停止/);
   assert.equal(calls,1);
 });
+
+test('同店同版本的真实价格比例和部分 SKU 图失败可提前反馈，绝不修改商品',()=>{
+  const price={...previous,issues:[{message:'商品创建失败: 该商品各SKU售卖价，最高价需在最低价的2.5倍以内，请修改后再提交。'}]};
+  const image={...previous,issues:[{message:'聚水潭未成功（5000）：由于平台接口限制，sku图无法部分上传，请补全sku图或清空sku图后上架'}]};
+  const original=JSON.stringify([price,image]);
+  const report=applyPlatformHistory(base(),[price,image],{shopId,groupId});
+  assert.equal(report.issueDetails.find(issue=>issue.code==='sku_price_ratio').tab,'sku');
+  assert.match(report.issues.join(''),/2\.5 倍/);
+  assert.equal(report.issueDetails.find(issue=>issue.code==='sku_images_partial').tab,'sku');
+  assert.equal(JSON.stringify([price,image]),original);
+  assert.equal(classifyListingIssue(price.issues[0].message).code,'sku_price_ratio');
+  assert.equal(classifyListingIssue(image.issues[0].message).code,'sku_images_partial');
+  assert.equal(classifyListingIssue('上架失败：图片审核中，平台审核较慢').code,'image_review_pending');
+  for(const row of [{...price,version:'b'.repeat(64)},{...image,shopId:'102'},{...price,status:'unknown'}])
+    assert.deepEqual(applyPlatformHistory(base(),[row],{shopId,groupId}).issues,[]);
+});

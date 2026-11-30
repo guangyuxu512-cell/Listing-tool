@@ -1,9 +1,10 @@
 import {adaptAttributes} from './attribute-adapter.js';
+import {categoryMeasureValue} from './category-measure.js';
 
 // Check against the target shop's current category schema. The adapter only
 // builds an in-memory view; it never edits the product-library record.
 export function inspectCategoryAttributes(detail,properties){
-  const adapted=adaptAttributes(detail,properties),issues=[],issueDetails=[],warnings=[];
+  const adapted=adaptAttributes(detail,properties),issues=[],issueDetails=[],warnings=[],measurePlans={};
   const attributes=(Array.isArray(adapted.targetAttributes)&&adapted.targetAttributes.length)?adapted.targetAttributes:
     (Array.isArray(adapted.sourceAttributes)?adapted.sourceAttributes:[]);
   const missing=[],invalid=[],omitted=[];
@@ -22,7 +23,13 @@ export function inspectCategoryAttributes(detail,properties){
       return !allowed.has(value)&&parts.length>1&&parts.every(x=>allowed.has(x))?parts:[value];
     });
     const invalidSelect=['select','multi_select'].includes(kind)&&String(prop.diy_type||0)!=='1'&&values.some(x=>!allowed.has(x));
-    const invalidMeasure=['measure','multi_value_measure','multi_value'].includes(kind)&&!(/\d+(?:\.\d+)?\s*%\s*$/.test(values[0]));
+    const measure=kind==='measure'&&values.length===1?categoryMeasureValue(prop,values[0]):null;
+    if(measure)measurePlans[pid]=measure;
+    // Preserve the existing material-plus-percentage converter alongside the
+    // new numeric-template path; it has a different platform value shape.
+    const legacyMeasure=/\d+(?:\.\d+)?\s*%\s*$/.test(values[0]);
+    const invalidMeasure=kind==='measure'?!(measure||legacyMeasure):
+      ['multi_value_measure','multi_value'].includes(kind)&&!(/\d+(?:\.\d+)?\s*%\s*$/.test(values[0]));
     if(invalidSelect||invalidMeasure){(prop.required?invalid:omitted).push(name);
       if(prop.required)issueDetails.push({kind:'compatibility',code:'attribute_unmatched',
         message:'必填属性无法匹配：'+name,tab:'attributes',fieldId:pid});}
@@ -30,5 +37,5 @@ export function inspectCategoryAttributes(detail,properties){
   if(missing.length)issues.push('缺少必填属性：'+missing.join('、'));
   if(invalid.length)issues.push('必填属性无法匹配：'+invalid.join('、'));
   if(omitted.length)warnings.push('可选属性无法转换，将留空：'+omitted.join('、'));
-  return {detail:adapted,issues,issueDetails,warnings};
+  return {detail:adapted,issues,issueDetails,warnings,measurePlans};
 }

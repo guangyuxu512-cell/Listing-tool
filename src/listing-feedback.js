@@ -12,6 +12,12 @@ export function classifyListingIssue(value){
   if(/售后服务|保修/.test(message))return {kind:'compatibility',code:'after_sale',message};
   if(/缺少必填属性|类目属性需完善|类目属性填写不完整\s*[，,]?\s*请补充/.test(message))
     return {kind:'product',code:'missing_attribute',message,tab:'attributes'};
+  if(/图片审核中|图片长时间未通过审核/.test(message))
+    return {kind:'platform',code:'image_review_pending',message,tab:'images'};
+  if(/sku\s*图无法部分上传/i.test(message))
+    return {kind:'product',code:'sku_images_partial',message,tab:'sku'};
+  if(/各\s*SKU\s*售卖价[\s\S]{0,40}?最高价需在最低价的\s*\d+(?:\.\d+)?\s*倍以内/i.test(message))
+    return {kind:'product',code:'sku_price_ratio',message,tab:'sku'};
   if(/主图|详情图|SKU图|规格图/.test(message))return {kind:'product',code:'images',message,tab:'images'};
   if(/缺少.*类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message))
     return {kind:'product',code:'category',message,tab:'base',fieldId:'category'};
