@@ -155,6 +155,69 @@ test('候选资料已失效时在写入前换一条，不把商品记为失败',
   assert.equal(coordinator.carriers.size,0);
 });
 
+test('原货源存在但发布资料为空时，写入前切换到其他已准备资料',async t=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;
+  f.prepared.carrierCandidates=[{spu:'source-spu',co:'123'},{spu:'prepared',co:'987'}];
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  const platform=f.runner.api.platform,seen=[];
+  f.runner.api.platform=async carrier=>{seen.push(carrier.spu);return carrier.spu==='source-spu'?null:platform(carrier);};
+  f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success',job.tasks[0].message);
+  assert.deepEqual(job.tasks[0].carrier,{spu:'prepared',co:'987'});
+  assert.equal(job.tasks[0].carrierFallback,true);
+  assert.deepEqual(seen,['source-spu','prepared','prepared']);
+  assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('原货源资料不可用且资料池为空时暂缓，不使用固定资料或写入',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;f.prepared.carrierCandidates=[];
+  f.runner.api.platform=async()=>null;f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.match(job.tasks[0].message,/原货源资料不可用/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('两家店同时切换原货源时独立占用资料，不混淆提交',async t=>{
+  const coordinator=new PublishingCoordinator(),first=fixture(),second=fixture();
+  t.after(()=>{for(const f of [first,second])fs.rmSync(f.directory,{recursive:true,force:true});});
+  let entered=0,releaseBoth,failBoth;const both=new Promise((resolve,reject)=>{releaseBoth=resolve;failBoth=reject;});
+  const timeout=setTimeout(()=>failBoth(new Error('两店未同时进入提交')),5000);t.after(()=>clearTimeout(timeout));
+  for(const [index,f] of [first,second].entries()){
+    f.prepared.plan=[f.prepared.plan[index]];f.prepared.results=[f.prepared.results[index]];
+    f.prepared.requirePreparedCarriers=true;
+    f.prepared.carrierCandidates=[{spu:'pool-a',co:'11'},{spu:'pool-b',co:'22'}];
+    f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+    f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+    const platform=f.runner.api.platform,upsert=f.runner.api.upsert;
+    f.runner.api.platform=async carrier=>carrier.spu==='source-spu'?null:platform(carrier);
+    f.runner.api.supplier=async()=>null;
+    f.runner.api.upsert=async value=>{if(++entered===2)releaseBoth();await both;return upsert(value);};
+  }
+  const [a,b]=await Promise.all([first.runner.run(first.prepared),second.runner.run(second.prepared)]);
+  assert.deepEqual([a.tasks[0].status,b.tasks[0].status],['success','success']);
+  assert.notEqual(a.tasks[0].carrier.spu,b.tasks[0].carrier.spu);
+  assert.deepEqual([a.tasks[0].shopId,b.tasks[0].shopId],['1','2']);
+  assert.equal(first.stats().submits,1);assert.equal(second.stats().submits,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('供应商禁止分销时不切换资料绕过限制',async t=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  f.runner.api.findSource=async()=>{throw Object.assign(new Error('供应商已禁止分销该商品'),{code:'SOURCE_FORBIDDEN'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/禁止分销/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);assert.equal(coordinator.carriers.size,0);
+});
+
 test('逐件检查后立即提交，未通过的商品只记录检查失败并继续',async()=>{
   const f=fixture(),first='manual:123456789',second='manual:987654321',third='manual:111111111',order=[];
   const base=f.prepared.results[0].reports[0];
@@ -223,6 +286,33 @@ test('确定等价的属性单位同时用于实际提交转换，商品库原�
   const job=await f.runner.run(f.prepared);
   assert.equal(job.tasks[0].status,'success');assert.equal(sentValue,'500mL');
   assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='20').values[0],'500毫升');
+});
+
+test('数值属性规则从实际发布准备传到转换器，保留商品库原值',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  const originalDetail=f.runner.cloud.detail,originalFetch=f.runner.fetcher,originalEngine=f.runner.engine;
+  const sample=JSON.parse(fs.readFileSync(new URL('./fixtures/category-measure.json',import.meta.url),'utf8'))[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const detail=await originalDetail(...args);
+    detail.sourceAttributes.push({id:'2458',name:'直径',values:['6.1cm']});return detail;};
+  f.runner.fetcher=async(url,options)=>url.includes('getCateProperty')?{ok:true,json:async()=>({success:true,data:[
+    {property_id:'0',property_name:'品牌',required:true},sample.property]})}:originalFetch(url,options);
+  let captured;f.runner.engine=async input=>{captured=structuredClone(input.measurePlans);return originalEngine(input);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.deepEqual(captured['2458'],sample.plan);
+  assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='2458').values[0],'6.1cm');
+});
+
+test('平台不支持 SKU 明细图时，实际提交前清除明细图字段',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.api.productRule=async()=>({...openSkuRule('规格'),skuRule:{skuPictureRule:{support:false}}});
+  const engine=f.runner.engine,upsert=f.runner.api.upsert;
+  f.runner.engine=async input=>{const payload=await engine(input);
+    payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].pic='https://example.test/real-sku.jpg';return payload;};
+  let picture;f.runner.api.upsert=async update=>{picture=update.skuInfo.goodsSkuDetail[0].pic;return upsert(update);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success',job.tasks[0].message);assert.equal(picture,null);
 });
 
 test('短时间复用预检货源定位，但仍重新读取 SKU 供货价',async()=>{

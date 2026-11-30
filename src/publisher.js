@@ -90,7 +90,7 @@ export class PublisherRunner {
     let {requiresSupplier,carrier,supplierSkus}=source;
     if(!requiresSupplier && this.requirePreparedCarriers && !this.carrierCandidates?.length)
       throw Object.assign(new Error('当前账号没有可用的上架资料，请等待资料准备'),{code:'CARRIER_WAITING'});
-    const usingPool=!requiresSupplier && this.carrierCandidates?.length && this.acquireCarrier;
+    let usingPool=!requiresSupplier && this.carrierCandidates?.length && this.acquireCarrier;
     const invalid=new Set();
     for(;;){
       if(usingPool){
@@ -112,6 +112,19 @@ export class PublisherRunner {
       if (this.stopRequested) throw Object.assign(new Error('已停止'),{code:'STOPPED'});
       try{return await this.publishProduct({target,report,record,saleType,detail,snapshot,carrier,supplierSkus,requiresSupplier,lease,usingPool});}
       catch(error){
+        if(requiresSupplier && error?.code==='SOURCE_BASE_UNAVAILABLE'){
+          if(!this.carrierCandidates?.length || !this.acquireCarrier)
+            throw Object.assign(new Error('原货源资料不可用，正在等待可用上架资料'),{code:'CARRIER_WAITING'});
+          // prepareListing has only read data here. Never change carriers after
+          // an upsert or an outcome that might already have been submitted.
+          invalid.add(key);
+          const release=lease.release;lease.release=null;
+          try{await release?.({hold:false});}catch{record.carrierReleasePending=true;this.save();throw error;}
+          delete record.carrier;delete record.carrierLeaseId;delete record.carrierReleasePending;
+          record.carrierFallback=true;this.save();
+          requiresSupplier=false;supplierSkus={};usingPool=true;
+          continue;
+        }
         // Only switch candidates before any platform write. Account, product,
         // rate-limit and ambiguous-write errors keep their original handling.
         if(!usingPool||error?.code!=='CARRIER_INVALID'||invalid.size>=4)throw error;

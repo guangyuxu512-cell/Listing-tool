@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+import unicodedata
 from decimal import Decimal, InvalidOperation
 
 import build_shelves as legacy
@@ -98,8 +99,10 @@ def make_packet(detail, snapshot, category, properties):
     return packet, rows_by_key, pv
 
 
-def strict_properties(properties, pv):
+def strict_properties(properties, pv, measure_plans=None):
+    from category_measure import build_category_measure
     missing = []
+    measured = {}
     for prop in properties:
         pid = str(prop.get('property_id'))
         if pid == '0':
@@ -126,13 +129,28 @@ def strict_properties(properties, pv):
                     missing.append((prop.get('property_name') or pid) + '（值不匹配）')
                 else:
                     pv.pop(pid, None)
-        if names and kind in ('measure', 'multi_value_measure', 'multi_value') and not re.search(r'\d+(?:\.\d+)?\s*%\s*$', names[0]):
+        if names and kind == 'measure':
+            plan = build_category_measure(prop, (measure_plans or {}).get(pid))
+            normalize = lambda value: re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(value))).casefold()
+            if plan and (len(names) != 1 or normalize(plan['options'][0]['name']) != normalize(names[0])):
+                plan = None
+            if plan:
+                measured[pid] = plan
+            elif re.search(r'\d+(?:\.\d+)?\s*%\s*$', names[0]):
+                # Keep the established material/percentage conversion.
+                pass
+            elif prop.get('required'):
+                missing.append((prop.get('property_name') or pid) + '（格式不支持）')
+            else:
+                pv.pop(pid, None)
+        if names and kind in ('multi_value_measure', 'multi_value') and not re.search(r'\d+(?:\.\d+)?\s*%\s*$', names[0]):
             if prop.get('required'):
                 missing.append((prop.get('property_name') or pid) + '（格式不支持）')
             else:
                 pv.pop(pid, None)
     if missing:
         fail('类目属性需完善：' + '、'.join(missing))
+    return measured
 
 
 def build(input_data):
@@ -145,14 +163,14 @@ def build(input_data):
     if [str(x['categoryId']) for x in forecast] != [str(x['id']) for x in category]:
         fail('店铺类目预测与商品类目不一致')
     packet, source_rows, pv = make_packet(detail, snapshot, category, props)
-    strict_properties(props, pv)
+    measured = strict_properties(props, pv, input_data.get('measurePlans'))
     sku_source = input_data.get('supplierSkus') or {}
     if input_data.get('requiresSupplier'):
         for row in source_rows.values():
             code = str(row.get('merchantCode') or '')
             if not code or code not in sku_source:
                 fail('SKU 编码无法匹配聚水潭货源')
-    payload=build_legacy_payload(input_data['template'],packet,props,category,forecast,store,carrier,source_rows,sku_source)
+    payload=build_legacy_payload(input_data['template'],packet,props,category,forecast,store,carrier,source_rows,sku_source,measured)
     shop_id, shop_name = str(store['shopId']), str(store['shopName'])
     spu, co = str(carrier['spu']), str(carrier['co'])
     current_id = str(carrier.get('id') or '')

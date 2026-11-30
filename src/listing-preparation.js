@@ -7,7 +7,7 @@ import {validatePayload} from './listing-payload.js';
 import {mergePlatformAttributes,platformAttributes} from './source-data.js';
 import {applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
 import {productSkuPlan} from './sku-rule-client.js';
-import {platformRuleIssues} from './platform-rules.js';
+import {platformRuleIssues,applyPlatformSkuPictureRule} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {fillMissingSkuCodes} from './sku-codes.js';
 
@@ -32,13 +32,14 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
     api.platform(carrier)]);
   const freight=freightData.items.find(item=>item.id===target.freightId);
   if(!freight)throw new Error('运费模板已不可用');
+  const invalidSourceCode=usingPool?'CARRIER_INVALID':requiresSupplier?'SOURCE_BASE_UNAVAILABLE':'';
   if(channel && ((channel.itemSpuId!=null&&String(channel.itemSpuId)!==carrier.spu)||
     (channel.itemCoId!=null&&String(channel.itemCoId)!==carrier.co)))
-    throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:usingPool?'CARRIER_INVALID':''});
+    throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:invalidSourceCode});
   let sourceBase=channel,originalSupplier=false;
   if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;originalSupplier=true;}}
   if(!sourceBase || typeof sourceBase!=='object'||Array.isArray(sourceBase))
-    throw Object.assign(new Error('聚水潭商品资料不可用'),{code:usingPool?'CARRIER_INVALID':''});
+    throw Object.assign(new Error('聚水潭商品资料不可用'),{code:invalidSourceCode});
   // channel is a mutable publishing carrier, not evidence of original goods.
   if(requiresSupplier && originalSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
   detail=mergePlatformAttributes(detail,[{id:'0',name:'品牌',values:['无品牌']}]);
@@ -75,9 +76,10 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
     metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
     api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
   ]);
-  const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,store,freight,brand,carrier,
+  const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
   applySkuRuleExtras(payload,skuPlan);
+  applyPlatformSkuPictureRule(payload,rule);
   fillMissingSkuCodes(payload,skuCodeSnapshot,detail?.product?.product_id);
   let sizeTemplate=report.sizeTemplate;
   const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomInt, randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {safeId} from './identifiers.js';
 import {isVendorFatal} from './vendor-fatal.js';
 
@@ -9,6 +10,7 @@ import {isVendorFatal} from './vendor-fatal.js';
 export const CARRIER_CACHE_MS = 24 * 60 * 60 * 1000;
 export const CARRIER_RESCAN_MS = 30 * 60 * 1000;
 export const CARRIER_TARGET_COUNT = 5000;
+export const CARRIER_SCAN_GAP_MS = 5000;
 const CARRIER_MAX_PAGES = 250;
 const WARM_COUNT = 20;
 const FILE = 'carrier-catalog.json';
@@ -36,9 +38,9 @@ function shuffled(items, pick = randomInt) {
 }
 
 export class CarrierCatalog {
-  constructor({directory, accountKey, now = Date.now, pick = randomInt}) {
+  constructor({directory, accountKey, now = Date.now, pick = randomInt, sleep = delay}) {
     if (!/^[a-f0-9]{64}$/.test(String(accountKey || ''))) throw new Error('无法确认聚水潭账号');
-    Object.assign(this, {directory, accountKey, now, pick});
+    Object.assign(this, {directory, accountKey, now, pick, sleep});
     this.file = path.join(directory, FILE);
     this.refreshing = null;
   }
@@ -63,6 +65,12 @@ export class CarrierCatalog {
 
   read() { return this.readState().items; }
   snapshot() { return shuffled(this.read(), this.pick).map(({spu,co}) => ({spu,co})); }
+
+  async pause(signal) {
+    try { await this.sleep(CARRIER_SCAN_GAP_MS,undefined,{signal}); }
+    catch(error) { stopped(signal); throw error; }
+    stopped(signal);
+  }
 
   save(items,scanCompletedAt=0,scanTarget=0) {
     fs.mkdirSync(this.directory, {recursive:true});
@@ -94,6 +102,7 @@ export class CarrierCatalog {
     const found = new Set(), ready = [];
     for (let page = 1; page <= maxPages && ready.length < targetCount; page++) {
       stopped(signal);
+      if(page>1)await this.pause(signal);
       const rows = await api.listSources(page,{signal});
       if (!Array.isArray(rows)) throw new Error('聚水潭分销列表格式无效');
       for (const raw of rows) {
@@ -123,6 +132,7 @@ export class CarrierCatalog {
     const warm=shuffled(ready,this.pick).filter(row=>!row.checkedAt||this.now()-row.checkedAt>=CARRIER_RESCAN_MS).slice(0,WARM_COUNT);
     for(const row of warm){
       stopped(signal);
+      await this.pause(signal);
       try {
         const platform=await api.platform(row,{signal});stopped(signal);
         const base=platform||await api.supplier(row,{signal});stopped(signal);

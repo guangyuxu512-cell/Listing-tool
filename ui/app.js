@@ -281,7 +281,8 @@ function finishResult(data,previous=false){
     if(!byShop.has(item.shopId))byShop.set(item.shopId,{shopId:item.shopId,shopName:item.shopName,isPublish:true,reports:[]});
     const issue=item.status==='success'?[]:[item.message||({'queued':'未执行','uncertain':'结果待确认'})[item.status]||item.status];
     const old=prior.get(item.shopId)?.reports.find(r=>r.id===item.productId);
-    byShop.get(item.shopId).reports.push({id:item.productId,title:item.title,status:item.status,issues:issue,warnings:old?.warnings||[]});
+    const warnings=[...(old?.warnings||[]),...(item.carrierFallback?['原货源资料不可用，本次使用其他已准备的资料转换']:[])];
+    byShop.get(item.shopId).reports.push({id:item.productId,title:item.title,status:item.status,issues:issue,warnings});
   }
   lastResults=[...byShop.values()];$('showResults').hidden=!lastResults.length;
   const succeeded=(data.tasks||[]).filter(x=>x.status==='success').length;
