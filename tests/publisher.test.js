@@ -183,6 +183,29 @@ test('原货源资料不可用且资料池为空时暂缓，不使用固定资�
   assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
 });
 
+test('两家店同时切换原货源时独立占用资料，不混淆提交',async t=>{
+  const coordinator=new PublishingCoordinator(),first=fixture(),second=fixture();
+  t.after(()=>{for(const f of [first,second])fs.rmSync(f.directory,{recursive:true,force:true});});
+  let entered=0,releaseBoth,failBoth;const both=new Promise((resolve,reject)=>{releaseBoth=resolve;failBoth=reject;});
+  const timeout=setTimeout(()=>failBoth(new Error('两店未同时进入提交')),5000);t.after(()=>clearTimeout(timeout));
+  for(const [index,f] of [first,second].entries()){
+    f.prepared.plan=[f.prepared.plan[index]];f.prepared.results=[f.prepared.results[index]];
+    f.prepared.requirePreparedCarriers=true;
+    f.prepared.carrierCandidates=[{spu:'pool-a',co:'11'},{spu:'pool-b',co:'22'}];
+    f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+    f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+    const platform=f.runner.api.platform,upsert=f.runner.api.upsert;
+    f.runner.api.platform=async carrier=>carrier.spu==='source-spu'?null:platform(carrier);
+    f.runner.api.supplier=async()=>null;
+    f.runner.api.upsert=async value=>{if(++entered===2)releaseBoth();await both;return upsert(value);};
+  }
+  const [a,b]=await Promise.all([first.runner.run(first.prepared),second.runner.run(second.prepared)]);
+  assert.deepEqual([a.tasks[0].status,b.tasks[0].status],['success','success']);
+  assert.notEqual(a.tasks[0].carrier.spu,b.tasks[0].carrier.spu);
+  assert.deepEqual([a.tasks[0].shopId,b.tasks[0].shopId],['1','2']);
+  assert.equal(first.stats().submits,1);assert.equal(second.stats().submits,1);assert.equal(coordinator.carriers.size,0);
+});
+
 test('供应商禁止分销时不切换资料绕过限制',async t=>{
   const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
   f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
