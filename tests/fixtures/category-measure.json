@@ -1,0 +1,53 @@
+[
+  {
+    "property": {
+      "property_id": 2458, "property_name": "直径", "type": "measure", "required": true,
+      "measure_templates": [{
+        "template_id": 518, "input_rule": {},
+        "value_modules": [{
+          "module_id": 1100, "prefix": "", "suffix": "", "values": [],
+          "units": [{"unit_name": "mm", "unit_id": 90}, {"unit_name": "cm", "unit_id": 39}],
+          "validate_rule": {"data_type": "float", "precision": 2, "min": 0, "max": 0, "unit_rules": []}
+        }]
+      }]
+    },
+    "value": "6.1cm",
+    "plan": {"templateId": 518, "moduleList": [{"moduleId": 1100, "prefix": "", "suffix": "", "unitValue": "6.1", "unit": {"value": 39, "label": "cm"}}]}
+  },
+  {
+    "property": {
+      "property_id": 989, "property_name": "商品尺寸", "type": "measure", "required": true,
+      "measure_templates": [{
+        "template_id": 869, "input_rule": {},
+        "value_modules": [
+          {"module_id": 1846, "prefix": "长", "suffix": "×", "values": [], "units": [{"unit_name": "cm", "unit_id": 39}, {"unit_name": "m", "unit_id": 41}], "validate_rule": {"data_type": "float", "precision": 2, "min": 0, "max": 0, "unit_rules": []}},
+          {"module_id": 1847, "prefix": "宽", "suffix": "×", "values": [], "units": [{"unit_name": "cm", "unit_id": 39}, {"unit_name": "m", "unit_id": 41}], "validate_rule": {"data_type": "float", "precision": 2, "min": 0, "max": 0, "unit_rules": []}},
+          {"module_id": 1848, "prefix": "高", "suffix": "", "values": [], "units": [{"unit_name": "cm", "unit_id": 39}, {"unit_name": "m", "unit_id": 41}], "validate_rule": {"data_type": "float", "precision": 2, "min": 0, "max": 0, "unit_rules": []}}
+        ]
+      }]
+    },
+    "value": "长16.5cm×宽16.5cm×高17cm",
+    "plan": {"templateId": 869, "moduleList": [
+      {"moduleId": 1846, "prefix": "长", "suffix": "×", "unitValue": "16.5", "unit": {"value": 39, "label": "cm"}},
+      {"moduleId": 1847, "prefix": "宽", "suffix": "×", "unitValue": "16.5", "unit": {"value": 39, "label": "cm"}},
+      {"moduleId": 1848, "prefix": "高", "suffix": "", "unitValue": "17", "unit": {"value": 39, "label": "cm"}}
+    ]}
+  },
+  {
+    "property": {
+      "property_id": 2988, "property_name": "保质期", "type": "measure", "required": true,
+      "measure_templates": [{
+        "template_id": 182, "input_rule": {},
+        "value_modules": [{
+          "module_id": 432, "prefix": "", "suffix": "", "values": [],
+          "units": [{"unit_name": "天", "unit_id": 6}, {"unit_name": "月", "unit_id": 7}, {"unit_name": "年", "unit_id": 10}],
+          "validate_rule": {"data_type": "float", "precision": 3, "min": 0, "max": 0, "unit_rules": [
+            {"unit_id": 6, "min": 1, "max": 1825}, {"unit_id": 7, "min": 0.033, "max": 60.833}, {"unit_id": 10, "min": 0.003, "max": 5.069}
+          ]}
+        }]
+      }]
+    },
+    "value": "1年",
+    "plan": {"templateId": 182, "moduleList": [{"moduleId": 432, "prefix": "", "suffix": "", "unitValue": "1", "unit": {"value": 10, "label": "年"}}]}
+  }
+]

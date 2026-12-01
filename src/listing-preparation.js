@@ -1,0 +1,93 @@
+import {categoryProperties,listFreight} from './shops.js';
+import {safeId} from './identifiers.js';
+import {prepareProductMedia} from './product-media.js';
+import {clearWhiteGroundImage} from './product-images.js';
+import {applySizeTemplate,chooseSizeTemplate} from './size-template.js';
+import {validatePayload} from './listing-payload.js';
+import {mergePlatformAttributes,platformAttributes} from './source-data.js';
+import {applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
+import {productSkuPlan} from './sku-rule-client.js';
+import {platformRuleIssues,applyPlatformSkuPictureRule} from './platform-rules.js';
+import {inspectCategoryAttributes} from './category-attributes.js';
+import {fillMissingSkuCodes} from './sku-codes.js';
+
+const clone=value=>JSON.parse(JSON.stringify(value));
+const text=value=>String(value??'').trim();
+
+function brandName(detail){
+  const attrs=detail.targetAttributes?.length?detail.targetAttributes:(detail.sourceAttributes||[]);
+  const brand=attrs.find(item=>text(item.name)==='品牌');
+  const values=(brand?.values||[]).map(text).filter(Boolean);
+  if(!values.length && Array.isArray(brand?.valueItems))values.push(...brand.valueItems.map(item=>text(item.name)).filter(Boolean));
+  if(new Set(values).size!==1)throw new Error('商品品牌未填写或不唯一');
+  return values[0];
+}
+
+// Resolve shop-specific metadata and build a checked payload. This module does
+// not submit a product or write to the product library.
+export async function prepareListing({cloud,api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
+  target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool}){
+  const [store,freightData,channel]=await Promise.all([api.store(carrier,target.shop.id),
+    metadataCache.get(['freight',target.shop.id],()=>listFreight(auth,target.shop.id,fetcher)),
+    api.platform(carrier)]);
+  const freight=freightData.items.find(item=>item.id===target.freightId);
+  if(!freight)throw new Error('运费模板已不可用');
+  const invalidSourceCode=usingPool?'CARRIER_INVALID':requiresSupplier?'SOURCE_BASE_UNAVAILABLE':'';
+  if(channel && ((channel.itemSpuId!=null&&String(channel.itemSpuId)!==carrier.spu)||
+    (channel.itemCoId!=null&&String(channel.itemCoId)!==carrier.co)))
+    throw Object.assign(new Error('聚水潭返回的资料与货源不一致'),{code:invalidSourceCode});
+  let sourceBase=channel,originalSupplier=false;
+  if(!sourceBase){sourceBase=await api.supplier(carrier);if(sourceBase){sourceBase=clone(sourceBase);delete sourceBase.id;originalSupplier=true;}}
+  if(!sourceBase || typeof sourceBase!=='object'||Array.isArray(sourceBase))
+    throw Object.assign(new Error('聚水潭商品资料不可用'),{code:invalidSourceCode});
+  // channel is a mutable publishing carrier, not evidence of original goods.
+  if(requiresSupplier && originalSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
+  detail=mergePlatformAttributes(detail,[{id:'0',name:'品牌',values:['无品牌']}]);
+  carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
+  const category=report.category;
+  if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
+  const leaf=category.at(-1).id;
+  if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺商品发布规则');
+  // Reused preflight results do not prove that another shop has the same SKU
+  // rules. This cache is scoped to the current account and expires after 60s.
+  const [checked,properties]=await Promise.all([
+    productSkuPlan({cloud,cache:metadataCache,auth,shopId:target.shop.id,shopName:target.shop.name,
+      categoryId:leaf,productId:detail?.product?.product_id||report.id,snapshot,getRule:()=>api.productRule(target.shop.id,leaf)}),
+    metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher))]);
+  const rule=checked.rule;
+  if(checked.status==='rule_unavailable')throw new Error('平台未返回销售规格规则');
+  // Hash codes from original spec IDs, independent of a shop's conversion.
+  const skuCodeSnapshot=snapshot;
+  const skuPlan=checked.plan;
+  const ruleIssues=platformRuleIssues(rule,snapshot);
+  ruleIssues.unshift(...skuRuleIssues(skuPlan));
+  const attrs=inspectCategoryAttributes(detail,properties);
+  ruleIssues.push(...attrs.issueDetails);
+  if(ruleIssues.length)throw Object.assign(new Error(ruleIssues.map(issue=>issue.message).join('；')),{issueDetails:ruleIssues});
+  detail=attrs.detail;
+  snapshot=skuPlan.snapshot;
+  ({detail,snapshot}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal}));
+  if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
+  const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
+    .sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
+  if(!firstImage)throw new Error('商品主图缺失');
+  const name=brandName(detail);
+  const [brand,forecast]=await Promise.all([
+    metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
+    api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
+  ]);
+  const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
+    forecast,supplierSkus,requiresSupplier,saleType}));
+  applySkuRuleExtras(payload,skuPlan);
+  applyPlatformSkuPictureRule(payload,rule);
+  fillMissingSkuCodes(payload,skuCodeSnapshot,detail?.product?.product_id);
+  let sizeTemplate=report.sizeTemplate;
+  const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
+  if(requiresSize && (report.reusedCheck || !sizeTemplate))
+    sizeTemplate=chooseSizeTemplate(rule,await metadataCache.get(['size-templates',target.shop.id],
+      ()=>api.sizeTemplates(target.shop.id)),snapshot);
+  else if(!requiresSize)sizeTemplate=null;
+  applySizeTemplate(payload,sizeTemplate);
+  validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
+  return {sourceBase,payload,category,brand};
+}

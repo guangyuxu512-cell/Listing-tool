@@ -1,0 +1,130 @@
+"""HTTP transport and routing for the remote listing service."""
+from __future__ import annotations
+import hmac
+import json
+import re
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
+from carrier_registry import CarrierRegistry
+from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded
+
+
+def make_handler(store,admin_key,public_origin):
+    carriers=CarrierRegistry(store,ApiError)
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*_):
+            pass  # Never log bearer tokens, pairing codes or product payloads.
+
+        def respond(self,code,body,content_type='application/json; charset=utf-8'):
+            data=body if isinstance(body,bytes) else encoded(body).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type',content_type)
+            self.send_header('Cache-Control','no-store')
+            self.send_header('X-Content-Type-Options','nosniff')
+            self.send_header('X-Frame-Options','DENY')
+            self.send_header('Referrer-Policy','no-referrer')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers();self.wfile.write(data)
+
+        def admin(self,write=False):
+            supplied=self.headers.get('X-Listing-Admin-Key','')
+            if not hmac.compare_digest(supplied.encode('utf-8'),admin_key.encode('utf-8')):
+                raise ApiError(401,'管理页面未授权')
+            if write and self.headers.get('Origin','')!=public_origin:
+                raise ApiError(403,'请求来源无效')
+
+        def auth(self,role):
+            value=self.headers.get('Authorization','')
+            if not value.startswith('Bearer '): raise ApiError(401,'未授权')
+            return store.authenticate(value[7:],role)
+
+        def body(self,limit=MAX_BODY):
+            if self.headers.get_content_type()!='application/json': raise ApiError(415,'需要 application/json')
+            try: length=int(self.headers.get('Content-Length','0'))
+            except ValueError: raise ApiError(400,'请求长度无效') from None
+            if not 0<length<=limit: raise ApiError(413,'请求长度无效')
+            try: return json.loads(self.rfile.read(length))
+            except (UnicodeDecodeError,ValueError): raise ApiError(400,'JSON 格式无效') from None
+
+        def dispatch(self):
+            path=urlsplit(self.path).path
+            if path in ('/listing/','/listing/app.js','/listing/style.css') and self.command=='GET':
+                self.admin()
+                name={'/listing/':'index.html','/listing/app.js':'app.js','/listing/style.css':'style.css'}[path]
+                typ={'index.html':'text/html; charset=utf-8','app.js':'text/javascript; charset=utf-8',
+                     'style.css':'text/css; charset=utf-8'}[name]
+                return 200,(PUBLIC_DIR/name).read_bytes(),typ
+            if path.startswith(ADMIN+'/'):
+                self.admin(write=self.command!='GET')
+                if self.command=='GET' and path==ADMIN+'/config':
+                    return 200,{'base':public_origin+API,'page':public_origin+'/listing/'},None
+                if self.command=='GET' and path==ADMIN+'/workers':return 200,{'workers':store.workers()},None
+                if self.command=='POST' and path==ADMIN+'/workers':return 201,store.create_worker(self.body()),None
+                if self.command=='GET' and path==ADMIN+'/tasks':return 200,{'tasks':store.recent_tasks()},None
+                match=re.fullmatch(re.escape(ADMIN)+r'/tasks/([a-f0-9]{32})',path)
+                if self.command=='GET' and match:return 200,store.get_task(None,match.group(1)),None
+                match=re.fullmatch(re.escape(ADMIN)+r'/workers/([a-f0-9]{32})/(pair|rotate-ai)',path)
+                if self.command=='POST' and match:
+                    if self.body()!={}:raise ApiError(400,'请求格式无效')
+                    return 200,store.rotate(match.group(1),'pair' if match.group(2)=='pair' else 'ai'),None
+                match=re.fullmatch(re.escape(ADMIN)+r'/tasks/([a-f0-9]{32})/acknowledge',path)
+                if self.command=='POST' and match:
+                    if self.body()!={}:raise ApiError(400,'请求格式无效')
+                    return 200,store.acknowledge(match.group(1)),None
+                match=re.fullmatch(re.escape(ADMIN)+r'/tasks/([a-f0-9]{32})/cancel',path)
+                if self.command=='POST' and match:
+                    if self.body()!={}:raise ApiError(400,'请求格式无效')
+                    return 200,store.cancel(match.group(1)),None
+                match=re.fullmatch(re.escape(ADMIN)+r'/tasks/([a-f0-9]{32})/stop',path)
+                if self.command=='POST' and match:
+                    if self.body()!={}:raise ApiError(400,'请求格式无效')
+                    return 200,store.request_stop(match.group(1)),None
+                raise ApiError(404,'接口不存在')
+            if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
+            if self.command=='POST' and path==API+'/worker/pair':return 200,store.pair(self.body()),None
+            if self.command=='POST' and path==API+'/worker/heartbeat':return 200,store.heartbeat(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/listing-history':return 200,store.listing_history(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/claim':return 200,carriers.claim(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/touch':return 200,carriers.touch(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/writing':return 200,carriers.mark_writing(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/carriers/release':return 200,carriers.release(self.auth('worker'),self.body()),None
+            match=re.fullmatch(re.escape(API)+r'/worker/tasks/([a-f0-9]{32})',path)
+            if self.command=='POST' and match:return 200,store.update(self.auth('worker'),match.group(1),self.body(MAX_RESULT_BODY)),None
+            if self.command=='POST' and path==API+'/tasks':
+                task,created=store.submit(self.auth('ai'),self.body())
+                return (202 if created else 200),task,None
+            if self.command=='GET' and path==API+'/tasks':
+                worker=self.auth('ai');return 200,{'tasks':store.recent_tasks(worker['id'])},None
+            match=re.fullmatch(re.escape(API)+r'/tasks/([a-f0-9]{32})/cancel',path)
+            if self.command=='POST' and match:
+                worker=self.auth('ai')
+                if self.body()!={}:raise ApiError(400,'请求格式无效')
+                return 200,store.cancel(match.group(1),worker['id']),None
+            match=re.fullmatch(re.escape(API)+r'/tasks/([a-f0-9]{32})/stop',path)
+            if self.command=='POST' and match:
+                worker=self.auth('ai')
+                if self.body()!={}:raise ApiError(400,'请求格式无效')
+                return 200,store.request_stop(match.group(1),worker['id']),None
+            match=re.fullmatch(re.escape(API)+r'/tasks/([a-f0-9]{32})',path)
+            if self.command=='GET' and match:
+                worker=self.auth('ai');return 200,store.get_task(worker['id'],match.group(1)),None
+            if self.command=='GET' and path==API+'/catalog':
+                worker=self.auth('ai');now=int(store.now())
+                return 200,{'workerId':worker['id'],'name':worker['name'],
+                            'online':bool(worker['last_seen'] and now-worker['last_seen']<90),
+                            'lastSeen':worker['last_seen'],'catalog':json.loads(worker['catalog'])},None
+            raise ApiError(404,'接口不存在')
+
+        def run_api(self):
+            try:
+                code,body,content_type=self.dispatch()
+            except ApiError as error:
+                code,body,content_type=error.status,{'error':error.message},None
+            except Exception:
+                code,body,content_type=500,{'error':'服务内部错误'},None
+            self.respond(code,body,content_type or 'application/json; charset=utf-8')
+
+        do_GET=run_api
+        do_POST=run_api
+    return Handler

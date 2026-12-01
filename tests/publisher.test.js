@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,6 +7,8 @@ import path from 'node:path';
 import {PublisherRunner,validatePayload} from '../src/publisher.js';
 import {carrierKey} from '../src/pending.js';
 import {recoverPrevious} from '../src/recovery.js';
+import {PublishingCoordinator} from '../src/coordinator.js';
+import {publishReports} from '../src/listing-feedback.js';
 
 function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false}={}){
   const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
@@ -14,14 +17,16 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   const detail={product:{product_id:'manual:123456789',source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'})),
     sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]};
-  const cloud={detail:async()=>structuredClone(detail),edit:async()=>structuredClone(snapshot)};
+  const cloud={detail:async id=>{const value=structuredClone(detail);if(id)value.product.product_id=String(id);return value;},
+    edit:async()=>structuredClone(snapshot),skuPlan:mockSkuPlan(()=>snapshot)};
   let writes=0,submits=0,updated=false;const sentModes=[];
   const api={findSource:async()=>{if(missingSource)throw Object.assign(new Error('未找到货源'),{code:'SOURCE_NOT_FOUND'});return {spu:'source-spu',co:'123'};},store:async(_carrier,shopId)=>({shopId,shopName:'店'+shopId,supplierId:'888',sessionStatus:2}),
     copyImages:async urls=>urls.map(sourceImage=>({sourceImage,ossImage:'https://images.sursung.com/'+encodeURIComponent(sourceImage)})),
     resizeImages:async items=>items.map(({url})=>({oldUrl:url,newUrl:url+'?square=1'})),
     platform:async(carrier)=>({id:'321',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}),
     detail:async()=>({itemSkuList:missingSku?[]:[{itemCode:'货号一',supplyPrice:'3.12',dealPriceNinetyMax:null}]}),
-    brand:async()=>({brandId:'5',brandName:'无品牌'}),forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
+    brand:async()=>({brandId:'5',brandName:'无品牌'}),productRule:async()=>openSkuRule('规格'),
+    forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
     upsert:async payload=>{writes++;updated=true;sentModes.push(['update',payload.saleType]);},
     submit:async payload=>{submits++;sentModes.push(['submit',payload.saleType,payload.upsertDouYinData.saleType]);if(uncertain){const e=new Error('结果待确认');e.uncertain=true;throw e;}return {progressId:'p1'};},
     progress:async()=>progressResponses?.shift()||({progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]})};
@@ -38,7 +43,7 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
           skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
   const progress=[];
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
-  const runner=new PublisherRunner({cloud,api,auth:{token:'x',gwfp:'y'},template,engine,directory,fetcher,
+  const runner=new PublisherRunner({cloud,api,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},template,engine,directory,fetcher,
     onProgress:p=>progress.push(p),sleep:async()=>{},now:()=>100000});
   const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:['manual:123456789']});
   const report={id:'manual:123456789',title:'测试商品',version:'version1',category,issues:[]};
@@ -52,6 +57,165 @@ test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
   assert.equal(f.progress.filter(p=>p.completed===1).length,2);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8')).status,'finished');
+});
+
+test('旧预检之后目标店规则变化时不写入平台，并将具体规格问题回写到对应商品',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.api.productRule=async()=>({productSpecRule:{supportPropertyDiy:false,requiredSpecDetails:[
+    {sellPropertyName:'颜色分类',required:true,supportDiy:true}]}});
+  const originalFetch=f.runner.fetcher;
+  f.runner.fetcher=async url=>String(url).includes('getCateProperty')?
+    {ok:true,json:async()=>({success:true,data:[{property_id:'42',property_name:'材质',type:'text',required:true}]})}:
+    originalFetch(url);
+  const job=await f.runner.run(f.prepared),task=job.tasks[0];
+  assert.equal(task.status,'failed');assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+  assert.equal(task.issueDetails[0].code,'sku_platform_rule');
+  assert.ok(task.issueDetails.some(issue=>issue.code==='missing_attribute'&&issue.fieldId==='42'));
+  const group='12345678-1234-1234-1234-123456789012',version='b'.repeat(64);
+  const feedback=publishReports({tasks:[{...task,productVersion:version}]},
+    {results:[{shopId:'1',groupId:group,reports:[{id:task.productId,version}]}]});
+  assert.equal(feedback.length,1);assert.equal(feedback[0].issues[0].tab,'sku');
+  assert.equal(feedback[0].issues[0].code,'sku_platform_rule');
+});
+
+test('执行时逐店核实运费，失效模板的店不写入，其他店继续',async()=>{
+  const f=fixture(),original=f.runner.fetcher;
+  f.runner.fetcher=async(url,options)=>{
+    if(url.includes('queryFreightTemplateList')&&new URL(url).searchParams.get('shopId')==='1')
+      return {ok:true,json:async()=>({success:true,data:{defaultExpressId:'88',expressTemplateDetailVOS:[{id:'88',templateName:'其他模板'}]}})};
+    return original(url,options);
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(row=>row.status),['failed','success']);
+  assert.match(job.tasks[0].message,/运费模板已不可用/);assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);
+});
+
+test('抖音来源从已准备资料中分配空闲资料，首次没有平台记录时使用基础资料',async()=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  let saved=false,baseReads=0,update;
+  f.runner.api.platform=async carrier=>saved?{id:'new-id',itemSpuId:carrier.spu,itemCoId:carrier.co,categoryData:['11']}:null;
+  f.runner.api.supplier=async()=>{baseReads++;return {id:'supplier-id'};};
+  f.runner.api.upsert=async value=>{update=structuredClone(value);saved=true;};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.deepEqual(job.tasks[0].carrier,{spu:'prepared',co:'987'});
+  assert.equal(update.id,null);assert.equal(baseReads,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('资料池只有待确认的记录时暂缓，不能改写资料或提交',async()=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  f.prepared.pendingLocks={unknown:false,keys:[carrierKey(f.prepared.carrierCandidates[0])]};
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('启用资料池但当前没有候选时暂缓，不悄悄改写旧固定资料',async()=>{
+  const f=fixture();f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;f.prepared.carrierCandidates=[];
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.match(job.tasks[0].message,/没有可用的上架资料/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('候选资料已失效时在写入前换一条，不把商品记为失败',async()=>{
+  const f=fixture(),coordinator=new PublishingCoordinator(),seen=[];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'one',co:'11'},{spu:'two',co:'22'}];
+  const detail=f.runner.cloud.detail;f.runner.cloud.detail=async(...args)=>{
+    const value=await detail(...args);value.product.source_platform='douyin';return value;
+  };
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  let bad='';const platform=f.runner.api.platform;
+  f.runner.api.platform=async carrier=>{
+    seen.push(carrier.spu);if(!bad)bad=carrier.spu;
+    return carrier.spu===bad?null:platform(carrier);
+  };
+  f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.notEqual(job.tasks[0].carrier.spu,bad);
+  assert.equal(new Set(seen).size,2);assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);
+  assert.equal(coordinator.carriers.size,0);
+});
+
+test('原货源存在但发布资料为空时，写入前切换到其他已准备资料',async t=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;
+  f.prepared.carrierCandidates=[{spu:'source-spu',co:'123'},{spu:'prepared',co:'987'}];
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  const platform=f.runner.api.platform,seen=[];
+  f.runner.api.platform=async carrier=>{seen.push(carrier.spu);return carrier.spu==='source-spu'?null:platform(carrier);};
+  f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success',job.tasks[0].message);
+  assert.deepEqual(job.tasks[0].carrier,{spu:'prepared',co:'987'});
+  assert.equal(job.tasks[0].carrierFallback,true);
+  assert.deepEqual(seen,['source-spu','prepared','prepared']);
+  assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('原货源资料不可用且资料池为空时暂缓，不使用固定资料或写入',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.requirePreparedCarriers=true;f.prepared.carrierCandidates=[];
+  f.runner.api.platform=async()=>null;f.runner.api.supplier=async()=>null;
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'deferred');assert.match(job.tasks[0].message,/原货源资料不可用/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('两家店同时切换原货源时独立占用资料，不混淆提交',async t=>{
+  const coordinator=new PublishingCoordinator(),first=fixture(),second=fixture();
+  t.after(()=>{for(const f of [first,second])fs.rmSync(f.directory,{recursive:true,force:true});});
+  let entered=0,releaseBoth,failBoth;const both=new Promise((resolve,reject)=>{releaseBoth=resolve;failBoth=reject;});
+  const timeout=setTimeout(()=>failBoth(new Error('两店未同时进入提交')),5000);t.after(()=>clearTimeout(timeout));
+  for(const [index,f] of [first,second].entries()){
+    f.prepared.plan=[f.prepared.plan[index]];f.prepared.results=[f.prepared.results[index]];
+    f.prepared.requirePreparedCarriers=true;
+    f.prepared.carrierCandidates=[{spu:'pool-a',co:'11'},{spu:'pool-b',co:'22'}];
+    f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+    f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+    const platform=f.runner.api.platform,upsert=f.runner.api.upsert;
+    f.runner.api.platform=async carrier=>carrier.spu==='source-spu'?null:platform(carrier);
+    f.runner.api.supplier=async()=>null;
+    f.runner.api.upsert=async value=>{if(++entered===2)releaseBoth();await both;return upsert(value);};
+  }
+  const [a,b]=await Promise.all([first.runner.run(first.prepared),second.runner.run(second.prepared)]);
+  assert.deepEqual([a.tasks[0].status,b.tasks[0].status],['success','success']);
+  assert.notEqual(a.tasks[0].carrier.spu,b.tasks[0].carrier.spu);
+  assert.deepEqual([a.tasks[0].shopId,b.tasks[0].shopId],['1','2']);
+  assert.equal(first.stats().submits,1);assert.equal(second.stats().submits,1);assert.equal(coordinator.carriers.size,0);
+});
+
+test('供应商禁止分销时不切换资料绕过限制',async t=>{
+  const f=fixture(),coordinator=new PublishingCoordinator();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.carrierCandidates=[{spu:'prepared',co:'987'}];
+  f.runner.tryAcquireCarrier=(key,signal)=>coordinator.tryAcquireCarrier(key,signal);
+  f.runner.acquireCarrier=(key,signal)=>coordinator.acquireCarrier(key,signal);
+  f.runner.api.findSource=async()=>{throw Object.assign(new Error('供应商已禁止分销该商品'),{code:'SOURCE_FORBIDDEN'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/禁止分销/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);assert.equal(coordinator.carriers.size,0);
 });
 
 test('逐件检查后立即提交，未通过的商品只记录检查失败并继续',async()=>{
@@ -124,6 +288,33 @@ test('确定等价的属性单位同时用于实际提交转换，商品库原�
   assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='20').values[0],'500毫升');
 });
 
+test('数值属性规则从实际发布准备传到转换器，保留商品库原值',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  const originalDetail=f.runner.cloud.detail,originalFetch=f.runner.fetcher,originalEngine=f.runner.engine;
+  const sample=JSON.parse(fs.readFileSync(new URL('./fixtures/category-measure.json',import.meta.url),'utf8'))[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const detail=await originalDetail(...args);
+    detail.sourceAttributes.push({id:'2458',name:'直径',values:['6.1cm']});return detail;};
+  f.runner.fetcher=async(url,options)=>url.includes('getCateProperty')?{ok:true,json:async()=>({success:true,data:[
+    {property_id:'0',property_name:'品牌',required:true},sample.property]})}:originalFetch(url,options);
+  let captured;f.runner.engine=async input=>{captured=structuredClone(input.measurePlans);return originalEngine(input);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.deepEqual(captured['2458'],sample.plan);
+  assert.equal((await f.runner.cloud.detail()).sourceAttributes.find(item=>item.id==='2458').values[0],'6.1cm');
+});
+
+test('平台不支持 SKU 明细图时，实际提交前清除明细图字段',async t=>{
+  const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.api.productRule=async()=>({...openSkuRule('规格'),skuRule:{skuPictureRule:{support:false}}});
+  const engine=f.runner.engine,upsert=f.runner.api.upsert;
+  f.runner.engine=async input=>{const payload=await engine(input);
+    payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].pic='https://example.test/real-sku.jpg';return payload;};
+  let picture;f.runner.api.upsert=async update=>{picture=update.skuInfo.goodsSkuDetail[0].pic;return upsert(update);};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success',job.tasks[0].message);assert.equal(picture,null);
+});
+
 test('短时间复用预检货源定位，但仍重新读取 SKU 供货价',async()=>{
   const f=fixture();let finds=0,details=0;
   const find=f.runner.api.findSource,detail=f.runner.api.detail;
@@ -166,11 +357,21 @@ test('读取失败也计算间隔，不能连续请求下一件商品',async()=>
   assert.ok(waits.includes(15000));assert.equal(f.stats().submits,1);
 });
 
-test('货源读取遇到限频后暂停，后续商品保持待处理',async()=>{
+test('货源读取遇到限频后暂停，未提交的商品保持待处理',async()=>{
   const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('操作过于频繁'),{code:'VENDOR_PAUSE'});};
   const job=await f.runner.run(f.prepared);
-  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(row=>row.status),['failed','queued']);
+  assert.equal(job.status,'stopped');assert.deepEqual(job.tasks.map(row=>row.status),['queued','queued']);
   assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('货源或商品库网络暂断时，未提交商品保留排队并记录原因',async()=>{
+  for(const code of ['VENDOR_NETWORK','CLOUD_NETWORK']){
+    const f=fixture();f.runner.api.detail=async()=>{throw Object.assign(new Error('网络连接中断'),{code});};
+    const job=await f.runner.run(f.prepared);
+    assert.equal(job.status,'stopped');assert.equal(job.stopReason.kind,'network');
+    assert.deepEqual(job.tasks.map(row=>row.status),['queued','queued']);
+    assert.equal(f.stats().submits,0);
+  }
 });
 
 test('等待下一件商品间隔时可以立即停止并保留未处理记录',async()=>{
@@ -184,7 +385,7 @@ test('等待下一件商品间隔时可以立即停止并保留未处理记录',
   assert.deepEqual(job.tasks.map(row=>row.status),['success','queued']);assert.equal(f.stats().submits,1);
 });
 
-test('等待上一件结果时只预读下一件，提交仍按顺序进行',async()=>{
+test('提前预读选中商品，提交仍按顺序进行',async()=>{
   const f=fixture();let clock=100000,reads=0,signalRead;
   const secondRead=new Promise(resolve=>{signalRead=resolve;});
   const report=f.prepared.results[0].reports[0],next={...report,id:'manual:987654321'};
@@ -202,6 +403,26 @@ test('等待上一件结果时只预读下一件，提交仍按顺序进行',asy
   const job=await f.runner.run(f.prepared);
   assert.deepEqual(job.tasks.map(x=>x.status),['success','success']);
   assert.equal(reads,2);assert.equal(f.stats().submits,2);
+});
+
+test('上一件刚提交后即可预读下一件商品库资料，不提前请求聚水潭',async()=>{
+  const f=fixture();let ready;
+  const secondRead=new Promise(resolve=>{ready=resolve;});
+  const first=f.prepared.results[0].reports[0],next={...first,id:'manual:987654321'};
+  f.prepared.plan=[{...f.prepared.plan[0],productIds:[first.id,next.id]}];
+  f.prepared.results=[{shopId:'1',reports:[first,next]}];
+  const read=f.runner.cloud.detail;
+  f.runner.cloud.detail=async(id,...args)=>{if(id===next.id)ready();return read(id,...args);};
+  let checks=0;
+  f.runner.api.progress=async()=>{
+    if(++checks===1){
+      await Promise.race([secondRead,new Promise((_,reject)=>setTimeout(()=>reject(new Error('没有预读')),1000))]);
+      assert.equal(f.stats().writes,1);assert.equal(f.stats().submits,1);
+    }
+    return {progressInfo:[{isEnd:true,successInfo:{productId:'posted'}}]};
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(row=>row.status),['success','success']);
 });
 
 test('预读之后商品版本变化会阻止后续提交',async()=>{
@@ -243,6 +464,32 @@ test('商品改变后新资料缺少必填项时不提交，保留准确的商�
   const job=await f.runner.run(f.prepared);
   assert.equal(job.tasks[0].status,'failed');assert.equal(job.tasks[0].productVersion,'version2');
   assert.equal(job.tasks[0].issueDetails[0].fieldId,'20');assert.equal(f.stats().submits,0);assert.equal(f.stats().writes,0);
+});
+
+test('商品库返回了其他商品的资料时，不写入聚水潭',async()=>{
+  const f=fixture(),detail=f.runner.cloud.detail;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.cloud.detail=async(...args)=>{const value=await detail(...args);value.product.product_id='manual:87654321';return value;};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/商品资料与任务商品不一致/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+});
+
+test('复用旧预检记录缺少商品名时，从已核对的商品资料填充回传名称',async()=>{
+  const f=fixture();f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.results[0].reports[0].title='';
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'success');assert.equal(job.tasks[0].title,'测试商品');
+});
+
+test('逐件检查返回其他商品时，不写入聚水潭',async()=>{
+  const f=fixture(),report=f.prepared.results[0].reports[0];
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.prepared.streamChecks=true;report.pendingCheck=true;
+  f.runner.inspect=async()=>({...report,id:'manual:87654321'});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'failed');assert.match(job.tasks[0].message,/商品检查结果与任务商品不一致/);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
 });
 
 test('上件遇到限频时取消预读，不提交后续商品',async()=>{
@@ -365,6 +612,15 @@ test('平台返回安全验证时展示原因并暂停，避免反复提交',asy
   assert.equal(job.status,'stopped');
   assert.deepEqual(job.tasks.map(x=>x.status),['failed','queued']);
   assert.equal(f.stats().submits,1);
+});
+
+test('店铺明确达到每日发品额度时仅暂停该店，剩余商品保持排队',async()=>{
+  const f=fixture();let accountPauses=0;
+  f.runner.onAccountFatal=()=>accountPauses++;
+  f.runner.api.submit=async()=>{throw Object.assign(new Error('今日店铺已达到发品上限'),{code:'110102163'});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.status,'stopped');assert.equal(job.stopReason.kind,'quota');
+  assert.deepEqual(job.tasks.map(item=>item.status),['failed','queued']);assert.equal(accountPauses,0);
 });
 
 test('验证等待时停止不会写入商品或继续下一家店',async()=>{

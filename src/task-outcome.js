@@ -16,3 +16,32 @@ export async function queryTaskOutcome(api,task){
   }
   return {result,error:progressError};
 }
+
+// Retry result queries only. This function never submits a product. A task
+// without a progress ID remains uncertain and continues to hold its carrier.
+export async function reconcileUncertain({tasks,api,save=()=>{},onRecover=async()=>false}){
+  const groups=new Map();
+  for(const task of tasks||[]){
+    if(task.status!=='uncertain'||!task.progressId)continue;
+    const key=JSON.stringify([task.accountKey||'',task.shopId,task.productId,task.progressId,task.carrierLeaseId||'']);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(task);
+  }
+  for(const duplicates of groups.values()){
+    const task=duplicates[0];
+    const {result}=await queryTaskOutcome(api,task);
+    if(!['success','failed'].includes(result?.state))continue;
+    for(const item of duplicates){
+      item.status=result.state;item.message=result.state==='failed'?String(result.message||'平台返回失败').slice(0,180):'';
+      if(result.state==='success')item.result=result.result||{verifiedByLog:true};
+      item.recoveredFromUnknown=true;
+    }
+    save();
+    try{
+      if(await onRecover({...task})===true){
+        for(const item of duplicates){delete item.carrierLeaseId;delete item.carrierReleasePending;}
+        save();
+      }
+    }catch{} // A failed lease release remains recorded for the next recovery.
+  }
+}

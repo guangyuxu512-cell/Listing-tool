@@ -1,9 +1,13 @@
 import json
+import copy
+import hashlib
 import os
 import subprocess
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 
 class PayloadTest(unittest.TestCase):
@@ -101,7 +105,56 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(value['value'],[])
         self.assertEqual(value['options'],[])
 
-    def test_multi_dimension_sku_combinations_preserve_names_and_prices(self):
+    def test_numeric_measurements_keep_source_values_in_all_payload_copies(self):
+        cases=json.loads((self.root.parent / 'tests' / 'fixtures' / 'category-measure.json').read_text(encoding='utf-8'))
+        self.data['measurePlans']={}
+        for case in cases:
+            prop=case['property']
+            self.data['properties'].append(prop)
+            self.data['detail']['sourceAttributes'].append({'id':str(prop['property_id']),
+                'name':prop['property_name'],'values':[case['value']]})
+            self.data['measurePlans'][str(prop['property_id'])]=case['plan']
+        before=json.dumps(self.data,ensure_ascii=False,sort_keys=True)
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        payload=result['payload']
+        for case in cases:
+            pid=str(case['property']['property_id'])
+            for holder in (payload,payload['product'],payload['upsertDouYinData']):
+                field=holder['newProductFormat'][pid]
+                self.assertEqual(field['value'],case['plan'])
+                self.assertEqual(field['options'][0]['name'],case['value'])
+                self.assertEqual(field['options'][0]['measureInfo']['template_id'],case['plan']['templateId'])
+        self.assertEqual(json.dumps(self.data,ensure_ascii=False,sort_keys=True),before)
+
+    def test_measure_plan_must_match_source_and_shop_rules(self):
+        case=json.loads((self.root.parent / 'tests' / 'fixtures' / 'category-measure.json').read_text(encoding='utf-8'))[0]
+        self.data['properties'].append(case['property'])
+        self.data['detail']['sourceAttributes'].append({'id':'2458','name':'直径','values':['6.1cm']})
+        self.data['measurePlans']={'2458':case['plan']}
+        for mutate in (
+            lambda p:p['moduleList'][0].update(unitValue='8'),
+            lambda p:p['moduleList'][0]['unit'].update(value=90),
+            lambda p:p['moduleList'][0].update(unitValue='6.123'),
+            lambda p:p.update(templateId=999),
+        ):
+            plan=copy.deepcopy(case['plan']);mutate(plan);self.data['measurePlans']['2458']=plan
+            code,result=self.run_worker()
+            self.assertNotEqual(code,0,result)
+            self.assertIn('直径',result['error'])
+
+    def test_legacy_material_percentage_measure_keeps_existing_conversion(self):
+        self.data['detail']['sourceAttributes'].append({'id':'20','name':'面料','values':['棉100%']})
+        self.data['properties'].append({'property_id':20,'property_name':'面料','type':'measure','required':True,
+            'measure_templates':[{'template_id':3,'value_modules':[
+                {'module_id':1,'values':[{'value_name':'棉'}]},
+                {'module_id':2,'units':[{'unit_name':'%','unit_id':'9'}]}]}]})
+        code,result=self.run_worker()
+        self.assertEqual(code,0,result)
+        self.assertEqual(result['payload']['newProductFormat']['20']['value'][0]['material'],'棉')
+        self.assertEqual(result['payload']['newProductFormat']['20']['value'][0]['unitValue'],'100')
+
+    def use_multiple_dimensions(self):
         self.data['snapshot']['specGroups']=[
             {'name':'颜色','values':[{'id':'r','name':'红','url':''},{'id':'b','name':'蓝','url':''}]},
             {'name':'尺码','values':[{'id':'s','name':'S','url':''},{'id':'m','name':'M','url':''},{'id':'l','name':'L','url':''}]}]
@@ -109,12 +162,82 @@ class PayloadTest(unittest.TestCase):
             'merchantCode':'编号'+str(i),'enabled':True} for i,(color,size) in enumerate(
                 [('b','m'),('r','l'),('r','s'),('b','s'),('r','m'),('b','l')])]
         self.data['requiresSupplier']=False
+
+    def test_multi_dimension_sku_combinations_preserve_names_and_prices(self):
+        self.use_multiple_dimensions()
         code,result=self.run_worker()
         self.assertEqual(code,0,result)
         rows=result['payload']['upsertDouYinData']['skuInfo']['goodsSkuDetail']
         self.assertEqual([(row['itemNo'],[x['v'] for x in row['skus']],row['price']) for row in rows],
             [('编号0',['蓝','M'],10.0),('编号1',['红','L'],11.0),('编号2',['红','S'],12.0),
              ('编号3',['蓝','S'],13.0),('编号4',['红','M'],14.0),('编号5',['蓝','L'],15.0)])
+
+    def test_payload_matches_previous_released_converter(self):
+        # Captured from the 0.3.13 converter with these synthetic fixtures.
+        expected={'supplier':'cae619cd6032167f6f89837aac7297276cc95b9acac1e408bd21d1b52777f163',
+                  'multiple-specs':'94bd3383ecc4ad9a5f55ddd2830c5c7786fe90a3f054c9212ce69d7e1b4e926e',
+                  'optional-attribute':'e6904d65640d87de07b795a3736d1bf92e506613bdf04a5647fe9fbd623ba1b9'}
+        for name in expected:
+            with self.subTest(name=name):
+                self.setUp()
+                if name=='multiple-specs':self.use_multiple_dimensions()
+                if name=='optional-attribute':
+                    self.data['detail']['sourceAttributes'].append({'id':'20','name':'商品尺寸','values':['长25cm×宽19cm']})
+                    self.data['properties'].append({'property_id':20,'property_name':'商品尺寸','type':'measure','required':False,'options':[],
+                        'measure_templates':[{'value_modules':[{'values':[]},{'units':[{'unit_name':'cm','unit_id':'39'}]}]}]})
+                code,result=self.run_worker();self.assertEqual(code,0,result)
+                encoded=json.dumps(result['payload'],sort_keys=True,ensure_ascii=False,separators=(',',':')).encode('utf8')
+                self.assertEqual(hashlib.sha256(encoded).hexdigest(),expected[name])
+
+    def test_repeated_conversions_do_not_leak_previous_shop_or_arguments(self):
+        import build_shelves as legacy
+        import worker
+        original_argv=sys.argv
+        original_loader=legacy.load
+        first=copy.deepcopy(self.data)
+        second=copy.deepcopy(self.data)
+        second['store']['shopId']='100'
+        second['store']['shopName']='另一家店'
+        second['snapshot']['skus'][0]['merchantCode']='另一货号'
+        second['supplierSkus']['另一货号']=second['supplierSkus'].pop('中文-红')
+        first_payload=worker.build(first)
+        second_payload=worker.build(second)
+        self.assertEqual(first_payload['shopReleaseInfo']['shopId'],'99')
+        self.assertEqual(second_payload['shopReleaseInfo']['shopId'],'100')
+        self.assertEqual(second_payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['itemNo'],'另一货号')
+        self.assertIs(sys.argv,original_argv)
+        self.assertIs(legacy.load,original_loader)
+        # Conversion no longer invokes or mutates the old CLI entry point.
+        with patch.object(legacy,'main',side_effect=RuntimeError('CLI 不应被调用')):
+            self.assertEqual(worker.build(first)['shopReleaseInfo']['shopId'],'99')
+        with patch('legacy_adapter.assemble_payload',side_effect=RuntimeError('模拟转换失败')):
+            with self.assertRaisesRegex(RuntimeError,'模拟转换失败'):worker.build(first)
+        self.assertIs(sys.argv,original_argv)
+        self.assertIs(legacy.load,original_loader)
+        self.assertEqual(worker.build(first)['shopReleaseInfo']['shopId'],'99')
+
+    def test_concurrent_conversions_keep_store_and_sku_inputs_isolated(self):
+        import build_shelves as legacy
+        import worker
+        original_argv=sys.argv
+        original_globals=(legacy.SHOP_ID,legacy.PT_SHOP_ID,legacy.SUPPLY_CO,legacy.OFF_SKUS)
+        inputs=[]
+        for number in range(50):
+            data=copy.deepcopy(self.data)
+            data['store']['shopId']=str(number+100)
+            data['store']['shopName']='店铺'+str(number)
+            data['store']['supplierId']=str(number+300)
+            data['snapshot']['skus'][0]['merchantCode']='SKU-'+str(number)
+            data['supplierSkus']['SKU-'+str(number)]=data['supplierSkus'].pop('中文-红')
+            inputs.append(data)
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results=list(pool.map(worker.build,inputs))
+        for number,payload in enumerate(results):
+            self.assertEqual(payload['shopReleaseInfo']['shopId'],str(number+100))
+            self.assertEqual(payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['itemNo'],'SKU-'+str(number))
+            self.assertEqual(payload['upsertDouYinData']['skuInfo']['goodsSkuDetail'][0]['coId'],str(number+300))
+        self.assertIs(sys.argv,original_argv)
+        self.assertEqual((legacy.SHOP_ID,legacy.PT_SHOP_ID,legacy.SUPPLY_CO,legacy.OFF_SKUS),original_globals)
 
 
 if __name__ == '__main__':

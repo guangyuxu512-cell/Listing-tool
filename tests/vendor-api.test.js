@@ -2,6 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {VendorApi} from '../src/vendor-api.js';
 
+test('资料池可读取至第 250 页，拒绝越界页码',async()=>{
+  let body;
+  const api=new VendorApi({token:'test',gwfp:'test'},async(_url,options)=>{
+    body=JSON.parse(options.body);return {ok:true,json:async()=>({success:true,data:[]})};
+  });
+  assert.deepEqual(await api.listSources(250),[]);
+  assert.equal(body.pageNum,250);assert.equal(body.pageSize,20);
+  await assert.rejects(api.listSources(251),/页码无效/);
+});
+
 test('预测未命中时沿用商品库的类目，不强制改成别的类目',async()=>{
   const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,json:async()=>({success:true,data:[
     {categoryForecastList:[{forecastCategory:[{categoryId:'99',categoryRecommendId:'rec'}]}]}]})}));
@@ -35,6 +45,32 @@ test('后台详情页仍失败时保留异常编号并暂停，不把编号当�
 test('写入时收到 HTTP 429 暂停并保留结果待确认',async()=>{
   const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:false,status:429}));
   await assert.rejects(api.submit({}),error=>error.code==='VENDOR_PAUSE'&&error.uncertain===true);
+});
+
+test('写入过程中取消时保留待确认，只有确定尚未发送才能重试',async()=>{
+  const controller=new AbortController();
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>{
+    controller.abort();throw Object.assign(new Error('已取消'),{code:'STOPPED'});
+  });
+  await assert.rejects(api.request('/api/goods/supplier/shelves/singleShelvesDouDian',
+    {method:'POST',body:{},write:true,signal:controller.signal}),
+    error=>error.code==='STOPPED'&&error.uncertain===true);
+  const before=new VendorApi({token:'test',gwfp:'test'},async()=>{
+    throw Object.assign(new Error('等待发送时已停止'),{code:'STOPPED',beforeRequest:true});
+  });
+  await assert.rejects(before.submit({}),error=>error.beforeRequest===true&&!error.uncertain);
+});
+
+test('平台没有错误文字时也记录错误编号',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,status:200,
+    json:async()=>({success:false,code:'110102163'})}));
+  await assert.rejects(api.detail({spu:'a',co:'1'}),error=>/110102163/.test(error.message));
+});
+
+test('只读网络故障可恢复，写入故障仍标记待确认',async()=>{
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>{throw new Error('socket failed');});
+  await assert.rejects(api.detail({spu:'a',co:'1'}),error=>error.code==='VENDOR_NETWORK'&&!error.uncertain);
+  await assert.rejects(api.submit({}),error=>error.uncertain===true&&!error.beforeRequest);
 });
 
 test('进度卡住时用同任务、同店铺且单商品的铺货日志确认结果',async()=>{

@@ -1,6 +1,7 @@
 """Local-only proxy mimicking the production authentication boundary."""
 import http.client
 import sys
+from cryptography.fernet import Fernet
 import threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +29,7 @@ class Proxy(BaseHTTPRequestHandler):
     do_POST=forward
 
 proxy=ThreadingHTTPServer(('127.0.0.1',0),Proxy)
-service=ThreadingHTTPServer(('127.0.0.1',0),make_handler(Store(sys.argv[1]),secret,f'http://127.0.0.1:{proxy.server_port}'))
+service=ThreadingHTTPServer(('127.0.0.1',0),make_handler(Store(sys.argv[1],token_key=Fernet.generate_key()),secret,f'http://127.0.0.1:{proxy.server_port}'))
 threading.Thread(target=service.serve_forever,daemon=True).start()
 print(proxy.server_port,flush=True)
 proxy.serve_forever()

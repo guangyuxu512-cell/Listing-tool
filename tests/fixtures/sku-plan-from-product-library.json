@@ -1,0 +1,128 @@
+{
+  "status": "checked",
+  "productId": "manual:12345678",
+  "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "categoryId": "1000008509",
+  "shopId": "101",
+  "cached": true,
+  "generation": 1,
+  "skuCheck": {
+    "schemaVersion": 1,
+    "categoryId": "1000008509",
+    "status": "verified",
+    "dimensions": [
+      {
+        "sourceName": "颜色分类",
+        "platformName": "颜色分类",
+        "platformId": "2752",
+        "required": true,
+        "allowCustom": true,
+        "values": [
+          {
+            "name": "花纹款",
+            "status": "custom",
+            "optionId": null
+          }
+        ]
+      },
+      {
+        "sourceName": "尺码大小",
+        "platformName": "尺码大小",
+        "platformId": "4704",
+        "required": true,
+        "allowCustom": false,
+        "values": [
+          {
+            "name": "均码",
+            "status": "standard",
+            "optionId": "38314"
+          }
+        ]
+      }
+    ]
+  },
+  "plan": {
+    "snapshot": {
+      "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "category": [
+        {
+          "id": "1000008509",
+          "name": "围裙"
+        }
+      ],
+      "specGroups": [
+        {
+          "name": "颜色分类",
+          "values": [
+            {
+              "id": "c",
+              "name": "花纹款",
+              "url": ""
+            }
+          ]
+        },
+        {
+          "name": "尺码大小",
+          "values": [
+            {
+              "id": "s",
+              "name": "均码",
+              "url": ""
+            }
+          ]
+        }
+      ],
+      "skus": [
+        {
+          "specIds": [
+            "c",
+            "s"
+          ],
+          "price": "12",
+          "stock": 1
+        }
+      ]
+    },
+    "issues": [],
+    "unverified": [],
+    "measures": [],
+    "notes": [],
+    "standards": [
+      {
+        "index": 1,
+        "valueIndex": 0,
+        "id": "38314"
+      }
+    ],
+    "dimensions": [
+      {
+        "sourceName": "颜色分类",
+        "platformName": "颜色分类",
+        "platformId": "2752",
+        "required": true,
+        "allowCustom": true,
+        "values": [
+          {
+            "name": "花纹款",
+            "status": "custom",
+            "optionId": null
+          }
+        ]
+      },
+      {
+        "sourceName": "尺码大小",
+        "platformName": "尺码大小",
+        "platformId": "4704",
+        "required": true,
+        "allowCustom": false,
+        "values": [
+          {
+            "name": "均码",
+            "status": "standard",
+            "optionId": "38314"
+          }
+        ]
+      }
+    ]
+  }
+}

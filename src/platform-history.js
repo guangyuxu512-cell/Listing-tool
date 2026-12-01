@@ -1,5 +1,5 @@
-// Reuse only a specific missing-attribute error actually returned for the
-// same shop and unchanged product. Other failures can be transient.
+// Reuse only specific data errors actually returned for the same shop and
+// unchanged product. Network, audit and supplier failures can be transient.
 export async function readPlatformHistory(cloud,productIds,{cancelled=()=>false}={}){
   const reports=[];
   for(let offset=0;offset<productIds.length;offset+=200){
@@ -27,13 +27,27 @@ export function applyPlatformHistory(report,history,{shopId,groupId,properties=[
   const names=[...new Set(rows.flatMap(row=>(Array.isArray(row.issues)?row.issues:[])
     .flatMap(issue=>missingNames(issue?.message))))];
   const pending=names.filter(name=>!(report.issues||[]).some(issue=>String(issue).includes(name)));
-  if(!pending.length)return report;
   report.issues ||= [];report.issueDetails ||= [];
-  report.issues.push('平台上次要求补充：'+pending.join('、')+'（商品未更改）');
+  if(pending.length)report.issues.push('平台上次要求补充：'+pending.join('、')+'（商品未更改）');
   for(const name of pending){
     const matches=properties.filter(p=>String(p?.property_name||'').trim()===name && /^\d+$/.test(String(p?.property_id||'')));
     report.issueDetails.push({kind:'product',code:'missing_attribute',message:'平台上次要求补充：'+name,
       tab:'attributes',...(matches.length===1?{fieldId:String(matches[0].property_id)}:{})});
+  }
+  const messages=rows.flatMap(row=>(Array.isArray(row.issues)?row.issues:[]).map(issue=>String(issue?.message||'')));
+  const limits=[...new Set(messages.flatMap(message=>{
+    const match=message.match(/各\s*SKU\s*售卖价[\s\S]{0,40}?最高价需在最低价的\s*(\d+(?:\.\d+)?)\s*倍以内/i);
+    const value=match?Number(match[1]):NaN;
+    return Number.isFinite(value)&&value>=1&&value<=10000?[String(value)]:[];
+  }))];
+  if(limits.length===1&&!report.issueDetails.some(issue=>issue.code==='sku_price_ratio')){
+    const message='平台上次要求：SKU 最高价不超过最低价的 '+limits[0]+' 倍（商品未更改）';
+    report.issues.push(message);report.issueDetails.push({kind:'product',code:'sku_price_ratio',tab:'sku',message});
+  }
+  if(messages.some(message=>/sku\s*图无法部分上传/i.test(message))){
+    const message='平台上次提示 SKU 图片部分上传，本次会按当前类目规则处理';
+    report.warnings ||= [];
+    if(!report.warnings.includes(message))report.warnings.push(message);
   }
   return report;
 }

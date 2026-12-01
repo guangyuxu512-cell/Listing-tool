@@ -1,6 +1,6 @@
-// A cache entry is useful across computers, but only for the same account,
-// shop, product version and conversion rules. No credentials or URLs are kept.
-export const CHECK_CACHE_VERSION='2026.11.24.1';
+// A passed product check is shared across shops and computers. The product
+// version is the fence; shop-specific publishing data is never carried over.
+export const CHECK_CACHE_VERSION='2026.11.29.1';
 export const CHECK_CACHE_MAX_AGE_MS=7*24*60*60*1000;
 const accountPattern=/^[a-f0-9]{64}$/;
 const safeText=(v,max=200,allowEmpty=false)=>{
@@ -9,7 +9,8 @@ const safeText=(v,max=200,allowEmpty=false)=>{
     !/https?:\/\/|pdc_[A-Za-z0-9_-]+|Bearer\s+|\b(?:cookie|token|authorization)\s*[:=]/i.test(s);
 };
 const stableIssue=issue=>issue?.kind==='product'&&
-  ['product_data','images','category','sku','missing_attribute'].includes(issue.code)&&safeText(issue.message,500);
+  // Required category attributes may change independently of the product.
+  ['product_data','images','category','sku'].includes(issue.code)&&safeText(issue.message,500);
 
 export function makeCheckCache(report,accountKey){
   if(!accountPattern.test(String(accountKey||''))||!report||report.cacheUnavailable||!Array.isArray(report.issues))return null;
@@ -34,25 +35,46 @@ export function makeCheckCache(report,accountKey){
     warnings:warnings.map(x=>String(x).trim())};
 }
 
-export function cachedCheck(history,{productId,shopId,groupId,accountKey,now=Date.now()}){
+export function cachedCheck(history,{productId,shopId,groupId,accountKey,snapshot,now=Date.now()}){
   if(!accountPattern.test(String(accountKey||'')))return null;
   const rows=(history||[]).filter(row=>row&&String(row.productId)===String(productId)&&
-    String(row.shopId)===String(shopId)&&String(row.groupId)===String(groupId)&&row.stale===false&&row.clockAdjusted!==true);
-  const check=rows.filter(row=>row.stage==='check'&&['ready','blocked'].includes(row.status))
-    .sort((a,b)=>String(b.observedAt).localeCompare(String(a.observedAt)))[0];
-  if(!check||!/^([a-f0-9]{64})$/.test(String(check.version||'')))return null;
-  const time=Date.parse(check.observedAt),age=now-time,cache=check.checkCache;
-  if(!Number.isFinite(time)||age<0||age>CHECK_CACHE_MAX_AGE_MS||cache?.schemaVersion!==1||
-    cache.adapterVersion!==CHECK_CACHE_VERSION||cache.accountKey!==accountKey)return null;
-  if(rows.some(row=>row.stage==='publish'&&['failed','unknown'].includes(row.status)&&row.version===check.version&&
-    Date.parse(row.observedAt)>=time))return null;
-  const details=Array.isArray(check.issues)?check.issues:[];
-  if(check.status==='ready'&&details.length)return null;
-  if(check.status==='blocked'&&(!details.length||!details.every(stableIssue)))return null;
-  const report={id:String(productId),title:cache.title||'',version:check.version,
-    category:cache.category,supplierAttributes:cache.supplierAttributes,sizeTemplate:cache.sizeTemplate,
-    warnings:cache.warnings,issues:details.map(x=>x.message),issueDetails:details};
-  // Validate data received from the service again before using it to publish.
-  if(!makeCheckCache(report,accountKey))return null;
-  return report;
+    row.clockAdjusted!==true&&row.stage==='check'&&/^[a-f0-9]{64}$/.test(String(row.version||''))&&
+    /^\d{1,30}$/.test(String(row.shopId||''))&&
+    (snapshot?row.version===snapshot.version:(row.stale===false&&String(row.groupId)===String(groupId)))&&
+    Number.isFinite(Date.parse(row.observedAt))&&Date.parse(row.observedAt)<=now);
+  const ready=rows.filter(row=>row.status==='ready'&&Array.isArray(row.issues)&&!row.issues.length)
+    .sort((a,b)=>String(b.observedAt).localeCompare(String(a.observedAt)));
+  for(const check of ready){
+    const cache=check.checkCache,sourceShop=String(check.shopId||'');
+    const sameAccount=cache?.accountKey===accountKey;
+    const safeSource=cache?.schemaVersion===1&&cache.adapterVersion===CHECK_CACHE_VERSION&&sameAccount;
+    const safeCategory=cache?.schemaVersion===1&&cache.adapterVersion===CHECK_CACHE_VERSION;
+    let data={id:String(productId),title:cache?.title||'',version:check.version,
+      category:safeCategory?cache.category:snapshot?.category,
+      supplierAttributes:safeSource?cache.supplierAttributes:[],
+      sizeTemplate:sameAccount?cache.sizeTemplate:null,warnings:safeCategory?(cache?.warnings||[]):[],issues:[],issueDetails:[]};
+    // Old server records contain the pass but no conversion detail. The
+    // product library's current edit snapshot supplies its verified category.
+    let reconstructed=!cache || !sameAccount || !safeCategory;
+    if(!makeCheckCache(data,accountKey)){
+      if(!snapshot || snapshot.version!==check.version)continue;
+      data={...data,title:'',category:snapshot.category,supplierAttributes:[],sizeTemplate:null,warnings:[]};
+      if(!makeCheckCache(data,accountKey))continue;
+      reconstructed=true;
+    }
+    return {...data,reusedCheck:true,reusedFromShopId:sourceShop,
+      sizeTemplateShopId:sourceShop,sizeTemplateAccountMatches:sameAccount,
+      templateStateUnknown:reconstructed,sourceAttributesUnknown:!safeSource||reconstructed};
+  }
+  // A product-specific rejection may still be reused for its original shop.
+  const check=rows.filter(row=>String(row.shopId)===String(shopId)&&String(row.groupId)===String(groupId)&&
+    row.stale===false&&row.status==='blocked').sort((a,b)=>String(b.observedAt).localeCompare(String(a.observedAt)))[0];
+  const time=Date.parse(check?.observedAt),cache=check?.checkCache,details=check?.issues;
+  if(!check||!Number.isFinite(time)||now-time>CHECK_CACHE_MAX_AGE_MS||cache?.schemaVersion!==1||
+    cache.adapterVersion!==CHECK_CACHE_VERSION||cache.accountKey!==accountKey||!Array.isArray(details)||
+    !details.length||!details.every(stableIssue))return null;
+  const report={id:String(productId),title:cache.title||'',version:check.version,category:cache.category,
+    supplierAttributes:cache.supplierAttributes,sizeTemplate:cache.sizeTemplate,warnings:cache.warnings,
+    issues:details.map(x=>x.message),issueDetails:details};
+  return makeCheckCache(report,accountKey)?report:null;
 }

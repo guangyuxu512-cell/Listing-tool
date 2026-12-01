@@ -1,34 +1,40 @@
 import fs from 'node:fs';
-import {randomUUID,createHash} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {VendorSession} from './vendor.js';
 import {createVendorAuth} from './vendor-auth.js';
+import {createVendorFetcher} from './vendor-transport.js';
 import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
-import {inspectProduct} from './preflight.js';
-import {inspectProducts} from './preflight-run.js';
+import {inspectListingSet} from './listing-checks.js';
+import {ListingInspector} from './listing-inspector.js';
 import {validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
 import {PublisherProcess} from './publisher-process.js';
-import {recoverPrevious} from './recovery.js';
+import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
 import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
 import {validSaleType} from './sale-mode.js';
-import {isVendorFatal} from './vendor-fatal.js';
-import {verificationRequired} from './verification-wait.js';
-import {journalRevision,retryBackupJobs} from './account-journal.js';
+import {journalRevision,retryBackupJobs,carrierPendingInAccount,readAccountJobs} from './account-journal.js';
 import {completionText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
-import {createVendorPacer} from './vendor-pacer.js';
-import {RemoteAgent} from './remote-agent.js';
-import {verificationProgress} from './remote-progress.js';
+import {createVendorPacer,validVendorConcurrency,VENDOR_REQUEST_CONCURRENCY} from './vendor-pacer.js';
+import {createWorkspaceRemoteAgent} from './workspace-remote.js';
+import {createWorkspaceRemoteJobs} from './workspace-remote-jobs.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
-import {FeedbackOutbox,checkReports,publishReports,failedCheckReport} from './listing-feedback.js';
-import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
+import {checkReports,publishReports} from './listing-feedback.js';
+import {FeedbackDelivery} from './feedback-delivery.js';
+import {safeMessage} from './safe-message.js';
+import {CarrierPreparation} from './carrier-preparation.js';
+import {RemoteCarrierLock} from './remote-carrier-lock.js';
+import {remoteListingHistory} from './remote-listing-history.js';
+import {BatchCache} from './batch-cache.js';
+import {restoreResumePlan} from './resume-plan.js';
+import {stopReason as describeStop,manualStopReason} from './job-stop-reason.js';
+import {writeJournal} from './journal-store.js';
+import {setTimeout as delay} from 'node:timers/promises';
 import path from 'node:path';
 
-export const safeMessage = error => String(typeof error==='string'?error:(error?.message || '操作失败'))
-  .replace(/pdc_[A-Za-z0-9_-]+/g, '[已隐藏]').replace(/Bearer\s+\S+/gi, '[已隐藏]')
-  .replace(/https:\/\/open\.feishu\.cn\/open-apis\/bot\/v2\/hook\/\S+/g, '[已隐藏]').slice(0, 180);
+export {safeMessage} from './safe-message.js';
 
 function profileName(window) {
   return (window.seq != null ? window.seq + ' 号' : '比特窗口') + (window.name ? ' · ' + window.name : '');
@@ -36,12 +42,21 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
-  remoteAgentOptions={}}) {
+  remoteAgentOptions={},carrierPreparationEnabled=false,resumeRetryMs=60000}) {
   let runner=null;
-  let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false;
+  let accountContext=null;
+  const extraJobs=new Map();
+  let preflightRunning=false,preflightCancelled=false,prepared=null,starting=false,startCancelled=false,connecting=false,startController=null;
   let remoteAgent=null,remoteSender=null;
-  let feedbackTail=Promise.resolve(),feedbackRetryTimer=null;
+  let remoteClosed=false;
+  let carrierTimer=null;
+  let autoResumePending=false,resumeTimer=null,resumeAttempts=0,resumeCancelled=false,resumeContext=null;
   const vendorPacer=createVendorPacer();
+  const vendorPacerReady=store.read().then(state=>{
+    const saved=state.performance?.vendorConcurrency;
+    vendorPacer.setConcurrency(validVendorConcurrency(saved)?saved:VENDOR_REQUEST_CONCURRENCY);
+  });
+  const shopCache=new BatchCache();
   const handlers = new Map();
   const register = (name, fn) => { handlers.set(name, fn); };
   function requireIdle(){
@@ -49,7 +64,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(runner||starting||preflightRunning)throw new Error('任务进行中，请先停止或等待完成');
   }
   async function config() {
-    const [state, shared] = await Promise.all([store.read(), notificationStore.read()]);
+    const [state, shared] = await Promise.all([store.read(), notificationStore.read(),vendorPacerReady]);
     const feishu = shared.feishu || {};
     return {bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
       hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
@@ -59,6 +74,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       accountVersion:state.vendor.revision||'',shopIds:Array.isArray(state.selected.shopIds)?state.selected.shopIds:
         (state.selected.shopId?[state.selected.shopId]:[]),groupId:state.selected.groupId,
       shopSettings:state.selected.shopSettings || {},freightByShop:state.selected.freightByShop || {},
+      carrierPreparation:carrierPreparationEnabled?carrierPreparation.status():null,
+      vendorConcurrency:vendorPacer.concurrency(),
       remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:!!state.remote?.workerToken,
         enabled:!!state.remote?.enabled,status:remoteAgent?.status||'未配对'}};
   }
@@ -70,63 +87,28 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
-  async function platformHistory(cloud,ids){
-    try{return {rows:await readPlatformHistory(cloud,ids,{cancelled:()=>preflightCancelled}),unavailable:false};}
-    catch(error){if(error?.code==='STOPPED')throw error;return {rows:[],unavailable:true};}
-  }
-  function includePlatformHistory(report,history,shopId,groupId,propertyCache){
-    const leaf=report.category?.at(-1)?.id;
-    const properties=leaf?(propertyCache.get(String(shopId)+'|'+String(leaf))||[]):[];
-    applyPlatformHistory(report,history.rows,{shopId,groupId,properties});
-    if(history.unavailable){report.warnings ||= [];report.warnings.push('上次平台缺项暂时无法核对');}
-    return report;
-  }
-  function queueFeedback(cloud,accountKey,reports,sender){
-    if(!accountKey)return;
-    let outbox;
-    try{
-      const key=createHash('sha256').update(cloud.base).digest('hex').slice(0,16);
-      outbox=new FeedbackOutbox(path.join(directoryFor(accountKey),'feedback-'+key));outbox.enqueue(reports);
-      if(!outbox.read().length)return;
-    }
-    catch(error){if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈保存失败'});return;}
-    feedbackTail=feedbackTail.catch(()=>{}).then(()=>outbox.flush(cloud)).then(result=>{
-      clearTimeout(feedbackRetryTimer);feedbackRetryTimer=null;
-      const message=result.cacheUnsupported?'商品库版本不支持复用检查结果':result.clockAdjusted?'电脑时间异常，请校准后重新检查':result.unavailable?'部分商品无权访问或已不存在':
-        result.stale?'部分商品已变化，请重新检查':'';
-      if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:false,attention:!!message,message});
-    }).catch(()=>{
-      if(!sender.isDestroyed())sender.send('publisher:feedback',{pending:true,message:'上架反馈待同步'});
-      clearTimeout(feedbackRetryTimer);
-      feedbackRetryTimer=setTimeout(async()=>{try{const next=await cloudClient();
-        if(next.base===cloud.base)queueFeedback(next,accountKey,[],sender);}catch{}},60000);
-      feedbackRetryTimer.unref?.();
-    });
-  }
+  const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient});
+  const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
-  async function vendorFetcher(auth,{onVerification,isCancelled,verification}={}) {
-    const state=await store.read(),id=state.vendor.profileId;
-    const wrap=fetcher=>vendorPacer.wrap(fetcher,{retryReads:typeof onVerification==='function',
-      isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
-    const offline=()=>{
-      if(verification?.used)throw verificationRequired('比特窗口已断开，请打开完成验证的窗口后重试');
-      return {fetcher:wrap(fetch),close:()=>{},live:false};
-    };
-    if(!id)return offline();
-    let ports;
-    try{ports=await (await bitService()).ports();}catch{return offline();}
-    if(!ports[id])return offline();
-    const session=await VendorSession.open(ports[id]);
-    if(auth.accountKey && session.account.key!==auth.accountKey){
-      session.close();throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
-    }
-    session.onVerification=onVerification;
-    session.isCancelled=isCancelled;
-    session.verification=verification;
-    if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
-    session.onVerificationFailure=reason=>notifyVerificationFailure(state.vendor.profileName,reason);
-    return {fetcher:wrap(session.fetch.bind(session)),close:()=>session.close(),live:true,port:session.port};
-  }
+  const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure});
+  const vendorFetcher=async (...args)=>{await vendorPacerReady;return openVendorFetcher(...args);};
+  const carrierPreparation=new CarrierPreparation({directoryFor,
+    getAuth:async()=>{
+      const state=await store.read();
+      if(!state.vendor?.secret||!state.vendor.profileId||
+        (boundProfile&&state.vendor.profileId!==boundProfile.id))return null;
+      const ports=await (await bitService()).ports();
+      if(!ports[state.vendor.profileId])return null;
+      return vendorAuth({refresh:true});
+    },
+    openTransport:async(auth,isCancelled)=>{
+      const transport=await vendorFetcher(auth,{isCancelled});
+      return {...transport,api:new VendorApi(auth,transport.fetcher)};
+    },
+    onChange:status=>{
+      if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
+    }});
+  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!runner&&!preflightRunning&&!starting&&!connecting)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -149,15 +131,238 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     } catch (error) { return {sent:false, message:safeMessage(error)}; }
   }
 
-  async function acquireCarrier(accountKey, key, signal) {
-    const release=await publishCoordinator.acquireCarrier(key,signal);
+  async function remoteCarrierLock(auth,profileId) {
+    const state=await store.read(),remote=state.remote;
+    if(!remote?.workerToken || remote.profileId!==profileId || remote.accountKey!==auth.accountKey)return null;
+    return new RemoteCarrierLock({client:remoteAgent.clientFactory(remote.base||DEFAULT_REMOTE_BASE),
+      token:store.decrypt(remote.workerToken),profileId,accountKey:auth.accountKey});
+  }
+
+  async function sharedListingHistory(auth,profileId){
+    const state=await store.read(),remote=state.remote;
+    if(!remote?.workerToken || remote.profileId!==profileId || remote.accountKey!==auth.accountKey)return null;
+    return remoteListingHistory({client:remoteAgent.clientFactory(remote.base||DEFAULT_REMOTE_BASE),
+      token:store.decrypt(remote.workerToken),profileId});
+  }
+
+  async function acquireCarrier(accountKey, key, signal, tryOnly=false,remoteLock=null) {
+    const localRelease=tryOnly?publishCoordinator.tryAcquireCarrier(key,signal):await publishCoordinator.acquireCarrier(key,signal);
+    if(!localRelease)return null;
     try {
-      if (carrierPending(accountKey,key)) throw Object.assign(new Error('这份货源在另一个账号下仍有结果待确认'),{code:'CARRIER_WAITING'});
+      if (carrierPending(accountKey,key)||carrierPendingInAccount(directoryFor(accountKey),key))
+        throw Object.assign(new Error('这份货源仍有结果待确认'),{code:'CARRIER_WAITING'});
+      if(!remoteLock)return localRelease;
+      const remoteRelease=await remoteLock.acquire(key,{signal,tryOnly});
+      if(!remoteRelease){localRelease();return null;}
+      const release=async options=>{try{await remoteRelease(options);}finally{localRelease();}};
+      release.remoteLeaseId=remoteRelease.remoteLeaseId;
+      release.beginWrite=remoteRelease.beginWrite;
       return release;
-    } catch (error) { release(); throw error; }
+    } catch (error) { localRelease(); throw error; }
+  }
+
+  // Start and restart use the same worker, result feedback and locks.
+  function launchPrepared({chosen,sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory}){
+    resumeContext={file:path.join(directory,'publisher-job.json'),accountKey:auth.accountKey,profileId:vendor.profileId};
+    const contextFor=key=>key&&key!=='initial'?extraJobs.get(key):{sender,chosen,release};
+    const onProgress=(data,key)=>{
+      const context=contextFor(key);if(!context)return;
+      if(data?.shopId&&data.total>0&&data.completed>=data.total)context.release?.shop?.(data.shopId);
+      if(!context.sender.isDestroyed())context.sender.send('publisher:progress',data);
+    };
+    const onCheck=(row,key)=>{const context=contextFor(key);if(context)
+      queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),context.sender);};
+    const onRecover=async (task,key)=>{
+      const context=contextFor(key);if(!context)return false;
+      queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},context.chosen),context.sender);
+      if(!task.carrierLeaseId||!sharedCarrierLock)return false;
+      try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
+    };
+    const onVerification=state=>{
+      for(const target of [sender,...[...extraJobs.values()].map(item=>item.sender)])
+        if(!target.isDestroyed())target.send('publisher:verification',{state});
+    };
+    const willResume=job=>!!job?.autoResume&&job.tasks?.some(task=>task.status==='queued')&&
+      (job.status==='stopped'||job.status==='error');
+    let initialReport=null;
+    const reportInitial=async (job,error)=>{
+      const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
+      queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
+      const notification=await notifyCompletion(finished,vendor.profileName);
+      const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
+        shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,
+        carrierFallback:!!t.carrierFallback,result:t.result||null}));
+      const reason=finished.stopReason||null;
+      const result=error ? {status:'error',error:safeMessage(error),stopReason:reason,tasks} :
+        {status:job.status,stopReason:reason,tasks};
+      if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
+    };
+    let workerInput=chosen;
+    if(publisherScript){
+      runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
+        acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
+        tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
+        onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),
+        onJobResult:(key,job,error)=>{if(key==='initial'&&!initialReport&&!willResume(job))
+          initialReport=reportInitial(job,error).catch(failure=>console.error(safeMessage(failure)));},
+        onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
+      workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
+        template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
+    }else{
+      if(chosen.resumeJob)throw new Error('当前版本无法恢复多店任务');
+      runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
+        acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
+        tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
+    }
+    const current=runner;
+    accountContext={current,auth,cloud,vendor,transport,template,sharedCarrierLock,directory,initialTaskId:chosen.remoteTaskId||'',
+      accountDirectory:directoryFor(auth.accountKey)};
+    const finish=async (job,error)=>{
+      let resumeAfter=false;
+      try {
+        const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
+        resumeAfter=willResume(finished);
+        if(!resumeAfter){if(!initialReport)initialReport=reportInitial(job,error);await initialReport;}
+      } finally {
+        transport.close();release();if(runner===current){runner=null;accountContext=null;}autoResumePending=false;startCarrierPreparation();
+        if(resumeAfter&&!resumeCancelled)scheduleResume(sender);
+      }
+    };
+    current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
+  }
+
+  const {appendRemote,recoverRemote,stopRemoteTask}=createWorkspaceRemoteJobs({
+    getContext:()=>accountContext,getRunner:()=>runner,getStarting:()=>starting,getPreflightRunning:()=>preflightRunning,
+    getAutoResumePending:()=>autoResumePending,getRemoteClosed:()=>remoteClosed,directoryFor,extraJobs,publishCoordinator,
+    vendorAuth,store,sharedListingHistory,carrierPreparation,carrierPreparationEnabled,queueFeedback,notifyCompletion,
+    withVendorFetcher,resumeSavedJob,resumeRetryMs});
+
+  function resumeNotice(sender,state,message=''){
+    if(sender&&!sender.isDestroyed())sender.send('publisher:resume-state',{state,message});
+  }
+  function scheduleResume(sender){
+    if(resumeCancelled||resumeTimer)return;
+    autoResumePending=true;resumeAttempts++;
+    const wait=Math.min(900000,resumeRetryMs*2**Math.min(resumeAttempts-1,4));
+    const directory=resumeContext?.file?path.dirname(resumeContext.file):undefined;
+    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(sender,directory);},wait);
+    resumeTimer.unref?.();
+  }
+  function retryResumeNow(){
+    if(!autoResumePending||resumeCancelled||!remoteSender)return;
+    if(resumeTimer)clearTimeout(resumeTimer);
+    const directory=resumeContext?.file?path.dirname(resumeContext.file):undefined;
+    resumeTimer=setTimeout(()=>{resumeTimer=null;void resumeSavedJob(remoteSender,directory);},0);
+    resumeTimer.unref?.();
+  }
+  async function markSavedJobStopped(){
+    try{
+      const context=resumeContext;
+      if(!context)return;
+      const {file,accountKey,profileId}=context;
+      const job=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(job.accountKey!==accountKey||job.resumePlan?.profileId!==profileId||!job.autoResume)return;
+      job.status='stopped';job.autoResume=false;job.stopReason=manualStopReason();delete job.nextRetryAt;
+      writeJournal(file,job);
+    }catch{}
+  }
+  async function resumeSavedJob(sender,directoryOverride){
+    if(resumeCancelled||sender.isDestroyed())return;
+    if(runner||starting||preflightRunning||connecting){scheduleResume(sender);return;}
+    starting=true;startCancelled=false;startController=new AbortController();
+    let release,transport,file,job,directory,expectedRevision,eligible=false;
+    const cancelled=()=>{if(resumeCancelled||startCancelled)throw Object.assign(new Error('已停止'),{code:'STOPPED'});};
+    try{
+      const state=await store.read();
+      if(!state.vendor?.secret || !state.vendor.profileId || (boundProfile&&state.vendor.profileId!==boundProfile.id))return;
+      const savedAuth=await vendorAuth({refresh:false});directory=directoryOverride||directoryFor(savedAuth.accountKey);
+      file=path.join(directory,'publisher-job.json');
+      if(!fs.existsSync(file))return;
+      expectedRevision=journalRevision(directory);
+      job=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(job.accountKey!==savedAuth.accountKey||!['running','waiting','stopped'].includes(job.status) ||
+        job.stopReason?.kind==='manual'||!job.tasks?.some(task=>task.status==='queued'))return;
+      if(!job.autoResume||job.resumePlan?.version!==1||job.resumePlan?.profileId!==state.vendor.profileId)return;
+      eligible=true;autoResumePending=true;
+      if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
+      resumeContext={file,accountKey:savedAuth.accountKey,profileId:state.vendor.profileId};
+      let chosen=restoreResumePlan(job,state.vendor.profileId);
+      if(!chosen)return;
+      validateListingTargets(chosen.plan.map(target=>({shopId:target.shop.id,groupId:target.groupId,freightId:target.freightId})),{freight:true});
+      if(!validSaleType(chosen.saleType))throw new Error('原任务上架方式无效');
+      resumeNotice(sender,'checking','正在恢复上次未执行商品');
+      await carrierPreparation.stop();cancelled();
+      const auth=await vendorAuth({refresh:true}),cloud=await cloudClient(),{vendor}=await store.read();
+      if(auth.accountKey!==job.accountKey||vendor.profileId!==state.vendor.profileId)throw new Error('原任务账号已变化');
+      release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
+        shopIds:chosen.plan.map(target=>target.shop.id)});
+      if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
+      transport=await vendorFetcher(auth,{verification:{},isCancelled:()=>resumeCancelled||startCancelled||!!runner?.stopRequested,
+        onVerification:value=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state:value});}});
+      const api=new VendorApi(auth,transport.fetcher);
+      job=await recoverPrevious({directory,api,accountKey:auth.accountKey});cancelled();
+      chosen=restoreResumePlan(job,vendor.profileId);
+      if(!chosen||!job.tasks.some(task=>task.status==='queued')){eligible=false;return;}
+      const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
+      await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,
+        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
+      const recoveredRevision=journalRevision(directory);
+      expectedRevision=recoveredRevision;
+      const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
+      const relatedPending=pendingTasks(job).filter(task=>sameAccount(task,auth.accountKey));
+      const locks=relatedPending.length?await pendingLocks({tasks:relatedPending,cloud,template}):{unknown:false,keys:[]};
+      if(locks.unknown)throw new Error('上次提交的商品资料待确认，暂不能安全恢复');
+      const [shops,groups]=await Promise.all([listShops(auth,transport.fetcher),cloud.groups()]);
+      for(const target of chosen.plan){
+        if(!shops.some(shop=>shop.enabled&&shop.id===target.shop.id))throw new Error(target.shop.name+'店铺未授权或已停用');
+        if(!groups.some(group=>group.id===target.groupId))throw new Error(target.shop.name+'原商品分组不可用');
+        const freight=await listFreight(auth,target.shop.id,transport.fetcher);
+        if(!freight.items.some(item=>item.id===target.freightId))throw new Error(target.shop.name+'原运费模板不可用');
+      }
+      cancelled();
+      // Recovery itself writes confirmed results. Re-read only if another
+      // actor changed the journal after that recovery, never replace it blindly.
+      if(journalRevision(directory)!==recoveredRevision)throw new Error('原任务记录已变化');
+      chosen.resumeJob=job;chosen.pendingLocks=locks;chosen.verification={};
+      if(job.remoteTaskId)chosen.remoteTaskId=job.remoteTaskId;
+      if(carrierPreparationEnabled){
+        chosen.carrierCandidates=await carrierPreparation.ensureFirstPage(auth.accountKey,api,startController.signal);
+        chosen.requirePreparedCarriers=true;
+      }
+      cancelled();
+      if(journalRevision(directory)!==recoveredRevision)throw new Error('原任务记录已变化');
+      resumeNotice(sender,'running','正在继续上次未执行商品');
+      launchPrepared({chosen,sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory});
+      transport=null;release=null;resumeAttempts=0;
+    }catch(error){
+      if(eligible&&!resumeCancelled&&error?.code!=='STOPPED'){
+        const reason=describeStop(error);
+        // Preserve the last known task snapshot and only update the reason
+        // while this workspace owns the account's publishing lock.
+        if(release&&file&&job){try{
+          if(journalRevision(directory)===expectedRevision){job.status='stopped';job.stopReason=reason;writeJournal(file,job);}
+        }catch{}}
+        resumeNotice(sender,'waiting',reason.message+'，稍后自动重试');scheduleResume(sender);
+      }
+    }finally{
+      if(eligible&&resumeCancelled&&!runner)await markSavedJobStopped();
+      transport?.close();release?.();starting=false;startController=null;
+      if(!runner&&!resumeTimer){
+        if(autoResumePending)resumeNotice(sender,'stopped',resumeCancelled?'已停止自动恢复':'上次任务无需继续');
+        autoResumePending=false;startCarrierPreparation();
+      }
+    }
   }
 
   register('config', config);
+  register('vendor-concurrency', async input => {
+    await vendorPacerReady;
+    const value=input?.value;
+    if(!validVendorConcurrency(value))throw new Error('聚水潭请求并发数须为 1 至 20 的整数');
+    await store.update(state=>{state.performance={...state.performance,vendorConcurrency:value};});
+    vendorPacer.setConcurrency(value);
+    return config();
+  });
   register('open-product', async input => {
     const id=String(input.productId||'');
     if(!/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id))throw new Error('商品 ID 无效');
@@ -214,8 +419,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
     if (boundProfile && id !== boundProfile.id) throw new Error('请为其他比特配置另开上架窗口');
     connecting=true;
-    let session,unclaim;
+    let session,unclaim,connected=false;
     try {
+      await carrierPreparation.stop();
+      carrierPreparation.reset();
       unclaim=await claimProfile(id);
       const bit = await bitService();
       const [windows,ports] = await Promise.all([bit.listWindows(),bit.ports()]);
@@ -225,6 +432,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const auth = {token:session.token,gwfp:session.env.gwfp,version:session.env.version || '',
         accountKey:session.account.key,companyKey:session.account.companyKey};
       const shops = await listShops(auth,session.fetch.bind(session));
+      shopCache.delete(['shops',auth.accountKey]);
+      await shopCache.get(['shops',auth.accountKey],()=>shops);
       const encrypted = store.encrypt(JSON.stringify(auth));
       const name = profileName(win);
       const before=await store.read();
@@ -240,26 +449,34 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         delete state.selected.shopId;
       });
       prepared=null;
+      connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false; }
+    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();} }
   });
-  register('shops', async (_input,event) => {const auth=await vendorAuth({refresh:true});
+  register('shops', async (input,event) => {const auth=await vendorAuth({refresh:true});
     try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
-    return withVendorFetcher(auth,fetcher=>listShops(auth,fetcher));});
+    if(input?.force===true)shopCache.delete(['shops',auth.accountKey]);
+    return withVendorFetcher(auth,fetcher=>shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher)));});
   register('previous', async () => {
-    if(runner || preflightRunning || starting)return null;
+    if(runner || preflightRunning || starting || autoResumePending)return null;
     const auth=await vendorAuth({refresh:true});
     const {vendor}=await store.read();
     const release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey});
     try {
-      return await withVendorFetcher(auth,async fetcher=>visibleJob(await recoverPrevious({directory:directoryFor(auth.accountKey),
-        api:new VendorApi(auth,fetcher),accountKey:auth.accountKey}),auth.accountKey));
+      return await withVendorFetcher(auth,async fetcher=>{
+        const directory=directoryFor(auth.accountKey),job=await recoverPrevious({directory,
+          api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
+        try {const lock=await remoteCarrierLock(auth,vendor.profileId);
+          await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,
+            releaseConfirmed:lock?value=>lock.releaseConfirmed(value):undefined});}catch{}
+        return visibleJob(job,auth.accountKey);
+      });
     } finally { release(); }
   });
   register('freight', async input => {
     const auth=await vendorAuth({refresh:true});
     return withVendorFetcher(auth,async fetcher=>{
-      const shops=await listShops(auth,fetcher);
+      const shops=await shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher));
       if (!shops.some(shop => shop.enabled && shop.id === String(input.shopId || ''))) throw new Error('请选择当前账号下的可用店铺');
       return listFreight(auth,input.shopId,fetcher);
     });
@@ -277,6 +494,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       state.cloud={base:cloud.base,secret};
     });
     prepared=null;
+    retryResumeNow();
     return {groups,config:await config()};
   });
   register('groups', async () => (await cloudClient()).groups());
@@ -314,6 +532,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const results=[],verification={};
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
+      await carrierPreparation.stop();
       cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
@@ -321,12 +540,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
         onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,[shops,groups]=await Promise.all([listShops(auth,fetcher),cloud.groups()]);
-      const pools=new Map(),categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),
-        detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
-      const sourceVendor=new VendorApi(auth,fetcher);
-      const cachedCloud={categoryTree:(...args)=>cloud.categoryTree(...args),
-        detail:id=>{if(!detailCache.has(id))detailCache.set(id,cloud.detail(id));return detailCache.get(id);},
-        edit:id=>{if(!editCache.has(id))editCache.set(id,cloud.edit(id));return editCache.get(id);}};
+      const pools=new Map();
+      const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
+        cancelled:()=>preflightCancelled});
       for(const target of targets){
         if(preflightCancelled)throw new Error('已停止');
         const shop=shops.find(s=>s.enabled&&s.id===String(target.shopId)),groupId=String(target.groupId);
@@ -347,22 +563,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
           pools.set(groupId,pool);
         }
-        const previousPlatform=await platformHistory(cloud,pool);
+        const history=await inspector.loadHistory(pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
-        let passed=0,failed=0;
-        const progress=completed=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
-          phase:'check',shopId:shop.id,shopName:shop.name,completed,total:pool.length,success:passed,failed});};
-        progress(0);
-        await inspectProducts(pool,async productId=>{
-          let report;
-          try{report=await inspectProduct({cloud:cachedCloud,auth,shopId:shop.id,groupId,productId,categoryCache,
-            propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;const message=safeMessage(error);
-            report=await failedCheckReport({productId,groupId,message,detailCache,editCache});}
-          return includePlatformHistory(report,previousPlatform,shop.id,groupId,propertyCache);
-        },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
+        await inspectListingSet({inspector,target:{shop,groupId,productIds:pool},productIds:pool,history,cancelled:()=>preflightCancelled,
+          onProgress:value=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',value);},
+          onResult:report=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
-          if(report.issues.length)failed++;else passed++;progress(completed);
           if(unsent.length>=25)flush();
         }});
       }
@@ -371,10 +577,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(!results.length)throw error;
       return {results:results.map(row=>({...row,reports:row.reports.map(({sourceEvidence,...report})=>report)})),
         stopped:preflightCancelled,error:preflightCancelled?'已停止':safeMessage(error)};
-    } finally {flush();transport?.close();release?.();preflightRunning=false;}
+    } finally {flush();transport?.close();release?.();preflightRunning=false;startCarrierPreparation();}
   });
   register('preflight', async (input,event) => {
     requireIdle();
+    if(autoResumePending)throw new Error('上次任务正在等待自动恢复，请先停止该任务');
     if(!validSaleType(input.saleType))throw new Error('请选择上架方式');
     if(input.allowRepeat!==undefined && typeof input.allowRepeat!=='boolean')throw new Error('重复上架设置无效');
     if(input.stream!==undefined && typeof input.stream!=='boolean')throw new Error('检查模式无效');
@@ -388,6 +595,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const ensureRunning=()=>{if(preflightCancelled)throw new Error('已停止');};
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
+      await carrierPreparation.stop();
       cloud=await cloudClient();auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
@@ -397,9 +605,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
       const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
-      const allPending=pendingTasks(previous),relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
-      const previousForAccount=visibleJob(previous,auth.accountKey);
-      const completed=completedHistory([previousForAccount,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
+      const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
+      await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,
+        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
+      const accountJobs=readAccountJobs(directory,auth.accountKey).map(item=>item.job);
+      const allPending=pendingTasks({accountKey:auth.accountKey,tasks:[],pendingTasks:accountJobs.flatMap(pendingTasks)});
+      const relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
+      const previousForAccount=visibleJob(previous,auth.accountKey)||visibleJob({accountKey:auth.accountKey,tasks:allPending},auth.accountKey);
+      const completed=completedHistory([previousForAccount,...accountJobs,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
       let locks={unknown:false,keys:[]};
       if(relatedPending.length){
         const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
@@ -407,7 +620,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         if(locks.unknown)return {blocked:true,previous:previousForAccount};
       }
       const plan=await selectListingPlan({targets,candidates,shops,cloud,completed,relatedPending,
-        readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,ensureRunning});
+        readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,
+        deferFreight:input.stream===true,remoteHistory:await sharedListingHistory(auth,vendor.profileId),ensureRunning});
       if(!plan)return {blocked:true,previous:previousForAccount};
       if(event.remoteTask&&plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)
         throw new Error('单次远程任务最多处理 10000 条商品，请拆分任务');
@@ -421,34 +635,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
           completedTasks:completed,pendingLocks:locks,verification};
         return {planId:prepared.id,results};
       }
-      const categoryCache=new Map(),propertyCache=new Map(),ruleCache=new Map(),sizeTemplateCache=new Map(),detailCache=new Map(),editCache=new Map(),sourceCache=new Map();
-      const sourceVendor=new VendorApi(auth,fetcher);
-      const cachedCloud={
-        categoryTree:(...args)=>cloud.categoryTree(...args),
-        detail:id=>{if(!detailCache.has(id))detailCache.set(id,cloud.detail(id));return detailCache.get(id);},
-        edit:id=>{if(!editCache.has(id))editCache.set(id,cloud.edit(id));return editCache.get(id);}
-      };
+      const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
+        cancelled:()=>preflightCancelled});
       const results=[];
       for(const target of plan){
         ensureRunning();
-        const previousPlatform=await platformHistory(cloud,target.productIds);
-        ensureRunning();
-        let passed=0,failed=0;
-        const progress=(completed)=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',{
-          phase:'check',shopId:target.shop.id,shopName:target.shop.name,completed,total:target.productIds.length,
-          success:passed,failed});};
-        progress(0);
-        const reports=await inspectProducts(target.productIds,async productId=>{
-          let report;
-          try {report=await inspectProduct({cloud:cachedCloud,auth,shopId:target.shop.id,groupId:target.groupId,productId,categoryCache,propertyCache,ruleCache,sizeTemplateCache,vendor:sourceVendor,sourceCache,fetcher});}
-          catch(error){if(isVendorFatal(error))throw error;report=await failedCheckReport({productId,groupId:target.groupId,
-            message:safeMessage(error),detailCache,editCache});}
-          return includePlatformHistory(report,previousPlatform,target.shop.id,target.groupId,propertyCache);
-        },{cancelled:()=>preflightCancelled,onResult:(report,completed)=>{
-          if(report.issues.length)failed++;else passed++;
+        const reports=await inspectListingSet({inspector,target,productIds:target.productIds,cancelled:()=>preflightCancelled,
+          onProgress:value=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',value);},
+          onResult:report=>{
           unsent.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[report]});
           if(unsent.length>=25)flush();
-          progress(completed);
         }});
         results.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports});
       }
@@ -462,14 +658,18 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('start', async (input,event) => {
     requireIdle();
+    if(autoResumePending)throw new Error('上次任务正在等待自动恢复，请先停止该任务');
+    resumeCancelled=false;
     if(!prepared || String(input.planId||'')!==prepared.id)throw new Error('请重新检查当前商品');
     if(!prepared.results.some(result=>result.reports.some(report=>!report.issues.length)))throw new Error('没有通过检查的商品');
-    starting=true;startCancelled=false;
+    starting=true;startCancelled=false;startController=new AbortController();
     let transport, release;
     try {
+      await carrierPreparation.stop();
       const auth=await vendorAuth({refresh:true}),cloud=await cloudClient();
       const {vendor}=await store.read();
       if(auth.accountKey!==prepared.accountKey || vendor.profileId!==prepared.profileId){prepared=null;throw new Error('聚水潭账号已切换，请刷新店铺后重新选择');}
+      const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:prepared.plan.map(target=>target.shop.id)});
@@ -479,125 +679,33 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
+      const carrierCandidates=carrierPreparationEnabled?
+        await carrierPreparation.ensureFirstPage(auth.accountKey,new VendorApi(auth,transport.fetcher),startController.signal):null;
+      if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const chosen=prepared;prepared=null;
-      const sender=event.sender;
-      const onProgress=data=>{if(!sender.isDestroyed())sender.send('publisher:progress',data);};
-      const onCheck=row=>queueFeedback(cloud,auth.accountKey,checkReports([row],undefined,{accountKey:auth.accountKey}),sender);
-      const onRecover=task=>queueFeedback(cloud,auth.accountKey,publishReports({tasks:[task]},chosen),sender);
-      const onVerification=state=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state});};
-      let workerInput=chosen;
-      if(publisherScript){
-        runner=new PublisherProcess({script:publisherScript,directory,acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),
-          onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
-        workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
-          template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt()};
-      }else{
-        runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
-          acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal),onProgress,onCheck,onRecover});
-      }
-      const current=runner,currentTransport=transport,releaseRun=release;
-      const finish=async (job,error)=>{
-        try {
-          const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
-          queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);
-          const notification=await notifyCompletion(finished,vendor.profileName);
-          const tasks=[...(finished.pendingTasks||[]).filter(t=>sameAccount(t,auth.accountKey)),...(finished.tasks||[])].map(t=>({
-            shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,result:t.result||null}));
-          const result=error ? {status:'error',error:safeMessage(error),tasks} : {status:job.status,tasks};
-          if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
-        } finally {
-          currentTransport.close();releaseRun();if(runner===current)runner=null;
-        }
-      };
-      current.run(workerInput).then(job=>finish(job),error=>finish(null,error)).catch(error=>console.error(safeMessage(error)));
+      if(carrierPreparationEnabled){chosen.carrierCandidates=carrierCandidates;chosen.requirePreparedCarriers=true;}
+      launchPrepared({chosen,sender:event.sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory});
       transport=null;release=null;
       return {started:true};
-    } finally {transport?.close();release?.();starting=false;}
+    } finally {transport?.close();release?.();starting=false;startController=null;if(!runner)startCarrierPreparation();}
   });
   register('stop', async () => {
+    resumeCancelled=true;
+    if(resumeTimer){clearTimeout(resumeTimer);resumeTimer=null;}
     if(preflightRunning)preflightCancelled=true;
-    if(starting)startCancelled=true;
-    if(runner)runner.stop();
-    return {stopping:!!(runner||preflightRunning||starting)};
+    if(starting){startCancelled=true;startController?.abort();}
+    if(runner){if(typeof runner.stopJob==='function')runner.stopJob('initial');else runner.stop();}
+    if(autoResumePending&&!runner&&!starting)await markSavedJobStopped();
+    const stopping=!!(runner||preflightRunning||starting||autoResumePending);
+    if(!runner&&!starting){autoResumePending=false;resumeNotice(remoteSender,'stopped','已停止自动恢复');}
+    return {stopping};
   });
 
-  async function remoteCatalog(){
-    const state=await store.read(),auth=await vendorAuth({refresh:true});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化');
-    const cloud=await cloudClient();
-    const [groups,data]=await Promise.all([cloud.groups(),withVendorFetcher(auth,async fetcher=>{
-      const shops=await listShops(auth,fetcher),freights={};
-      for(const shop of shops.filter(item=>item.enabled)){
-        try{const value=await listFreight(auth,shop.id,fetcher);
-          freights[shop.id]=value.items.map(({id,name})=>({id,name}));}
-        catch(error){if(isVendorFatal(error))throw error;}
-      }
-      return {shops,freights};
-    })]);
-    const latest=await store.read();
-    if(latest.remote?.accountKey!==auth.accountKey || latest.vendor?.profileId!==state.remote.profileId)
-      throw new Error('浏览器账号已变化');
-    const selected=(latest.selected.shopIds||[]).map(shopId=>({shopId,...(latest.selected.shopSettings?.[shopId]||{})}))
-      .filter(row=>row.groupId&&row.freightId).map(({shopId,groupId,freightId})=>({shopId,groupId,freightId}));
-    return {...data,groups,selected};
-  }
-
-  async function executeRemote(task,hooks){
-    const state=await store.read(),auth=await vendorAuth({refresh:true});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
-    let finish,started=false,lastProgress={};
-    if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:true});
-    const finished=new Promise(resolve=>{finish=resolve;});
-    const sender={isDestroyed:()=>!remoteSender||remoteSender.isDestroyed(),send:(channel,value)=>{
-      if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);
-      if(channel==='publisher:progress'){lastProgress=value;hooks.onProgress(value);}
-      if(channel==='publisher:verification'){
-        const progress=verificationProgress(lastProgress,value?.state);
-        if(progress)hooks.onProgress(progress);
-      }
-      if(channel==='publisher:finished')finish(value);
-    }};
-    try{
-      const checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true});
-      if(checked.blocked)return {status:'error',error:'上次提交结果待确认',requiresReview:true};
-      const rows=(checked.results||[]).flatMap(result=>result.reports.map(report=>({
-        shopId:result.shopId,shopName:result.shopName,productId:report.id,title:report.title||'',
-        status:'failed',message:(report.issues||[]).join('；')})));
-      if(!checked.results?.some(result=>result.reports.some(report=>!report.issues.length)))
-        return {status:'finished',tasks:rows};
-      if(!prepared||prepared.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
-      prepared.remoteTaskId=task.taskId;
-      const currentIds=new Set(rows.map(row=>JSON.stringify([row.shopId,row.productId])));
-      const result=await handlers.get('start')({planId:checked.planId},{sender});
-      if(!result?.started)return {status:'error',error:'任务未启动'};
-      started=true;
-      const outcome=await finished;
-      return {...outcome,requiresReview:outcome.status==='error',
-        tasks:(outcome.tasks||[]).filter(row=>currentIds.has(JSON.stringify([row.shopId,row.productId])))};
-    } catch(error) {
-      if(started)error.requiresReview=true;
-      throw error;
-    } finally {
-      if(!started&&remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{busy:false});
-    }
-  }
-
-  async function recoverRemote(taskId){
-    const state=await store.read(),auth=await vendorAuth({refresh:false});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)return null;
-    const file=path.join(directoryFor(auth.accountKey),'publisher-job.json');
-    let job;try{job=JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}
-    if(job.remoteTaskId!==taskId || !Array.isArray(job.tasks) || !['finished','stopped'].includes(job.status))return null;
-    return {status:job.status,tasks:job.tasks};
-  }
-
-  remoteAgent=new RemoteAgent({store,execute:executeRemote,recover:recoverRemote,catalog:remoteCatalog,
-    busy:()=>!!(runner||preflightRunning||starting||connecting),
-    isReady:async()=>{
-      const state=await store.read();
-      try{return !!(await (await bitService()).ports())[state.vendor?.profileId];}
-      catch{return false;}
-    },...remoteAgentOptions});
+  remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
+    directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
+    canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&(!runner||typeof runner.add==='function'),
+    busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
+    isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),options:remoteAgentOptions});
   register('remote-pair',async input=>{
     requireIdle();
     if(!await remoteAgent.isReady())throw new Error('请先打开所选比特窗口');
@@ -611,6 +719,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   register('remote-status',config);
 
   return {handlers, get busy(){return !!(runner || preflightRunning || starting);},
-    stop:()=>handlers.get('stop')(),startRemote:sender=>{remoteSender=sender;remoteAgent.start();},
-    closeRemote:()=>remoteAgent.close()};
+    stop:()=>handlers.get('stop')(),startRemote:sender=>{
+      remoteSender=sender;resumeCancelled=false;remoteClosed=false;
+      void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();});
+      if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
+    },
+    closeRemote:()=>{resumeCancelled=true;remoteClosed=true;if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
+      remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
 }

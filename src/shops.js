@@ -1,9 +1,11 @@
 import {checkVendorResult,isVendorFatal,vendorRateLimitError} from './vendor-fatal.js';
+import {requestTiming} from './network-timeout.js';
 const SHOP_API = 'https://gyl.scm121.com/api/company/shop/queryUserAuthShops';
 const checkStatus=response=>{
   if(response.status===429)throw vendorRateLimitError();
   if(response.status===401 || response.status===403)
     throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:String(response.status)});
+  if(response.status>=500)throw Object.assign(new Error('聚水潭暂时不可用（'+response.status+'）'),{code:'VENDOR_NETWORK'});
 };
 const propagate=error=>{if(error?.beforeRequest || isVendorFatal(error))throw error;};
 
@@ -17,8 +19,8 @@ export function authHeaders(auth) {
 
 export async function listShops(auth, fetcher = fetch) {
   let response;
-  try { response = await fetcher(SHOP_API, {headers:authHeaders(auth),redirect:'error',signal:AbortSignal.timeout(18000)}); }
-  catch (error) {propagate(error);throw new Error('聚水潭连接失败，请检查网络'); }
+  try { response = await fetcher(SHOP_API, {headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)}); }
+  catch (error) {propagate(error);throw Object.assign(new Error('聚水潭连接失败，请检查网络'),{code:'VENDOR_NETWORK'}); }
   checkStatus(response);
   if (!response.ok) throw new Error('聚水潭查询店铺失败（' + response.status + '）');
   let result;
@@ -41,8 +43,8 @@ export async function listFreight(auth,shopId,fetcher = fetch) {
   try {
     const url='https://gyl.scm121.com/api/goods/goods/goGoodsDouyin/queryFreightTemplateList?'+
       new URLSearchParams({shopId:String(shopId)});
-    response=await fetcher(url,{headers:authHeaders(auth),redirect:'error',signal:AbortSignal.timeout(18000)});
-  } catch (error) {propagate(error);throw new Error('获取运费模板失败，请检查网络'); }
+    response=await fetcher(url,{headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});
+  } catch (error) {propagate(error);throw Object.assign(new Error('获取运费模板失败，请检查网络'),{code:'VENDOR_NETWORK'}); }
   checkStatus(response);
   if (!response.ok) throw new Error('获取运费模板失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('运费模板格式无效');}
@@ -59,8 +61,8 @@ export async function categoryProperties(auth,shopId,leafId,fetcher = fetch) {
   const qs=new URLSearchParams({shopId:String(shopId),categoryLeafId:String(leafId)});
   let response;
   try {response=await fetcher('https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCateProperty?'+qs,
-    {headers:authHeaders(auth),redirect:'error',signal:AbortSignal.timeout(18000)});}
-  catch (error) {propagate(error);throw new Error('读取店铺类目属性失败');}
+    {headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});}
+  catch (error) {propagate(error);throw Object.assign(new Error('读取店铺类目属性失败'),{code:'VENDOR_NETWORK'});}
   checkStatus(response);
   if(!response.ok)throw new Error('读取店铺类目属性失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('店铺类目属性格式无效');}
@@ -74,8 +76,8 @@ export async function categoryTree(auth,shopId,parentId,fetcher = fetch) {
   const query=new URLSearchParams({shopId:String(shopId),cid:String(parentId)});
   let response;
   try{response=await fetcher('https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCategory?'+query,
-    {headers:authHeaders(auth),redirect:'error',signal:AbortSignal.timeout(18000)});}
-  catch(error){propagate(error);throw new Error('读取店铺类目失败');}
+    {headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});}
+  catch(error){propagate(error);throw Object.assign(new Error('读取店铺类目失败'),{code:'VENDOR_NETWORK'});}
   checkStatus(response);
   if(!response.ok)throw new Error('读取店铺类目失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('店铺类目格式无效');}

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {RemoteAgent} from '../src/remote-agent.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
+import {RemoteCarrierLock} from '../src/remote-carrier-lock.js';
 
 async function server(){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-relay-test-'));
@@ -50,5 +51,29 @@ test('本地 AI 提交、对应窗口领取并返回逐商品结果',async()=>{
     const repeat=await fetch(base+'/tasks',{method:'POST',headers:{'Content-Type':'application/json',
       Authorization:'Bearer '+credentials.aiToken},body:JSON.stringify(input)});
     assert.equal(repeat.status,200);assert.equal((await repeat.json()).taskId,task.taskId);
+  }finally{child.kill();}
+});
+
+test('两个已配对窗口跨进程协调资料，断线待确认后只恢复原占用',async()=>{
+  const {child,origin}=await server();
+  try{
+    const base=origin+'/listing-api/v1',client=new RemoteClient(base,{allowLoopbackHttp:true});
+    async function pair(name,profileId){
+      const response=await fetch(origin+'/listing/admin/workers',{method:'POST',
+        headers:{'Content-Type':'application/json','X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),'Origin':origin},
+        body:JSON.stringify({name})});
+      const created=await response.json(),paired=await client.pair(created.pairCode,profileId);
+      return new RemoteCarrierLock({client,token:paired.workerToken,profileId,accountKey:'c'.repeat(64)});
+    }
+    const a=await pair('窗口一','a'.repeat(32)),b=await pair('窗口二','b'.repeat(32));
+    const first=await a.acquire('same-carrier');await first.beginWrite();
+    assert.equal(await b.acquire('same-carrier',{tryOnly:true}),null);
+    await first({hold:true});
+    assert.equal(await b.acquire('same-carrier',{tryOnly:true}),null);
+    await a.releaseConfirmed(first.remoteLeaseId);
+    const second=await b.acquire('same-carrier',{tryOnly:true});assert.ok(second);
+    await a.releaseConfirmed(first.remoteLeaseId);
+    assert.equal(await a.acquire('same-carrier',{tryOnly:true}),null);
+    await second();
   }finally{child.kill();}
 });

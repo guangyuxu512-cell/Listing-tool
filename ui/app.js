@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 let config={},shops=[],groups=[],busy=false,stopRequested=false,lastResults=[],pendingSaves=Promise.resolve(),statusVersion=0;
 const shopSelections=new Set(),freightLists=new Map(),shopOptions=new Map(),progress=new Map();
+const progressView=createProgressView(document);
 
 const title=(text,type='')=>{statusVersion++;$('status').textContent=text;$('status').className='status '+type;return statusVersion;};
 async function call(fn,input){const result=await fn(input);if(!result?.ok)throw new Error(result?.error||'操作失败');return result.data;}
@@ -11,11 +12,17 @@ async function task(text,fn){
 }
 function persist(fn){const result=pendingSaves.then(fn);pendingSaves=result.catch(()=>{});return result;}
 function option(select,label,value){const x=document.createElement('option');x.textContent=label;x.value=value;select.append(x);}
+function showCarrierStatus(state){
+  $('carrierStatus').textContent=state?.preparing?'· 准备候选资料'+(state.ready?' '+state.ready+' 条':''):
+    state?.error?'· 资料准备暂不可用':state?.ready?'· 候选资料 '+state.ready+' 条':'';
+}
 function applyConfig(c){
   config=c;$('cloudBase').value=c.cloudBase;$('bitPort').value=c.bitPort;
+  $('vendorConcurrency').value=c.vendorConcurrency??4;
   $('cloudToken').value='';$('cloudToken').placeholder=c.hasCloudToken?'已保存':'商品库 Token';
   $('bitKey').value='';$('bitKey').placeholder=c.hasBitKey?'已保存':'API 密钥（可选）';
   $('vendorStatus').textContent=c.hasVendor?c.profileName+' · 已保存':'';
+  showCarrierStatus(c.hasVendor?c.carrierPreparation:null);
   $('activeProfile').textContent=c.profileName||'';$('activeProfile').hidden=!c.profileName;
   $('cloudStatus').textContent=c.hasCloudToken?'已保存':'';
   $('remoteBase').value=c.remote?.base||'';$('remoteStatus').textContent=c.remote?.status||'未配对';
@@ -44,9 +51,9 @@ function fillShops(items,keep=[]){
   for(const id of keep)if(items.some(x=>x.id===id&&x.enabled))shopSelections.add(id);
   drawShops();
 }
-async function loadShops(){
+async function loadShops(force=false){
   try{
-    const items=await call(publisher.shops),latest=await call(publisher.config);
+    const items=await call(publisher.shops,{force}),latest=await call(publisher.config);
     if(latest.accountVersion!==config.accountVersion){shopOptions.clear();freightLists.clear();progress.clear();lastResults=[];$('showResults').hidden=true;}
     applyConfig(latest);fillShops(items,latest.shopIds||[]);
   }
@@ -84,6 +91,7 @@ async function saveShopSettings(shopId){
 }
 function drawShops(){
   const holder=$('shops');holder.replaceChildren();
+  progressView.reset();
   $('shopCount').textContent=shops.length?'已选 '+shopSelections.size+' / '+shops.length+' 家':'';
   if(!shops.length){const empty=document.createElement('span');empty.className='subtle';empty.textContent='请先连接聚水潭';holder.append(empty);return;}
   const headings=document.createElement('div');headings.className='shop-head';
@@ -118,21 +126,14 @@ function drawShops(){
     count.oninput=()=>{settings.count=count.value;};
     count.onchange=()=>task('保存数量…',()=>persist(()=>saveShopSettings(shop.id)));
     top.append(group,freight,count);row.append(top);
-    const p=progress.get(shop.id);
-    if(p){const line=document.createElement('div');line.className='progress-line';
-      const bar=document.createElement('progress');bar.max=p.total||1;bar.value=p.completed||0;
-      const text=document.createElement('span');text.textContent=(p.phase==='check'?'准备 ':'提交 ')+p.completed+'/'+p.total+
-        (p.phase==='check'?'':'　已提交 '+p.success+'　失败 '+p.failed+(p.uncertain?'　待确认 '+p.uncertain:'')+
-          (p.deferred?'　暂缓 '+p.deferred:'')+(p.current?'　'+p.current:''));
-      line.append(bar,text);row.append(line);
-    }
+    progressView.bind(shop.id,row,progress.get(shop.id));
     holder.append(row);
   }
 }
 function setBusy(value){
   busy=value;
   document.querySelectorAll('button,input,select').forEach(el=>{
-    if(el.id!=='stop' && el.id!=='openWorkspace' && !el.closest('#workspaceDialog'))el.disabled=value;
+    if(!['stop','openWorkspace','vendorConcurrency','saveConcurrency'].includes(el.id) && !el.closest('#workspaceDialog'))el.disabled=value;
   });
   if(config.boundProfileId)$('window').disabled=true;
   $('stop').hidden=!value;$('stop').disabled=!value;drawShops();
@@ -181,6 +182,7 @@ async function connectVendor(profileId){
   applyConfig(x.config);fillShops(x.shops,x.config.shopIds||[]);await loadSelectedFreights();await loadPrevious();
 }
 $('vendorConnect').onclick=()=>task('读取聚水潭店铺…',()=>connectVendor($('window').value));
+publisher.onCarrierPreparation(showCarrierStatus);
 $('openWorkspace').onclick=async()=>{
   const dialog=$('workspaceDialog'),select=$('workspaceProfile'),status=$('workspaceStatus');
   if(dialog.open)return;
@@ -210,6 +212,15 @@ async function saveNotice(disable){
   applyConfig(next);
 }
 $('saveFeishu').onclick=()=>task('保存飞书通知…',()=>saveNotice(false));
+$('vendorConcurrency').oninput=()=>{$('concurrencyStatus').textContent='';};
+$('saveConcurrency').onclick=async()=>{
+  try{
+    const value=$('vendorConcurrency').value;
+    if(!/^\d+$/.test(value))throw new Error('请输入 1 至 20 的整数');
+    applyConfig(await call(publisher.vendorConcurrency,{value:Number(value)}));
+    $('concurrencyStatus').textContent='已保存';
+  }catch(error){$('concurrencyStatus').textContent=error.message;}
+};
 $('disableFeishu').onclick=()=>task('停用飞书通知…',()=>saveNotice(true));
 $('remotePair').onclick=()=>task('配对中…',async()=>{
   const next=await call(publisher.remotePair,{base:$('remoteBase').value,pairCode:$('remotePairCode').value});
@@ -227,7 +238,7 @@ $('cloudConnect').onclick=()=>task('连接商品库…',async()=>{
   applyConfig(x.config);groups=x.groups;drawShops();
 });
 $('refreshData').onclick=()=>task('刷新中…',async()=>{
-  await pendingSaves;freightLists.clear();await Promise.all([loadShops(),loadGroups()]);await loadSelectedFreights();
+  await pendingSaves;freightLists.clear();await Promise.all([loadShops(true),loadGroups()]);await loadSelectedFreights();
 });
 $('selectShops').onclick=()=>task('读取运费模板…',async()=>{
   for(const shop of shops)if(shop.enabled)shopSelections.add(shop.id);
@@ -246,7 +257,15 @@ $('showResults').onclick=async()=>{
 $('saleType').onchange=()=>{
   $('start').textContent=({'0':'开始上架','1':'存入草稿','2':'放入仓库'})[$('saleType').value]||'开始执行';
 };
-publisher.onProgress(data=>{progress.set(data.shopId,data);drawShops();});
+publisher.onProgress(data=>{progress.set(data.shopId,data);progressView.update(data.shopId,data);});
+publisher.onResumeState(data=>{
+  if(data.state==='stopped'){setBusy(false);title(data.message||'已停止');return;}
+  stopRequested=false;setBusy(true);title(data.message||'正在恢复任务…',data.state==='waiting'?'error':'');
+  if(data.state==='waiting'){
+    $('settings').open=true;
+    for(const id of ['windows','vendorConnect','bitPort','bitKey','bitSave','cloudBase','cloudToken','cloudConnect'])$(id).disabled=false;
+  }
+});
 publisher.onFeedback(data=>{$('feedbackStatus').hidden=!data.pending&&!data.attention;$('feedbackStatus').textContent=data.message||'';});
 publisher.onRemoteState(data=>{
   if(data.busy){stopRequested=false;setBusy(true);title('远程任务处理中…');}
@@ -262,7 +281,8 @@ function finishResult(data,previous=false){
     if(!byShop.has(item.shopId))byShop.set(item.shopId,{shopId:item.shopId,shopName:item.shopName,isPublish:true,reports:[]});
     const issue=item.status==='success'?[]:[item.message||({'queued':'未执行','uncertain':'结果待确认'})[item.status]||item.status];
     const old=prior.get(item.shopId)?.reports.find(r=>r.id===item.productId);
-    byShop.get(item.shopId).reports.push({id:item.productId,title:item.title,status:item.status,issues:issue,warnings:old?.warnings||[]});
+    const warnings=[...(old?.warnings||[]),...(item.carrierFallback?['原货源资料不可用，本次使用其他已准备的资料转换']:[])];
+    byShop.get(item.shopId).reports.push({id:item.productId,title:item.title,status:item.status,issues:issue,warnings});
   }
   lastResults=[...byShop.values()];$('showResults').hidden=!lastResults.length;
   const succeeded=(data.tasks||[]).filter(x=>x.status==='success').length;
@@ -274,7 +294,8 @@ function finishResult(data,previous=false){
   if(verificationIssue){
     title(verificationIssue.message,'error');return;
   }
-  title((previous?'上次任务':data.status==='stopped'?'已停止':'已完成')+' · 已提交 '+succeeded+' · 失败 '+failed+
+  title((previous?'上次任务':data.status==='stopped'?'已停止':'已完成')+
+    (data.stopReason?.message?'：'+data.stopReason.message:'')+' · 已提交 '+succeeded+' · 失败 '+failed+
     (uncertain?' · 待确认 '+uncertain:'')+(deferred?' · 暂缓 '+deferred:'')+(queued?' · 未执行 '+queued:''),
     failed||uncertain||deferred||data.status==='stopped'?'error':'good');
 }

@@ -9,8 +9,9 @@ async function request(path,method='GET',body){
     body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
   const data=await response.json();if(!response.ok)throw new Error(data.error||'请求失败');return data;
 }
-async function copy(id){const input=$(id);if(!input.value)return;try{await navigator.clipboard.writeText(input.value);}
+async function copyInput(input){if(!input.value)return;try{await navigator.clipboard.writeText(input.value);}
   catch{input.select();document.execCommand('copy');}status('已复制');}
+async function copy(id){return copyInput($(id));}
 function credentials(data,name){
   $('credentialName').textContent=name;$('aiToken').value=data.aiToken||'';$('pairCode').value=data.pairCode||'';
   for(const id of ['aiToken','pairCode'])$(id).parentElement.hidden=!$(id).value;
@@ -18,10 +19,15 @@ function credentials(data,name){
 }
 function renderWorkers(){
   const body=$('workers');body.replaceChildren();
-  if(!workers.length){const row=document.createElement('tr');const td=cell(row,'暂无窗口');td.colSpan=3;td.className='empty';body.append(row);return;}
+  if(!workers.length){const row=document.createElement('tr');const td=cell(row,'暂无窗口');td.colSpan=4;td.className='empty';body.append(row);return;}
   for(const worker of workers){
     const row=document.createElement('tr');cell(row,worker.name);const state=cell(row,worker.online?'程序在线':worker.paired?'程序离线':'待配对');
-    state.className=worker.online?'good':'muted';const actions=cell(row,'');
+    state.className=worker.online?'good':'muted';const tokenCell=cell(row,'');tokenCell.className='token-cell';
+    if(worker.aiToken){const inline=document.createElement('div');inline.className='token-inline';
+      const input=document.createElement('input');input.readOnly=true;input.value=worker.aiToken;
+      input.setAttribute('aria-label',worker.name+' AI Token');inline.append(input,button('复制',()=>copyInput(input)));tokenCell.append(inline);
+    }else{tokenCell.textContent='重置后可见';tokenCell.className+=' muted';}
+    const actions=cell(row,'');actions.className='worker-actions';
     actions.append(button('重新配对',async()=>{if(!confirm('重新配对会重置 AI Token，继续？'))return;
       try{const x=await request('workers/'+worker.workerId+'/pair','POST',{});credentials(x,worker.name);await refresh();}catch(e){status(e.message,true);}}));
     actions.append(button('重置 AI Token',async()=>{if(!confirm('原 AI Token 将失效，继续？'))return;
@@ -53,6 +59,8 @@ function renderTasks(){
     const actions=cell(row,'');actions.append(button('查看',()=>showDetails(task)));
     if(task.status==='queued')actions.append(button('取消',async()=>{if(!confirm('取消这个排队任务？'))return;
       try{await request('tasks/'+task.taskId+'/cancel','POST',{});await refresh();}catch(e){status(e.message,true);}}));
+    if(task.status==='running'&&!task.stopRequested)actions.append(button('停止',async()=>{
+      try{await request('tasks/'+task.taskId+'/stop','POST',{});await refresh();}catch(e){status(e.message,true);}}));
     if(task.requiresReview)actions.append(button('已核对',async()=>{if(!confirm('确认已核对店铺实际结果？'))return;
       try{await request('tasks/'+task.taskId+'/acknowledge','POST',{});await refresh();}catch(e){status(e.message,true);}}));
     body.append(row);

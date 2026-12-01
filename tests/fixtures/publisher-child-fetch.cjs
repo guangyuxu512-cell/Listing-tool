@@ -27,6 +27,8 @@ global.fetch=async(address,options={})=>{
     case 'queryPlatformData':return success({id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11'],brandName:'无品牌'});
     case 'getCateProperty':return success([{property_id:'10',property_name:'产品名称',type:'text',required:true,options:[]}]);
     case 'selectStoresInfo':return success([{shopId:shop,shopName:'测试店',shopType:'TouTiaoFXG',enabled:true,supplierId:'88',sessionStatus:2}]);
+    case 'queryProductUpdateRule':return success({productSpecRule:{supportPropertyDiy:true,requiredSpecDetails:[
+      {sellPropertyName:'颜色分类',required:false,supportDiy:true,propertyValues:[]}]}});
     case 'queryBrandList':return success({brandList:[{brandId:'66',brandName:'无品牌'}]});
     case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
     case 'upsertPlatformData':return success({});

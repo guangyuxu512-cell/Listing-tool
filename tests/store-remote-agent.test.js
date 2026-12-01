@@ -1,0 +1,79 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {StoreRemoteAgent} from '../src/store-remote-agent.js';
+
+const profile='a'.repeat(32),worker='b'.repeat(32),ids=['c'.repeat(32),'d'.repeat(32)];
+const token='lst_worker_'+'w'.repeat(43),lease='lst_lease_'+'l'.repeat(43),pair='lst_pair_'+'p'.repeat(43);
+const jwt='x.'+Buffer.from(JSON.stringify({uid:'user',coId:'company'})).toString('base64url')+'.y';
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+function fixture(){
+  const store={data:{vendor:{profileId:profile,secret:'enc:'+JSON.stringify({token:jwt})}},
+    encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+    async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+  const states=new Map(ids.map(id=>[id,{status:'queued',sequence:0}])),updates=[];
+  const client={pair:async()=>({workerId:worker,profileId:profile,workerToken:token}),
+    heartbeat:async(_token,body)=>body.taskId?{task:{status:states.get(body.taskId).status,requiresReview:false},
+      sequence:states.get(body.taskId).sequence}:{ok:true},
+    claim:async(_token,_profile,options)=>{
+      assert.equal(options.parallel,true);
+      const id=ids.find(value=>states.get(value).status==='queued');
+      if(!id)return {task:null};states.get(id).status='running';
+      return {task:{taskId:id,lease,payload:{saleType:1,targets:[]}}};
+    },
+    update:async(_token,id,body)=>{states.get(id).status=body.status;states.get(id).sequence=body.sequence;
+      updates.push({id,...body});return {status:body.status};}};
+  const releases=new Map();
+  const agent=new StoreRemoteAgent({store,clientFactory:()=>client,catalog:null,busy:()=>true,canClaim:()=>true,
+    execute:task=>new Promise(resolve=>releases.set(task.taskId,resolve)),recover:async()=>null});
+  agent.start=()=>{};
+  return {store,states,updates,releases,agent};
+}
+test('已有店铺执行时继续接收另一店铺，并分别回传结果',async()=>{
+  const f=fixture();f.agent.busy=()=>false;await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.agent.busy=()=>true;await f.agent.tick();await settle();
+  await f.agent.tick();await settle();
+  assert.equal(f.agent.executions.size,2);assert.equal(Object.keys(f.store.data.remote.activeTasks).length,2);
+  f.releases.get(ids[1])({status:'finished',tasks:[{shopId:'2',productId:'12345678',status:'success'}]});
+  await f.agent.executions.get(ids[1]);assert.equal(f.states.get(ids[1]).status,'completed');
+  assert.equal(f.states.get(ids[0]).status,'running');
+  f.releases.get(ids[0])({status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'failed',message:'失败'}]});
+  await f.agent.executions.get(ids[0]);assert.equal(f.states.get(ids[0]).status,'attention');
+  assert.equal(Object.keys(f.store.data.remote.activeTasks).length,0);
+});
+
+test('远程停止只传给对应店铺任务，另一店继续',async()=>{
+  const f=fixture(),stopped=[];let now=100000;
+  f.agent.now=()=>now;f.agent.stopTask=id=>stopped.push(id);f.agent.busy=()=>false;
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.agent.busy=()=>true;await f.agent.tick();await settle();await f.agent.tick();await settle();
+  const original=f.agent.clientFactory();
+  const heartbeat=original.heartbeat;
+  original.heartbeat=async(token,body)=>{
+    const result=await heartbeat(token,body);
+    if(body.taskId===ids[0])result.task.stopRequested=true;
+    return result;
+  };
+  now+=11000;await f.agent.tick();
+  assert.deepEqual(stopped,[ids[0]]);
+  assert.equal(f.agent.controllers.get(ids[0]).signal.aborted,true);
+  assert.equal(f.agent.controllers.get(ids[1]).signal.aborted,false);
+  f.releases.get(ids[0])({status:'stopped',tasks:[{shopId:'1',productId:'12345678',status:'uncertain'}]});
+  f.releases.get(ids[1])({status:'finished',tasks:[{shopId:'2',productId:'12345678',status:'success'}]});
+  await Promise.all([...f.agent.executions.values()]);
+  assert.equal(f.states.get(ids[0]).status,'attention');assert.equal(f.states.get(ids[1]).status,'completed');
+});
+
+test('结果暂时回传失败时保持待同步提示，恢复后只补传结果',async()=>{
+  const f=fixture();f.agent.busy=()=>false;
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.states.get(ids[1]).status='completed';await f.agent.tick();await settle();
+  const client=f.agent.clientFactory(),send=client.update;let failing=true;
+  client.update=async(...args)=>{if(failing)throw new Error('临时断线');return send(...args);};
+  f.releases.get(ids[0])({status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'success'}]});
+  await f.agent.executions.get(ids[0]);assert.equal(f.agent.status,'结果待同步');
+  await f.agent.tick();assert.equal(f.agent.status,'结果待同步');
+  assert.equal(f.states.get(ids[0]).status,'running');
+  failing=false;await f.agent.tick();
+  assert.equal(f.states.get(ids[0]).status,'completed');assert.equal(f.agent.status,'已连接');
+  assert.equal(f.updates.filter(row=>row.id===ids[0]&&row.status==='completed').length,1);
+});

@@ -1,16 +1,13 @@
 # -*- coding: utf-8 -*-
 """Build one payload without saving credentials or sending any requests."""
-import contextlib
-import copy
-import io
 import json
 import re
 import sys
-import tempfile
+import unicodedata
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 
 import build_shelves as legacy
+from legacy_adapter import build_legacy_payload
 
 
 def fail(message):
@@ -102,8 +99,10 @@ def make_packet(detail, snapshot, category, properties):
     return packet, rows_by_key, pv
 
 
-def strict_properties(properties, pv):
+def strict_properties(properties, pv, measure_plans=None):
+    from category_measure import build_category_measure
     missing = []
+    measured = {}
     for prop in properties:
         pid = str(prop.get('property_id'))
         if pid == '0':
@@ -130,13 +129,28 @@ def strict_properties(properties, pv):
                     missing.append((prop.get('property_name') or pid) + '（值不匹配）')
                 else:
                     pv.pop(pid, None)
-        if names and kind in ('measure', 'multi_value_measure', 'multi_value') and not re.search(r'\d+(?:\.\d+)?\s*%\s*$', names[0]):
+        if names and kind == 'measure':
+            plan = build_category_measure(prop, (measure_plans or {}).get(pid))
+            normalize = lambda value: re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(value))).casefold()
+            if plan and (len(names) != 1 or normalize(plan['options'][0]['name']) != normalize(names[0])):
+                plan = None
+            if plan:
+                measured[pid] = plan
+            elif re.search(r'\d+(?:\.\d+)?\s*%\s*$', names[0]):
+                # Keep the established material/percentage conversion.
+                pass
+            elif prop.get('required'):
+                missing.append((prop.get('property_name') or pid) + '（格式不支持）')
+            else:
+                pv.pop(pid, None)
+        if names and kind in ('multi_value_measure', 'multi_value') and not re.search(r'\d+(?:\.\d+)?\s*%\s*$', names[0]):
             if prop.get('required'):
                 missing.append((prop.get('property_name') or pid) + '（格式不支持）')
             else:
                 pv.pop(pid, None)
     if missing:
         fail('类目属性需完善：' + '、'.join(missing))
+    return measured
 
 
 def build(input_data):
@@ -149,58 +163,14 @@ def build(input_data):
     if [str(x['categoryId']) for x in forecast] != [str(x['id']) for x in category]:
         fail('店铺类目预测与商品类目不一致')
     packet, source_rows, pv = make_packet(detail, snapshot, category, props)
-    strict_properties(props, pv)
+    measured = strict_properties(props, pv, input_data.get('measurePlans'))
     sku_source = input_data.get('supplierSkus') or {}
     if input_data.get('requiresSupplier'):
         for row in source_rows.values():
             code = str(row.get('merchantCode') or '')
             if not code or code not in sku_source:
                 fail('SKU 编码无法匹配聚水潭货源')
-    legacy.SHOP_ID = legacy.PT_SHOP_ID = str(store['shopId'])
-    legacy.SUPPLY_CO = str(store['supplierId'])
-    legacy.load = lambda: (copy.deepcopy(input_data['template']), packet, copy.deepcopy(props))
-    legacy.fetch_forecast = lambda *args: ([str(x['id']) for x in category],
-                                           forecast[0].get('categoryRecommendId'), copy.deepcopy(forecast))
-    legacy.bind_container = lambda payload, spu, co: None
-    build_props = legacy.build_props
-    def build_without_guesses(cate, values):
-        result = build_props(cate, values)
-        for prop in cate:
-            pid = str(prop.get('property_id'))
-            if prop.get('type') in ('measure', 'multi_value_measure', 'multi_value') and not values.get(pid) and pid in result:
-                result[pid]['value'] = []
-                result[pid]['options'] = []
-        return result
-    legacy.build_props = build_without_guesses
-    old_skus = legacy.build_sku_info
-    def sku_info(dims, combos):
-        built = old_skus(dims, combos)
-        for item, combo in zip(built['goodsSkuDetail'], combos):
-            original = source_rows[combo['key']]
-            code = str(original.get('merchantCode') or item['itemNo'])
-            stock = original.get('stock')
-            if stock is None or not str(stock).isdigit():
-                fail('SKU 库存无效')
-            enabled = original.get('enabled') is not False
-            item.update({'itemNo':code, 'realItemNo':code, 'quantity':int(stock),
-                         'baseSkuId':legacy.uuid_of(combo['key'] + code), 'coId':str(store['supplierId']),
-                         'erpSkuStatus':1 if enabled else 0})
-            item['douYinSkuDetailExtra']['skuStatus'] = enabled
-            supplier = sku_source.get(code)
-            if supplier:
-                item['supplyPrice'] = float(Decimal(str(supplier['supplyPrice'])))
-                item['dealPriceNinetyMax'] = supplier.get('dealPriceNinetyMax')
-        return built
-    legacy.build_sku_info = sku_info
-    with tempfile.TemporaryDirectory(prefix='jst-publish-') as temp:
-        source, out = Path(temp)/'input.json', Path(temp)/'payload.json'
-        source.write_text('{}', encoding='utf-8')
-        sys.argv = ['build_shelves.py', str(source), '-o', str(out), '--spu', str(carrier['spu']), '--co', str(carrier['co'])]
-        with contextlib.redirect_stdout(io.StringIO()):
-            legacy.main()
-            payload = json.loads(out.read_text(encoding='utf-8'))
-            if not legacy.audit_payload(payload):
-                fail('类目属性检查未通过')
+    payload=build_legacy_payload(input_data['template'],packet,props,category,forecast,store,carrier,source_rows,sku_source,measured)
     shop_id, shop_name = str(store['shopId']), str(store['shopName'])
     spu, co = str(carrier['spu']), str(carrier['co'])
     current_id = str(carrier.get('id') or '')

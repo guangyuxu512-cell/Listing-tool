@@ -1,19 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {checkProduct,resolveCategory,inspectProduct} from '../src/preflight.js';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 
 const groupId='12345678-1234-1234-1234-123456789012';
 const sample=()=>({product:{product_id:'manual:123456789',group_id:groupId,title:'测试商品',category_path:'箱包 → 功能箱包 → 功能包'},
   sourceCategoryId:'1003',targetCategory:[],sourceAttributes:[{id:'1479',name:'产品名称',values:['收纳包']}],
   images:Array.from({length:3},(_,i)=>({image_type:'main',source_url:`https://example.test/${i}.jpg`}))});
-const snapshot=()=>({specGroups:[{index:0,name:'颜色',values:[{id:'red',name:'红色'}]}],
+const snapshot=()=>({version:'a'.repeat(64),specGroups:[{index:0,name:'颜色',values:[{id:'red',name:'红色'}]}],
   skus:[{specIds:['red'],price:'10.62',stock:0,enabled:true}]});
 const branches={
   '0':[{id:'1001',name:'箱包',isLeaf:false,enabled:true}],
   '1001':[{id:'1002',name:'功能箱包',isLeaf:false,enabled:true}],
   '1002':[{id:'1003',name:'功能包',isLeaf:true,enabled:true}]
 };
-const cloud={detail:async()=>sample(),edit:async()=>snapshot(),
+const cloud={detail:async()=>sample(),edit:async()=>snapshot(),skuPlan:mockSkuPlan(snapshot),
   categoryTree:async id=>({shopId:'connected-shop',items:branches[id]})};
 
 test('原样检查商品的 SKU 和库存，未把零库存当成缺失',()=>{
@@ -28,7 +29,7 @@ test('供应商已禁止分销时预检明确阻止，而不是吞掉错误后�
   const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
     return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
     return {ok:true,json:async()=>({success:true,data:[]})};};
-  const report=await inspectProduct({cloud:{...cloud,detail:async()=>detail},vendor,auth:{token:'x',gwfp:'y'},
+  const report=await inspectProduct({cloud:{...cloud,detail:async()=>detail},vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},
     shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.ok(report.issues.includes('供应商已禁止分销该商品'));
   assert.ok(report.issueDetails.some(issue=>issue.code==='supplier_forbidden'));
@@ -51,7 +52,7 @@ test('类目名称、父子关系和叶子 ID 必须一致',async()=>{
 
 test('使用选中店铺的真实类目属性报告缺失项',async()=>{
   let selectedShop='';
-  const report=await inspectProduct({cloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+  const report=await inspectProduct({cloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
     fetcher:async url=>{const parsed=new URL(url);selectedShop=parsed.searchParams.get('shopId');
       if(parsed.pathname.endsWith('/getCategory')){const parent=parsed.searchParams.get('cid');return {ok:true,json:async()=>({success:true,
         data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:x.enabled}))})};}
@@ -65,7 +66,7 @@ test('使用选中店铺的真实类目属性报告缺失项',async()=>{
 test('可选属性无法转换时提示留空，不阻止商品上架',async()=>{
   const detail=sample();detail.sourceAttributes.push({id:'20',name:'商品尺寸',values:['长25cm×宽19cm']});
   const localCloud={...cloud,detail:async()=>detail};
-  const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+  const report=await inspectProduct({cloud:localCloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
     fetcher:async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
       return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
       return {ok:true,json:async()=>({success:true,data:[{property_id:'20',property_name:'商品尺寸',required:false,type:'measure'}]})};}});
@@ -76,9 +77,9 @@ test('商品库未保存类目属性时，使用聚水潭原商品的真实资�
   const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='资料一';
   detail.product.category_path='';detail.sourceCategoryId='';detail.sourceAttributes=[];
   const localCloud={...cloud,detail:async()=>detail};
-  const vendor={findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1001','1002','1003'],brandName:'无品牌',
+  const vendor={productRule:async()=>openSkuRule('颜色分类'),findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1001','1002','1003'],brandName:'无品牌',
     newProductFormat:{1479:{property_id:'1479',property_name:'产品名称',type:'text',value:'收纳包'}}}),platform:async()=>null};
-  const report=await inspectProduct({cloud:localCloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
+  const report=await inspectProduct({cloud:localCloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',
     fetcher:async url=>{const parsed=new URL(url);if(parsed.pathname.endsWith('/getCategory')){const parent=parsed.searchParams.get('cid');
       return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
       return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true},
@@ -99,7 +100,7 @@ test('店铺类目树缺失原类目时，预测只能说明名称，不能代�
     return {ok:true,json:async()=>({success:true,data:(parent==='1002'?[]:branches[parent]).map(x=>({id:x.id,name:x.name,
       parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
     return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
-  const input={cloud:localCloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher};
+  const input={cloud:localCloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher};
   let report=await inspectProduct(input);
   assert.match(report.issues.join(''),/店铺类目列表不包含“功能包”/);assert.equal(report.category,undefined);
   vendor.forecastOptions=async()=>[{forecastCategory:[{categoryId:'99',categoryName:'其他类目',isLeaf:true}]}];
@@ -113,7 +114,7 @@ test('品牌缺失只对本次上架补无品牌，不改商品库读取结果',
   const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
     return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
     return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
-  const report=await inspectProduct({cloud:localCloud,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
+  const report=await inspectProduct({cloud:localCloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.deepEqual(report.issues,[]);assert.equal(JSON.stringify(detail),original);
   assert.ok(report.supplierAttributes.some(x=>x.name==='品牌'&&x.values[0]==='无品牌'));
 });
@@ -125,7 +126,7 @@ test('店铺缺少尺码模板时保留其他必填属性结果，不写回商�
   const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
     return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
     return {ok:true,json:async()=>({success:true,data:[{property_id:'20',property_name:'材质',required:true,type:'text'}]})};};
-  const report=await inspectProduct({cloud:{...cloud,detail:async()=>detail},vendor,auth:{token:'x',gwfp:'y'},
+  const report=await inspectProduct({cloud:{...cloud,detail:async()=>detail},vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},
     shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.match(report.issues.join('；'),/店铺未设置尺码模板/);
   assert.match(report.issues.join('；'),/缺少必填属性：材质/);
@@ -140,8 +141,21 @@ test('平台售后规则需要三包或不支持当前退货选项时，在上�
   const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
     return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:true}))})};}
     return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
-  const report=await inspectProduct({cloud,vendor,auth:{token:'x',gwfp:'y'},shopId:'123',groupId,
+  const report=await inspectProduct({cloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,
     productId:'manual:123456789',fetcher});
   assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_option'));
   assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_guarantee'));
+});
+
+test('新版平台 SKU 规则不匹配及必填 3:4 图片，在预检时一起报告',async()=>{
+  const vendor={productRule:async()=>({mainImageThreeFourRule:{required:true},productSpecRule:{supportPropertyDiy:false,
+    requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true},
+      {sellPropertyName:'尺码大小',required:true,supportDiy:false,propertyValues:[{sellPropertyValueName:'均码'}]}]}})};
+  const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
+    return {ok:true,json:async()=>({success:true,data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,
+      is_leaf:x.isLeaf,enable:true}))})};}return {ok:true,json:async()=>({success:true,data:[]})};};
+  const report=await inspectProduct({cloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,
+    productId:'manual:123456789',fetcher});
+  assert.ok(report.issueDetails.some(issue=>issue.code==='sku_platform_rule'&&/尺码大小/.test(issue.message)));
+  assert.ok(report.issueDetails.some(issue=>issue.code==='main_image_three_four'));
 });
