@@ -77,3 +77,38 @@ test('结果暂时回传失败时保持待同步提示，恢复后只补传结�
   assert.equal(f.states.get(ids[0]).status,'completed');assert.equal(f.agent.status,'已连接');
   assert.equal(f.updates.filter(row=>row.id===ids[0]&&row.status==='completed').length,1);
 });
+
+test('关闭工作区时停止所有远程任务并分别回传',async()=>{
+  const f=fixture(),stopped=[];f.agent.busy=()=>false;f.agent.stopTask=id=>stopped.push(id);
+  f.agent.execute=(task,{signal})=>new Promise(resolve=>{
+    const finish=()=>resolve({status:'stopped',tasks:[{shopId:task.taskId,productId:'12345678',status:'queued'}]});
+    if(signal.aborted)finish();else signal.addEventListener('abort',finish,{once:true});
+  });
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await settle();await f.agent.tick();await settle();
+  assert.equal(f.agent.executions.size,2);
+  f.agent.stopAllByUi();
+  assert.deepEqual(stopped,ids);
+  assert.ok(ids.every(id=>f.agent.controllers.get(id).signal.aborted));
+  await Promise.all([...f.agent.executions.values()]);
+  assert.ok(ids.every(id=>f.states.get(id).status==='attention'));
+  assert.equal(Object.keys(f.store.data.remote.activeTasks).length,0);
+});
+
+test('关闭时正在领取的任务也停止并回传，不提交商品',async()=>{
+  const f=fixture(),client=f.agent.clientFactory(),claim=client.claim,stopped=[];f.agent.busy=()=>false;
+  let release,entered,submitted=0;
+  const waiting=new Promise(resolve=>{release=resolve;}),claimed=new Promise(resolve=>{entered=resolve;});
+  client.claim=async(...args)=>{entered();await waiting;return claim(...args);};
+  f.agent.stopTask=id=>stopped.push(id);
+  f.agent.execute=async(_task,{signal})=>{
+    if(!signal.aborted)submitted++;
+    return {status:'stopped',tasks:[]};
+  };
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  const tick=f.agent.tick();await claimed;f.agent.stopAllByUi();release();await tick;await settle();
+  if(f.agent.executions.size)await Promise.all([...f.agent.executions.values()]);
+  assert.equal(submitted,0);assert.deepEqual(stopped,[ids[0]]);
+  assert.equal(f.states.get(ids[0]).status,'attention');assert.equal(f.states.get(ids[1]).status,'queued');
+  await f.agent.tick();assert.equal(f.states.get(ids[1]).status,'queued');
+});

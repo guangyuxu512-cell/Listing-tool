@@ -88,6 +88,28 @@ class StoreTests(unittest.TestCase):
             'sequence':1,'status':'completed','results':[result()]})
         self.assertEqual(self.store.claim(self.worker,mode)['task']['taskId'],same['taskId'])
 
+    def test_batch_creates_independent_shop_tasks_atomically_and_idempotently(self):
+        body=payload('batch-000001');body['targets']=[{'shopId':str(1000+i),'groupId':GROUP,'freightId':str(2000+i),'count':300} for i in range(50)]
+        body['candidates']={GROUP:[str(100000000+i) for i in range(300)]}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            responses=list(pool.map(lambda _:self.store.submit_batch(self.ai,body),range(2)))
+        self.assertEqual(sorted(created for _,created in responses),[False,True])
+        a,b=(response[0]['tasks'] for response in responses)
+        self.assertEqual([row['taskId'] for row in a],[row['taskId'] for row in b]);self.assertEqual(len(a),50)
+        self.assertTrue(all(len(row['targets'])==1 for row in a))
+        changed={**body,'targets':body['targets'][:-1]}
+        with self.assertRaises(ApiError) as error:self.store.submit_batch(self.ai,changed)
+        self.assertEqual(error.exception.status,409)
+        with self.assertRaises(ApiError):self.store.submit(self.ai,payload('batch-000001'))
+        mode={'profileId':PROFILE,'parallel':True}
+        first=self.store.claim(self.worker,mode)['task'];second=self.store.claim(self.worker,mode)['task']
+        self.assertEqual(len(first['payload']['candidates'][GROUP]),300)
+        self.assertNotEqual(first['payload']['targets'][0]['shopId'],second['payload']['targets'][0]['shopId'])
+        self.store.request_stop(first['taskId'],self.ai['id'])
+        self.assertTrue(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':first['taskId'],'lease':first['lease']})['task']['stopRequested'])
+        self.assertFalse(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':second['taskId'],'lease':second['lease']})['task']['stopRequested'])
+        self.assertIsNotNone(self.store.claim(self.worker,mode)['task'])
+
     def test_parallel_uncertain_shop_does_not_block_another_shop(self):
         first,_=self.store.submit(self.ai,payload())
         claimed=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
@@ -254,6 +276,17 @@ class HttpTests(unittest.TestCase):
         status,admin_detail=self.call('GET','/listing/admin/tasks/'+task['taskId'],admin=True)
         self.assertEqual((status,len(admin_detail['results'])),(200,1))
         status,_=self.call('GET','/listing-api/v1/tasks/'+task['taskId'],auth=paired['workerToken'])
+        self.assertEqual(status,401)
+
+    def test_http_batch_returns_one_task_per_shop_with_same_ai_token(self):
+        _,created=self.call('POST','/listing/admin/workers',{'name':'窗口'},admin=True,origin=self.origin)
+        body=payload('http-batch01');body['targets'].append({'shopId':'456','groupId':GROUP,'freightId':'88','count':2})
+        status,first=self.call('POST','/listing-api/v1/tasks/batch',body,auth=created['aiToken'])
+        self.assertEqual(status,202);self.assertEqual(len(first['tasks']),2)
+        self.assertNotEqual(first['tasks'][0]['taskId'],first['tasks'][1]['taskId'])
+        status,repeated=self.call('POST','/listing-api/v1/tasks/batch',body,auth=created['aiToken'])
+        self.assertEqual(status,200);self.assertEqual(first,repeated)
+        status,_=self.call('POST','/listing-api/v1/tasks/batch',body)
         self.assertEqual(status,401)
 
     def test_large_multi_store_result_is_accepted_from_authenticated_worker(self):

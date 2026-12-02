@@ -16,10 +16,16 @@ export function resumableWindows({dataRoot,decrypt,primaryId=''}){
       if(String(state.vendor?.profileId||'').toLowerCase()!==id||!state.vendor?.secret)continue;
       const auth=JSON.parse(decrypt(state.vendor.secret)),owner=identity(auth.token).key;
       const file=path.join(dataRoot,'account-jobs',owner,'publisher-job.json');
-      const job=JSON.parse(fs.readFileSync(file,'utf8'));
-      if(job.accountKey!==owner||!['running','waiting','stopped'].includes(job.status)||
-        job.stopReason?.kind==='manual'||!job.autoResume||job.resumePlan?.version!==1||job.resumePlan?.profileId!==id||
-        !job.tasks?.some(task=>task.status==='queued'))continue;
+      let legacy=false;
+      try{
+        const job=JSON.parse(fs.readFileSync(file,'utf8'));
+        legacy=job.accountKey===owner&&['running','waiting','stopped'].includes(job.status)&&
+          job.stopReason?.kind!=='manual'&&job.autoResume&&job.resumePlan?.version===1&&job.resumePlan?.profileId===id&&
+          !!job.tasks?.some(task=>task.status==='queued');
+      }catch(error){if(error.code!=='ENOENT')throw error;}
+      const local=Object.values(state.localStoreTasks||{}).some(task=>task.profileId===id&&task.accountKey===owner&&
+        ['queued','starting','running','recovering','stopping'].includes(task.status));
+      if(!legacy&&!local)continue;
       windows.push({id,name:String(state.vendor.profileName||'比特窗口')});
     }catch{
       // An unreadable or incomplete profile is never automatically opened.

@@ -1,0 +1,76 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {JSDOM} from 'jsdom';
+
+const read=path=>fs.readFileSync(new URL(path,import.meta.url),'utf8');
+const delay=()=>new Promise(resolve=>setTimeout(resolve,10));
+async function until(predicate){for(let n=0;n<100;n++){if(predicate())return;await delay();}throw new Error('界面模拟等待超时');}
+function fixture(t){
+  const dom=new JSDOM(read('../ui/index.html'),{runScripts:'outside-only',pretendToBeVisual:true,url:'http://localhost/'});
+  t.after(()=>dom.window.close());const {window}=dom;
+  window.CSS ||= {};window.CSS.escape=value=>String(value).replace(/[^0-9A-Za-z_-]/g,'\\$&');
+  window.renderIcons=()=>{};window.eval(read('./fixtures/listing-ui-api-mock.js'));
+  window.eval(read('../ui/components.js'));window.eval(read('../ui/app.js'));
+  return window;
+}
+
+test('真实设置和店铺数据显示在原稿布局，账号令牌只显示已保存',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  assert.equal(w.document.querySelector('#cloud-base').value,'https://pdc.example');
+  assert.equal(w.document.querySelector('#cloud-token').value,'');
+  assert.equal(w.document.querySelector('#cloud-token').placeholder,'已保存');
+  assert.equal(w.document.querySelectorAll('#account-tabs-list [data-tab]').length,2);
+  assert.match(w.document.querySelector('tr[data-shop="1001"]').textContent,/62\/100/);
+  assert.ok(!w.document.documentElement.textContent.includes('抖店开放平台 Access Token'));
+});
+
+test('单店开始与停止发给正确店铺，运行中的另一店进度和结果保留',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  const row=id=>w.document.querySelector(`tr[data-shop="${id}"]`);
+  row('1002').querySelector('[data-action="start"]').click();
+  await until(()=>w.mockUI.calls.some(call=>call[0]==='storeStart'));
+  const sent=w.mockUI.calls.find(call=>call[0]==='storeStart')[1];
+  assert.equal(sent.targets.length,1);assert.equal(sent.targets[0].shopId,'1002');
+  assert.equal(sent.targets[0].saleType,'1');assert.equal(sent.targets[0].count,'300');
+  await until(()=>row('1002').querySelector('[data-action="stop"]'));
+  w.mockUI.emit('onStoreProgress',{shopId:'1002',taskId:'new0',total:300,completed:27,success:25,failed:2});
+  assert.match(row('1002').textContent,/27\/300/);assert.match(row('1001').textContent,/62\/100/);
+  row('1001').querySelector('[data-action="stop"]').click();
+  await until(()=>w.mockUI.calls.some(call=>call[0]==='storeStop'));
+  assert.equal(w.mockUI.calls.find(call=>call[0]==='storeStop')[1].taskId,'t1');
+  assert.ok(row('1002').querySelector('[data-action="stop"]'));
+  row('1001').querySelector('[data-action="result"]').click();
+  await until(()=>w.document.querySelector('#drawer-progress-text').textContent.includes('62 / 100'));
+  assert.equal(w.document.querySelector('#drawer-store-name').textContent,'水物语');
+  assert.equal(w.document.querySelector('#drawer-stat-success').textContent,'60');
+  w.document.querySelector('#drawer-log-list [data-product]').click();
+  await until(()=>w.mockUI.calls.some(call=>call[0]==='openProduct'));
+  assert.equal(w.mockUI.calls.find(call=>call[0]==='openProduct')[1].productId,'p0');
+});
+
+test('晚到的其他任务事件不能覆盖当前店铺任务，店名按文本处理',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  w.mockUI.emit('onStoreTask',{id:'old',shopId:'1001',status:'finished'});
+  assert.match(w.document.querySelector('tr[data-shop="1001"]').textContent,/运行中/);
+  const html=w.ListingComponents.storeRow({id:'8',name:'<img src=x onerror=alert(1)>',enabled:true,
+    checked:false,settings:{}},[],0);
+  assert.ok(!html.includes('<img src=x'));assert.ok(html.includes('&lt;img'));
+});
+
+test('AI 单店任务在对应行显示进度并可单独停止',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  w.mockUI.emit('onStoreTask',{id:'remote1',shopId:'1003',status:'starting',source:'remote',independent:true});
+  w.mockUI.emit('onStoreProgress',{taskId:'remote1',shopId:'1003',total:30,completed:8});
+  const row=w.document.querySelector('tr[data-shop="1003"]');assert.match(row.textContent,/8\/30/);
+  row.querySelector('[data-action="stop"]').click();await until(()=>w.mockUI.calls.some(call=>call[0]==='storeStop'));
+  assert.equal(w.mockUI.calls.find(call=>call[0]==='storeStop')[1].taskId,'remote1');
+  assert.match(w.document.querySelector('tr[data-shop="1001"]').textContent,/62\/100/);
+});
+
+test('旧版 AI 多店任务不把停止整个批次伪装成单店停止',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  w.mockUI.emit('onStoreTask',{id:'legacy',shopId:'1003',status:'starting',source:'remote',independent:false});
+  const row=w.document.querySelector('tr[data-shop="1003"]');
+  assert.match(row.textContent,/远程批次/);assert.equal(row.querySelector('[data-action="stop"]'),null);
+});

@@ -16,7 +16,7 @@ import {writeJournal} from './journal-store.js';
 // Coordinates independently leased AI jobs using the same account worker.
 export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getPreflightRunning,getAutoResumePending,getRemoteClosed,
   directoryFor,extraJobs,publishCoordinator,vendorAuth,store,sharedListingHistory,carrierPreparation,
-  carrierPreparationEnabled,queueFeedback,notifyCompletion,withVendorFetcher,resumeSavedJob,resumeRetryMs}){
+  carrierPreparationEnabled,queueFeedback,notifyCompletion,listAvailableShops=listShops,withVendorFetcher,resumeSavedJob,resumeRetryMs}){
   // Add a separately journalled AI task to the existing account process.
   // The same selector, platform connection and store runner are used as the UI.
   function accountHistory(context){
@@ -35,7 +35,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
     else if(extraJobs.has(taskId))context.current.stopJob?.(taskId);
   }
 
-  async function appendRemote(task,sender,signal){
+  async function appendRemote(task,sender,signal,onLaunching){
     const context=getContext(),current=context?.current;
     if(!current||typeof current.add!=='function'||current!==getRunner())return null;
     const taskId=String(task.taskId||''),input=task.payload||{};
@@ -55,9 +55,9 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const {allPending,completed}=accountHistory(context);
       const locks=allPending.length?await pendingLocks({tasks:allPending,cloud,template}):{unknown:false,keys:[]};
       if(locks.unknown)throw Object.assign(new Error('存在无法确认货源的待确认商品'),{requiresReview:true});
-      const availableShops=await listShops(auth,transport.fetcher);
+      const availableShops=await listAvailableShops(auth,transport.fetcher);
       const remoteHistory=await sharedListingHistory(auth,vendor.profileId);
-      const plan=await selectListingPlan({targets,candidates:input.candidates||{},shops:availableShops,cloud,completed,
+      const plan=await selectListingPlan({targets,candidates:input.candidates||{},shops:availableShops,cloud:context.selectionCloud||cloud,completed,
         relatedPending:allPending,allowRepeat:input.allowRepeat===true,deferFreight:true,remoteHistory});
       if(!plan)throw Object.assign(new Error('上次提交结果待确认'),{requiresReview:true});
       if(plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)throw new Error('单次远程任务最多处理 10000 条商品');
@@ -76,6 +76,8 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       }
       if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
       if(getContext()?.current!==current||current.stopRequested)return null;
+      await onLaunching?.();
+      if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
       extra={sender,chosen,release,directory:jobDirectory};extraJobs.set(taskId,extra);
       const cancel=()=>current.stopJob(taskId);signal?.addEventListener('abort',cancel,{once:true});
       let job;

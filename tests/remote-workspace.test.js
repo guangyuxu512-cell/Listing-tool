@@ -8,6 +8,7 @@ import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {PublishingCoordinator} from '../src/coordinator.js';
+import {createVendorPacer} from '../src/vendor-pacer.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 import {identity} from '../src/live-fetch.js';
 
@@ -385,10 +386,16 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });
 
-test('AI 在一店执行时加入另一店，两店独立提交和回传', {timeout:120000,skip:process.platform!=='win32'},async()=>{
+test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:120000,skip:process.platform!=='win32'},async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-dynamic-workspace-'));
   const {child,origin}=await relay(path.join(dir,'relay.sqlite3'));const bit=await bitService();
-  const originalFetch=globalThis.fetch,calls=[],feedback=[];let workspace,releaseFirst,releaseThird;
+  t.after(()=>{
+    if(!fs.existsSync(dir))return;
+    const target=fs.realpathSync(dir),root=fs.realpathSync(os.tmpdir());
+    if(path.dirname(target)!==root||!path.basename(target).startsWith('listing-dynamic-workspace-'))throw new Error('测试目录不匹配');
+    fs.rmSync(target,{recursive:true,force:true});
+  });
+  const originalFetch=globalThis.fetch,calls=[],feedback=[],events=[];let workspace,releaseFirst,releaseThird;
   const beforeOptions=process.env.NODE_OPTIONS,beforeGroup=process.env.JST_TEST_GROUP,beforeVersion=process.env.JST_TEST_VERSION;
   try{
     const admin=await originalFetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',
@@ -414,11 +421,13 @@ test('AI 在一店执行时加入另一店，两店独立提交和回传', {time
       const url=new URL(typeof address==='string'?address:address.url);
       if(url.origin==='https://example.test'&&url.pathname.endsWith('/listing-readiness/reports'))
         feedback.push(...JSON.parse(options.body).reports);
+      if(url.origin==='https://example.test'&&url.pathname==='/api/v1/products')
+        return dataResponse({items:[{product_id:'manual:10000004',title:'测试商品'}],total:1});
       if(url.origin!=='https://gyl.scm121.com')return baseFake(address,options);
       const endpoint=url.pathname.split('/').at(-1),body=options.body?JSON.parse(options.body):null;
       switch(endpoint){
-        case 'queryUserAuthShops':return success(['10000001','10000002','10000003'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'TouTiaoFXG',enabled:true})));
-        case 'selectStoresInfo':return success(['10000001','10000002','10000003'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
+        case 'queryUserAuthShops':return success(['10000001','10000002','10000003','10000004'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'TouTiaoFXG',enabled:true})));
+        case 'selectStoresInfo':return success(['10000001','10000002','10000003','10000004'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
         case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
           {id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
         case 'upsertPlatformData':saved.set(JSON.stringify([body.itemSpuId,body.itemCoId]),{...body,id:'321'});return success({});
@@ -442,7 +451,7 @@ test('AI 在一店执行时加入另一店，两店独立提交和回传', {time
       publisherScript:script,engineDirectory:path.resolve('runtime'),carrierPreparationEnabled:true,
       remoteAgentOptions:{isReady:async()=>true,clientFactory:base=>new RemoteClient(base,{allowLoopbackHttp:true}),
         normalizeBase:base=>normalizeRemoteBase(base,{allowLoopbackHttp:true}),intervalMs:500,catalogMs:Number.MAX_SAFE_INTEGER}});
-    const sender={isDestroyed:()=>false,send:()=>{}},base=origin+'/listing-api/v1';
+    const sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})},base=origin+'/listing-api/v1';
     await workspace.handlers.get('remote-pair')({base,pairCode:credentials.pairCode});workspace.startRemote(sender);
     const submit=async(shop,request,productId='manual:'+shop)=>{
       const input={requestId:request,saleType:1,targets:[{shopId:shop,groupId:group,freightId:'77',count:1}],
@@ -452,13 +461,31 @@ test('AI 在一店执行时加入另一店，两店独立提交和回传', {time
     };
     const first=await submit('10000001','dynamic-first-001');
     await Promise.race([reached,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(new Error('第一店未提交')),45000);timer.unref();})]);
-    const second=await submit('10000002','dynamic-second-01');
+    const firstView=(await workspace.handlers.get('store-tasks')()).find(row=>row.id===first.taskId);
+    assert.equal(firstView?.shopId,'10000001');assert.equal(firstView?.source,'remote');assert.equal(firstView?.independent,true);
+    const batchRequest={requestId:'dynamic-batch-001',saleType:1,targets:['10000002','10000003'].map(shopId=>
+      ({shopId,groupId:group,freightId:'77',count:1})),candidates:{[group]:['manual:10000002']}};
+    const batchResponse=await originalFetch(base+'/tasks/batch',{method:'POST',headers:{'Content-Type':'application/json',
+      Authorization:'Bearer '+credentials.aiToken},body:JSON.stringify(batchRequest)});
+    assert.equal(batchResponse.status,202);const batch=await batchResponse.json();
+    const second=batch.tasks.find(task=>task.targets[0].shopId==='10000002');
+    const third=batch.tasks.find(task=>task.targets[0].shopId==='10000003');
+    assert.ok(second?.taskId&&third?.taskId);assert.notEqual(second.taskId,third.taskId);
     const get=async id=>await (await originalFetch(base+'/tasks/'+id,{headers:{Authorization:'Bearer '+credentials.aiToken}})).json();
     let secondResult;const deadline=Date.now()+45000;
     while(Date.now()<deadline){secondResult=await get(second.taskId);if(['completed','attention'].includes(secondResult.status))break;await delay(200);}
     assert.equal(secondResult.status,'completed',JSON.stringify(secondResult));
     assert.equal((await get(first.taskId)).status,'running');
     assert.equal(secondResult.results[0].result.productId,'posted-10000002');
+    const secondView=await workspace.handlers.get('store-result')({taskId:second.taskId});
+    assert.equal(secondView.tasks[0].shopId,'10000002');assert.equal(secondView.tasks[0].status,'success');
+    const local=await workspace.handlers.get('store-start')({targets:[{shopId:'10000004',shopName:'店10000004',
+      groupId:group,freightId:'77',count:'1',saleType:'1'}]},{sender});
+    let localResult;const localDeadline=Date.now()+45000;
+    while(Date.now()<localDeadline){localResult=events.find(event=>event.name==='publisher:store-finished'&&
+      event.value.taskId===local.tasks[0].id);if(localResult)break;await delay(100);}
+    assert.equal(localResult?.value.tasks[0].status,'success',JSON.stringify(localResult));
+    assert.equal(localResult.value.tasks[0].shopId,'10000004');assert.equal((await get(first.taskId)).status,'running');
     const repeat=await submit('10000002','dynamic-repeat-01');let repeatResult;
     while(Date.now()<deadline){repeatResult=await get(repeat.taskId);if(['completed','attention'].includes(repeatResult.status))break;await delay(200);}
     assert.equal(repeatResult.status,'attention');assert.match(repeatResult.message,/已提交/);
@@ -466,11 +493,9 @@ test('AI 在一店执行时加入另一店，两店独立提交和回传', {time
     while(Date.now()<deadline){nextResult=await get(next.taskId);if(['completed','attention'].includes(nextResult.status))break;await delay(200);}
     assert.equal(nextResult.status,'completed',JSON.stringify(nextResult));
     assert.equal((await get(first.taskId)).status,'running');
-    const third=await submit('10000003','dynamic-third-001','manual:10000004');
     await Promise.race([thirdReached,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(new Error('第三店未提交')),30000);timer.unref();})]);
-    const stop=await originalFetch(base+'/tasks/'+third.taskId+'/stop',{method:'POST',
-      headers:{'Content-Type':'application/json',Authorization:'Bearer '+credentials.aiToken},body:'{}'});
-    assert.equal(stop.status,200);
+    const stop=await workspace.handlers.get('store-stop')({taskId:third.taskId},{sender});
+    assert.equal(stop.stopping,true);
     let thirdResult;const stopDeadline=Date.now()+25000;
     while(Date.now()<stopDeadline){thirdResult=await get(third.taskId);if(thirdResult.status==='attention')break;await delay(200);}
     assert.equal(thirdResult.status,'attention',JSON.stringify(thirdResult));
@@ -481,12 +506,215 @@ test('AI 在一店执行时加入另一店，两店独立提交和回传', {time
     assert.equal(firstResult.status,'completed',JSON.stringify(firstResult));
     assert.equal(firstResult.results[0].result.productId,'posted-10000001');
     const feedbackDeadline=Date.now()+5000;
-    while(Date.now()<feedbackDeadline&&feedback.filter(row=>row.stage==='publish').length<4)await delay(50);
+    while(Date.now()<feedbackDeadline&&feedback.filter(row=>row.stage==='publish').length<5)await delay(50);
     const published=feedback.filter(row=>row.stage==='publish').map(row=>[row.shopId,row.productId,row.status]).sort();
     assert.deepEqual(published,[['10000001','manual:10000001','success'],['10000002','manual:10000002','success'],
-      ['10000002','manual:10000003','success'],['10000003','manual:10000004','unknown']]);
+      ['10000002','manual:10000003','success'],['10000003','manual:10000002','unknown'],['10000004','manual:10000004','success']]);
   }finally{
-    releaseFirst?.();releaseThird?.();workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();
+    releaseFirst?.();releaseThird?.();workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();
+    if(child.exitCode===null&&child.signalCode===null){
+      const exited=new Promise(resolve=>child.once('exit',resolve));child.kill();await Promise.race([exited,delay(3000)]);
+    }
+    if(beforeOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=beforeOptions;
+    if(beforeGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=beforeGroup;
+    if(beforeVersion===undefined)delete process.env.JST_TEST_VERSION;else process.env.JST_TEST_VERSION=beforeVersion;
+  }
+});
+
+test('本地批量入口分成单店任务，运行中加店和停止只影响指定店', {timeout:180000,skip:process.platform!=='win32'},async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-local-stores-')),bit=await bitService();
+  const originalFetch=globalThis.fetch,calls=[],events=[],saved=new Map(),progress=new Map();
+  const beforeOptions=process.env.NODE_OPTIONS,beforeGroup=process.env.JST_TEST_GROUP,beforeVersion=process.env.JST_TEST_VERSION;
+  let workspace,releaseFirst,releaseThird,firstStarted,thirdStarted,counter=0;
+  const firstReached=new Promise(resolve=>{firstStarted=resolve;}),firstHold=new Promise(resolve=>{releaseFirst=resolve;});
+  const thirdReached=new Promise(resolve=>{thirdStarted=resolve;}),thirdHold=new Promise(resolve=>{releaseThird=resolve;});
+  t.after(()=>{
+    const target=path.resolve(dir),root=path.resolve(os.tmpdir());
+    if(path.dirname(target)!==root||!path.basename(target).startsWith('listing-local-stores-'))throw new Error('测试目录不匹配');
+    fs.rmSync(target,{recursive:true,force:true});
+  });
+  try{
+    const esbuild=dependencies('esbuild'),bundle=path.join(dir,'workspace.cjs'),script=path.join(dir,'publisher-child.cjs');
+    for(const [entry,outfile] of [['src/workspace.js',bundle],['src/publisher-child.js',script]])
+      esbuild.buildSync({entryPoints:[entry],bundle:true,platform:'node',format:'cjs',target:'node20',
+        nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile});
+    const {createWorkspace}=require(bundle),jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
+    const accountKey=identity(jwt).key,template=path.join(dir,'shelves_target.json');
+    fs.copyFileSync('engine/shelves_target.json',template);
+    const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
+      vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
+      selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+    const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    fs.writeFileSync(path.join(directoryFor(accountKey),'carrier-catalog.json'),JSON.stringify({version:1,accountKey,
+      items:Array.from({length:20},(_,i)=>({spu:'carrier-'+i,co:'88',listedAt:Date.now()}))}));
+    const baseFake=fakePlatform(originalFetch,calls),shopIds=['10000001','10000002','10000003'];
+    globalThis.fetch=async(address,options={})=>{
+      const url=new URL(typeof address==='string'?address:address.url),body=options.body?JSON.parse(options.body):null;
+      if(url.origin==='https://example.test'&&url.pathname==='/api/v1/products')
+        return dataResponse({items:[{product_id:'manual:10000001',title:'测试商品'}],total:1});
+      if(url.origin!=='https://gyl.scm121.com')return baseFake(address,options);
+      switch(url.pathname.split('/').at(-1)){
+        case 'queryUserAuthShops':return success(shopIds.map(shopId=>({shopId,shopName:'店'+shopId,shopType:'TouTiaoFXG',enabled:true})));
+        case 'selectStoresInfo':return success(shopIds.map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
+        case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
+          {id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+        case 'upsertPlatformData':saved.set(JSON.stringify([body.itemSpuId,body.itemCoId]),{...body,id:'321'});return success({});
+        case 'singleShelvesDouDian':{
+          const shop=String(body.shopReleaseInfo.shopId),source=saved.get(JSON.stringify([String(body.shopReleaseInfo.itemSpuId),String(body.coId)]));
+          assert.equal(source.shopId,shop);assert.equal(source.itemName,body.upsertDouYinData.itemName);
+          if(shop===shopIds[0]){firstStarted();await firstHold;}
+          if(shop===shopIds[2]){thirdStarted();await thirdHold;}
+          const id='progress-'+(++counter);progress.set(id,shop);return success({progressId:id});
+        }
+        case 'queryShelvesProgres':return success({progressInfo:[{isEnd:true,
+          successInfo:{productId:'posted-'+progress.get(url.searchParams.get('progresId'))}}]});
+        default:return baseFake(address,options);
+      }
+    };
+    process.env.NODE_OPTIONS=(beforeOptions?beforeOptions+' ':'')+'--require='+path.resolve('tests/fixtures/production-worker-cloud-mock.cjs');
+    process.env.JST_TEST_GROUP=group;process.env.JST_TEST_VERSION='a'.repeat(64);
+    workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
+      publishCoordinator:new PublishingCoordinator(),templatePath:template,buildPayload,carrierPending:()=>false,
+      publisherScript:script,engineDirectory:path.resolve('runtime'),carrierPreparationEnabled:true,
+      remoteAgentOptions:{isReady:async()=>true,intervalMs:500,catalogMs:Number.MAX_SAFE_INTEGER}});
+    const sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};workspace.startRemote(sender);
+    const target=shopId=>({shopId,shopName:'店'+shopId,groupId:group,freightId:'77',count:'1',saleType:'1'});
+    const first=await workspace.handlers.get('store-start')({targets:shopIds.slice(0,2).map(target)},{sender});
+    assert.equal(first.tasks.length,2);assert.notEqual(first.tasks[0].id,first.tasks[1].id);
+    const bounded=(promise,message)=>Promise.race([promise,new Promise((_,reject)=>{
+      const timer=setTimeout(()=>reject(new Error(message)),90000);timer.unref();})]);
+    const waitEvent=async predicate=>{const deadline=Date.now()+90000;while(Date.now()<deadline){const value=events.find(predicate);if(value)return value;await delay(50);}
+      throw new Error('未收到店铺任务结果：'+JSON.stringify(events.slice(-5)));};
+    await bounded(firstReached,'第一店未提交');
+    const second=await waitEvent(event=>event.name==='publisher:store-finished'&&event.value.shopId===shopIds[1]);
+    assert.equal(second.value.tasks[0].status,'success');assert.equal(second.value.tasks[0].shopId,shopIds[1]);
+    const added=await workspace.handlers.get('store-start')({targets:[target(shopIds[2])]},{sender});
+    await bounded(thirdReached,'第三店未提交');
+    await workspace.handlers.get('store-stop')({taskId:added.tasks[0].id},{sender});
+    const third=await waitEvent(event=>event.name==='publisher:store-finished'&&event.value.shopId===shopIds[2]);
+    assert.equal(third.value.tasks[0].status,'uncertain');
+    assert.ok(!events.some(event=>event.name==='publisher:store-finished'&&event.value.shopId===shopIds[0]));
+    releaseFirst();const one=await waitEvent(event=>event.name==='publisher:store-finished'&&event.value.shopId===shopIds[0]);
+    assert.equal(one.value.tasks[0].status,'success');assert.equal(one.value.tasks[0].shopId,shopIds[0]);
+    for(const task of [...first.tasks,...added.tasks]){
+      const file=path.join(directoryFor(accountKey),'remote-jobs',task.id,'publisher-job.json');
+      const job=JSON.parse(fs.readFileSync(file,'utf8'));
+      assert.equal(job.remoteTaskId,task.id);assert.ok(job.tasks.every(row=>row.shopId===task.shopId));
+    }
+  }finally{
+    releaseFirst?.();releaseThird?.();if(workspace){await workspace.stop();workspace.closeRemote();}
+    globalThis.fetch=originalFetch;bit.close();
+    if(beforeOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=beforeOptions;
+    if(beforeGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=beforeGroup;
+    if(beforeVersion===undefined)delete process.env.JST_TEST_VERSION;else process.env.JST_TEST_VERSION=beforeVersion;
+  }
+});
+
+test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立运行', {timeout:180000,skip:process.platform!=='win32'},async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-local-load-')),bit=await bitService();
+  const originalFetch=globalThis.fetch,calls=[],eventsA=[],eventsB=[],saved=new Map(),progress=new Map(),feedback=[];
+  const beforeOptions=process.env.NODE_OPTIONS,beforeGroup=process.env.JST_TEST_GROUP,beforeVersion=process.env.JST_TEST_VERSION;
+  const idsA=Array.from({length:50},(_,i)=>String(10000000+i)),idsB=Array.from({length:3},(_,i)=>String(20000000+i));
+  const jwt=uid=>'x.'+Buffer.from(JSON.stringify({uid,coId:'co-'+uid})).toString('base64url')+'.y';
+  const tokenA=jwt('22'),tokenB=jwt('33');let a,b,releaseFirst,releaseStopped,firstStarted,stoppedStarted,counter=0;
+  const firstReached=new Promise(resolve=>{firstStarted=resolve;}),firstHold=new Promise(resolve=>{releaseFirst=resolve;});
+  const stoppedReached=new Promise(resolve=>{stoppedStarted=resolve;}),stoppedHold=new Promise(resolve=>{releaseStopped=resolve;});
+  t.after(()=>{
+    const target=path.resolve(dir),root=path.resolve(os.tmpdir());
+    if(path.dirname(target)!==root||!path.basename(target).startsWith('listing-local-load-'))throw new Error('测试目录不匹配');
+    fs.rmSync(target,{recursive:true,force:true});
+  });
+  try{
+    const esbuild=dependencies('esbuild'),bundle=path.join(dir,'workspace.cjs'),script=path.join(dir,'publisher-child.cjs');
+    for(const [entry,outfile] of [['src/workspace.js',bundle],['src/publisher-child.js',script]])
+      esbuild.buildSync({entryPoints:[entry],bundle:true,platform:'node',format:'cjs',target:'node20',
+        nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile});
+    const {createWorkspace}=require(bundle),template=path.join(dir,'shelves_target.json');fs.copyFileSync('engine/shelves_target.json',template);
+    const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    const makeStore=(id,token)=>({data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
+      vendor:{profileId:id,profileName:'窗口 '+id[0],secret:'enc:'+JSON.stringify({token,gwfp:'gwfp'})},
+      selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
+      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}});
+    const stateA=makeStore('a'.repeat(32),tokenA),stateB=makeStore('b'.repeat(32),tokenB);
+    for(const [token,prefix] of [[tokenA,'a'],[tokenB,'b']]){
+      const accountKey=identity(token).key;
+      fs.writeFileSync(path.join(directoryFor(accountKey),'carrier-catalog.json'),JSON.stringify({version:1,accountKey,
+        items:Array.from({length:120},(_,i)=>({spu:prefix+'-carrier-'+i,co:'88',listedAt:Date.now()}))}));
+    }
+    const baseFake=fakePlatform(originalFetch,calls);
+    globalThis.fetch=async(address,options={})=>{
+      const url=new URL(typeof address==='string'?address:address.url),body=options.body?JSON.parse(options.body):null;
+      if(url.origin==='https://example.test'&&url.pathname==='/api/v1/products')
+        return dataResponse({items:[{product_id:'manual:99999999',title:'测试商品'}],total:1});
+      if(url.origin==='https://example.test'&&url.pathname.endsWith('/listing-readiness/reports'))
+        feedback.push(...body.reports);
+      if(url.origin!=='https://gyl.scm121.com')return baseFake(address,options);
+      const shopIds=options.headers?.Authorization===tokenB?idsB:idsA;
+      switch(url.pathname.split('/').at(-1)){
+        case 'queryUserAuthShops':return success(shopIds.map(shopId=>({shopId,shopName:'店'+shopId,shopType:'TouTiaoFXG',enabled:true})));
+        case 'selectStoresInfo':return success(shopIds.map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
+        case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
+          {id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
+        case 'upsertPlatformData':saved.set(JSON.stringify([body.itemSpuId,body.itemCoId]),{...body,id:'321'});return success({});
+        case 'singleShelvesDouDian':{
+          const shop=String(body.shopReleaseInfo.shopId),source=saved.get(JSON.stringify([String(body.shopReleaseInfo.itemSpuId),String(body.coId)]));
+          assert.equal(source.shopId,shop);assert.equal(source.itemName,body.upsertDouYinData.itemName);
+          if(shop===idsA[0]){firstStarted();await firstHold;}
+          if(shop===idsA[2]){stoppedStarted();await stoppedHold;}
+          if(shop===idsA[4])return dataResponse({success:false,code:'TEST_SHOP_ERROR',message:'该店模拟失败'});
+          const id='progress-'+(++counter);progress.set(id,shop);return success({progressId:id});
+        }
+        case 'queryShelvesProgres':return success({progressInfo:[{isEnd:true,
+          successInfo:{productId:'posted-'+progress.get(url.searchParams.get('progresId'))}}]});
+        default:return baseFake(address,options);
+      }
+    };
+    process.env.NODE_OPTIONS=(beforeOptions?beforeOptions+' ':'')+'--require='+path.resolve('tests/fixtures/production-worker-cloud-mock.cjs');
+    process.env.JST_TEST_GROUP=group;process.env.JST_TEST_VERSION='a'.repeat(64);
+    const coordinator=new PublishingCoordinator();
+    const makeWorkspace=store=>createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
+      publishCoordinator:coordinator,templatePath:template,buildPayload,carrierPending:()=>false,publisherScript:script,
+      engineDirectory:path.resolve('runtime'),carrierPreparationEnabled:true,vendorPacerFactory:()=>createVendorPacer({minGap:0}),
+      remoteAgentOptions:{isReady:async()=>true,intervalMs:500,catalogMs:Number.MAX_SAFE_INTEGER}});
+    a=makeWorkspace(stateA);b=makeWorkspace(stateB);
+    const senderA={isDestroyed:()=>false,send:(name,value)=>eventsA.push({name,value})};
+    const senderB={isDestroyed:()=>false,send:(name,value)=>eventsB.push({name,value})};
+    a.startRemote(senderA);b.startRemote(senderB);
+    const target=shopId=>({shopId,shopName:'店'+shopId,groupId:group,freightId:'77',count:'1',saleType:String(Number(shopId)%3)});
+    const batch1=await a.handlers.get('store-start')({targets:idsA.slice(0,20).map(target)},{sender:senderA});
+    const batchB=await b.handlers.get('store-start')({targets:idsB.map(target)},{sender:senderB});
+    const bounded=(promise,message)=>Promise.race([promise,new Promise((_,reject)=>{
+      const timer=setTimeout(()=>reject(new Error(message)),120000);timer.unref();})]);
+    await bounded(firstReached,'第一家店未提交');
+    const batch2=await a.handlers.get('store-start')({targets:idsA.slice(20).map(target)},{sender:senderA});
+    assert.equal(batch1.tasks.length,20);assert.equal(batch2.tasks.length,30);assert.equal(batchB.tasks.length,3);
+    await bounded(stoppedReached,'待停止店铺未提交');
+    const stopId=batch1.tasks.find(row=>row.shopId===idsA[2]).id;
+    await a.handlers.get('store-stop')({taskId:stopId},{sender:senderA});
+    const waitCount=async(events,count)=>{const end=Date.now()+120000;while(Date.now()<end){
+      if(events.filter(event=>event.name==='publisher:store-finished').length>=count)return;await delay(50);}
+      throw new Error('店铺结果不足：'+JSON.stringify(events.filter(event=>event.name==='publisher:store-finished').slice(-4)));};
+    await Promise.all([waitCount(eventsA,49),waitCount(eventsB,3)]);
+    assert.ok(!eventsA.some(event=>event.name==='publisher:store-finished'&&event.value.shopId===idsA[0]));
+    const stopped=eventsA.find(event=>event.name==='publisher:store-finished'&&event.value.taskId===stopId);
+    assert.equal(stopped.value.tasks[0].status,'uncertain');
+    assert.equal(eventsA.find(event=>event.name==='publisher:store-finished'&&event.value.shopId===idsA[4]).value.tasks[0].status,'failed');
+    for(const event of eventsB.filter(event=>event.name==='publisher:store-finished')){
+      assert.ok(idsB.includes(event.value.shopId));assert.equal(event.value.tasks[0].status,'success');
+      assert.equal(event.value.tasks[0].shopId,event.value.shopId);
+    }
+    releaseFirst();await waitCount(eventsA,50);
+    const all=eventsA.filter(event=>event.name==='publisher:store-finished');
+    assert.equal(new Set(all.map(event=>event.value.taskId)).size,50);
+    for(const event of all)assert.equal(event.value.tasks[0].shopId,event.value.shopId);
+    const deadline=Date.now()+5000;while(Date.now()<deadline&&feedback.filter(row=>row.stage==='publish').length<53)await delay(50);
+    const published=feedback.filter(row=>row.stage==='publish');
+    assert.equal(published.length,53);assert.equal(new Set(published.map(row=>row.shopId)).size,53);
+    assert.ok(published.some(row=>row.shopId===idsA[2]&&row.status==='unknown'));
+  }finally{
+    releaseFirst?.();releaseStopped?.();if(a){await a.stop();a.closeRemote();}if(b){await b.stop();b.closeRemote();}
+    globalThis.fetch=originalFetch;bit.close();
     if(beforeOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=beforeOptions;
     if(beforeGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=beforeGroup;
     if(beforeVersion===undefined)delete process.env.JST_TEST_VERSION;else process.env.JST_TEST_VERSION=beforeVersion;

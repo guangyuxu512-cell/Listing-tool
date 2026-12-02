@@ -40,6 +40,10 @@ class Store:
                   update_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                   UNIQUE(worker_id,request_id));
                 CREATE TABLE IF NOT EXISTS service_meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS task_batches(
+                  worker_id TEXT NOT NULL REFERENCES workers(id), request_id TEXT NOT NULL,
+                  payload_hash TEXT NOT NULL, task_ids TEXT NOT NULL, created_at INTEGER NOT NULL,
+                  PRIMARY KEY(worker_id,request_id));
                 CREATE TABLE IF NOT EXISTS listing_outcomes(
                   shop_id TEXT NOT NULL, product_id TEXT NOT NULL, state TEXT NOT NULL,
                   task_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
@@ -163,6 +167,8 @@ class Store:
         request_id,payload=validate_job(body); serial=encoded(payload); fingerprint=digest(serial); now=int(self.now())
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE'); self._expire(db,now)
+            if db.execute('SELECT 1 FROM task_batches WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone():
+                raise ApiError(409,'requestId 已用于批量任务')
             row=db.execute('SELECT * FROM tasks WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone()
             if row:
                 if row['payload_hash']!=fingerprint: raise ApiError(409,'requestId 已用于不同任务')
@@ -172,6 +178,34 @@ class Store:
                        (task_id,worker['id'],request_id,fingerprint,serial,now,now))
             row=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
         return self.task_view(row),True
+
+    def submit_batch(self,worker,body):
+        request_id,payload=validate_job(body); fingerprint=digest(encoded(payload)); now=int(self.now())
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE');self._expire(db,now)
+            if db.execute('SELECT 1 FROM tasks WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone():
+                raise ApiError(409,'requestId 已用于单个任务')
+            existing=db.execute('SELECT * FROM task_batches WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone()
+            if existing:
+                if existing['payload_hash']!=fingerprint:raise ApiError(409,'requestId 已用于不同批量任务')
+                rows=[db.execute('SELECT * FROM tasks WHERE id=? AND worker_id=?',(task_id,worker['id'])).fetchone()
+                      for task_id in json.loads(existing['task_ids'])]
+                if any(row is None for row in rows):raise ApiError(500,'批量任务记录不完整')
+                return {'tasks':[self.task_view(row) for row in rows]},False
+            rows=[];task_ids=[]
+            for target in payload['targets']:
+                group=target['groupId'];candidates=payload['candidates']
+                child={'saleType':payload['saleType'],'targets':[target],'allowRepeat':payload['allowRepeat'],
+                       'candidates':{group:candidates[group]} if group in candidates else {}}
+                serial=encoded(child);child_request='batch.'+digest(request_id+'\0'+target['shopId']);task_id=uuid.uuid4().hex
+                if db.execute('SELECT 1 FROM tasks WHERE worker_id=? AND request_id=?',(worker['id'],child_request)).fetchone():
+                    raise ApiError(409,'批量任务编号已存在')
+                db.execute("INSERT INTO tasks(id,worker_id,request_id,payload_hash,payload,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
+                           (task_id,worker['id'],child_request,digest(serial),serial,now,now))
+                rows.append(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone());task_ids.append(task_id)
+            db.execute('INSERT INTO task_batches(worker_id,request_id,payload_hash,task_ids,created_at) VALUES (?,?,?,?,?)',
+                       (worker['id'],request_id,fingerprint,encoded(task_ids),now))
+        return {'tasks':[self.task_view(row) for row in rows]},True
 
     def get_task(self,worker_id,task_id):
         if not HEX_ID.fullmatch(task_id): raise ApiError(404,'任务不存在')

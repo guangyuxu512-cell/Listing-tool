@@ -1,7 +1,8 @@
-import {app, BrowserWindow, ipcMain, safeStorage, dialog, shell} from 'electron';
+import {app, BrowserWindow, WebContentsView, ipcMain, safeStorage, dialog, shell, Menu} from 'electron';
 import path from 'node:path';
 import {StateStore} from './state.js';
 import {createWorkspace, safeMessage} from './workspace.js';
+import {WorkspaceTabs} from './workspace-tabs.js';
 import {PublishingCoordinator} from './coordinator.js';
 import {accountJournal, carrierPendingElsewhere} from './account-journal.js';
 import {identity} from './live-fetch.js';
@@ -9,134 +10,154 @@ import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {startupWindows} from './resume-windows.js';
+import designTokens from '../ui/theme-tokens.cjs';
 
 app.setName('jushuitan-douyin-publisher');
-if (!app.requestSingleInstanceLock()) app.exit(0);
+// Smoke tests use a separate temporary profile; released builds keep the
+// existing userData path and never inherit test accounts or settings.
+if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
+  app.setPath('userData',path.resolve(process.env.JST_TEST_USER_DATA));
+if(!app.requestSingleInstanceLock())app.exit(0);
 
-const workspaces = new Map();
-const profileWindows = new Map();
-const profileClaims = new Set();
-const publishCoordinator = new PublishingCoordinator();
-let rootWindow = null;
-let rootStore, dataRoot, legacyOwner;
-let ipcRegistered = false;
-
-const engineDirectory = path.join(__dirname, 'engine');
-const templatePath = path.join(engineDirectory, 'shelves_target.json');
-const buildPayload = async input => applySaleType(
-  await runEngine(path.join(engineDirectory, 'publisher-engine.exe'), input), input.saleType
-);
-const profileKey = id => String(id || '').toLowerCase();
-
-function showWindow(win) {
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
-}
-
-app.on('second-instance', () => {
-  if (rootWindow) showWindow(rootWindow);
-  else if (rootStore) createWindow(rootStore);
+const workspaces=new Map(),profileClaims=new Set(),publishCoordinator=new PublishingCoordinator();
+const tabs=new WorkspaceTabs(snapshot=>{
+  for(const {view} of tabs.items.values())if(!view.webContents.isDestroyed())view.webContents.send('publisher:tabs',snapshot);
 });
+let rootWindow=null,rootStore,dataRoot,legacyOwner,ipcRegistered=false;
+const engineDirectory=path.join(__dirname,'engine');
+const templatePath=path.join(engineDirectory,'shelves_target.json');
+const profileKey=id=>String(id||'').toLowerCase();
+const buildPayload=async input=>applySaleType(
+  await runEngine(path.join(engineDirectory,'publisher-engine.exe'),input),input.saleType);
 
-async function openProfile(profile, connections, {background=false}={}) {
-  const key = profileKey(profile.id);
-  const primary = profileKey((await rootStore.read()).vendor.profileId);
-  const existing = profileWindows.get(key);
-  if (existing) { if(!background)showWindow(existing); return; }
-  if (profileClaims.has(key)) throw new Error('该比特窗口正在读取登录');
-  if (primary === key) {
-    if (rootWindow) {if(!background)showWindow(rootWindow);}
-    else createWindow(rootStore);
-    return;
-  }
-  const store = new StateStore(path.join(dataRoot, 'browser-profiles', key), safeStorage, {
-    bit:connections.bit, cloud:connections.cloud
-  });
-  createWindow(store, profile, {background});
+function showWindow(){
+  if(!rootWindow)return;
+  if(rootWindow.isMinimized())rootWindow.restore();
+  rootWindow.show();rootWindow.focus();
+}
+function sizeViews(){
+  if(!rootWindow||rootWindow.isDestroyed())return;
+  const {width,height}=rootWindow.getContentBounds();
+  for(const {view} of tabs.items.values())view.setBounds({x:0,y:0,width,height});
+}
+function selectTab(id){
+  const selected=tabs.items.get(id);if(!selected)throw new Error('工作区不存在');
+  for(const item of tabs.items.values())rootWindow.contentView.removeChildView(item.view);
+  rootWindow.contentView.addChildView(selected.view);sizeViews();tabs.select(id);
+  selected.view.webContents.focus();return true;
 }
 
-async function claimProfile(id, win) {
-  const key = profileKey(id);
-  const primary = profileKey((await rootStore.read()).vendor.profileId);
-  const owner = profileWindows.get(key) || (primary === key ? rootWindow : null);
-  if ((owner && owner !== win) || profileClaims.has(key)) throw new Error('这个比特配置已在另一个上架窗口使用');
-  profileClaims.add(key);
-  return () => profileClaims.delete(key);
+async function openProfile(profile,connections,{background=false}={}){
+  const key=profileKey(profile.id),existing=tabs.forProfile(key);
+  if(existing){if(!background){selectTab(existing.id);showWindow();}return;}
+  if(profileClaims.has(key))throw new Error('该比特窗口正在读取登录');
+  const primary=profileKey((await rootStore.read()).vendor.profileId);
+  if(primary===key){if(!background){selectTab('primary');showWindow();}return;}
+  const store=new StateStore(path.join(dataRoot,'browser-profiles',key),safeStorage,
+    {bit:connections.bit,cloud:connections.cloud});
+  createWorkspaceView(store,profile,{background});
+}
+async function claimProfile(id,tabId){
+  const key=profileKey(id),owner=tabs.forProfile(key);
+  if((owner&&owner.id!==tabId)||profileClaims.has(key))throw new Error('这个比特配置已在另一个标签使用');
+  profileClaims.add(key);return ()=>profileClaims.delete(key);
 }
 
-function createWindow(store, boundProfile = null, {background=false}={}) {
-  const win = new BrowserWindow({
-    show:!background && process.env.JST_PUBLISHER_TEST !== '1', width:1160, height:800, minWidth:900, minHeight:640, backgroundColor:'#f3f6fb',
-    title:'聚水潭抖音上架' + (boundProfile ? ' · ' + boundProfile.name : ''),
-    webPreferences:{preload:path.join(__dirname, 'preload.cjs'), contextIsolation:true, nodeIntegration:false, sandbox:true}
+function registerIpc(workspace){
+  if(ipcRegistered)return;
+  for(const name of workspace.handlers.keys())ipcMain.handle('publisher:'+name,async(event,input)=>{
+    try{
+      const item=tabs.forSender(event.sender.id),handle=workspaces.get(event.sender.id)?.handlers.get(name);
+      if(!item||!handle)throw new Error('工作区已关闭');
+      const result=await handle(input||{},event);
+      if(name==='vendor-connect'){
+        const state=await item.store.read();tabs.bind(item.id,state.vendor.profileId,state.vendor.profileName);
+      }
+      return {ok:true,data:result};
+    }catch(error){return {ok:false,error:safeMessage(error)};}
   });
-  if (boundProfile) profileWindows.set(profileKey(boundProfile.id), win);
-  else rootWindow = win;
-  const senderId = win.webContents.id;
-  const workspace = createWorkspace({
-    store, notificationStore:rootStore, boundProfile, openProfile, openExternal:url=>shell.openExternal(url), claimProfile:id => claimProfile(id, win),
-    directoryFor:key => accountJournal(dataRoot, key, legacyOwner), publishCoordinator, templatePath, buildPayload,
-    carrierPending:(accountKey,key) => carrierPendingElsewhere(dataRoot, accountKey, key, legacyOwner),
+  const local=(name,handler)=>ipcMain.handle('publisher:'+name,async(event,input)=>{
+    try{
+      const item=tabs.forSender(event.sender.id);if(!item)throw new Error('工作区已关闭');
+      return {ok:true,data:await handler(item,input||{})};
+    }catch(error){return {ok:false,error:safeMessage(error)};}
+  });
+  local('tab-list',()=>{
+    const snapshot=tabs.snapshot();
+    return process.env.JST_PUBLISHER_TEST==='1'?{...snapshot,windowCount:BrowserWindow.getAllWindows().length}:snapshot;
+  });
+  local('tab-switch',(_item,input)=>selectTab(String(input.id||'')));
+  local('tab-meta',(item,input)=>{tabs.update(item.id,input);return true;});
+  local('window-control',(_item,input)=>{
+    if(input.action==='minimize')rootWindow.minimize();
+    else if(input.action==='maximize')rootWindow.isMaximized()?rootWindow.unmaximize():rootWindow.maximize();
+    else if(input.action==='close')rootWindow.close();
+    else throw new Error('窗口操作无效');
+    return true;
+  });
+  ipcRegistered=true;
+}
+
+function createWorkspaceView(store,boundProfile=null,{background=false}={}){
+  const id=boundProfile?profileKey(boundProfile.id):'primary';
+  const view=new WebContentsView({webPreferences:{preload:path.join(__dirname,'preload.cjs'),
+    contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
+    openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
+    directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,buildPayload,
+    carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
     carrierPreparationEnabled:true,
-    publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory
-  });
-  workspaces.set(senderId, workspace);
-
-  if (!ipcRegistered) {
-    for (const name of workspace.handlers.keys()) ipcMain.handle('publisher:' + name, async (event, input) => {
-      try {
-        const handle = workspaces.get(event.sender.id)?.handlers.get(name);
-        if (!handle) throw new Error('上架窗口已关闭');
-        return {ok:true, data:await handle(input || {}, event)};
-      } catch (error) { return {ok:false, error:safeMessage(error)}; }
-    });
-    ipcRegistered = true;
-  }
-  win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
-  win.webContents.on('will-navigate', event => event.preventDefault());
-  win.on('page-title-updated', event => {
-    event.preventDefault();
-  });
-  let confirmingClose = false;
-  win.on('close', event => {
-    if (!workspace.busy) return;
-    event.preventDefault();
-    if (confirmingClose) return;
-    confirmingClose = true;
-    dialog.showMessageBox(win, {type:'info', buttons:['继续运行','停止任务'], defaultId:0, cancelId:0,
-      message:'此窗口任务正在运行，停止后可关闭窗口。'}
-    ).then(result => {
-      if (result.response === 1) workspace.stop();
-    }).catch(() => {}).finally(() => { confirmingClose = false; });
-  });
-  win.on('closed', () => {
-    workspace.closeRemote();
-    workspaces.delete(senderId);
-    if (boundProfile) profileWindows.delete(profileKey(boundProfile.id));
-    else if (rootWindow === win) rootWindow = null;
-  });
-  win.webContents.once('did-finish-load',()=>workspace.startRemote(win.webContents));
-  win.loadFile(path.join(__dirname, 'ui', 'index.html')).catch(error => {
-    console.error(safeMessage(error));
-    if (!win.isDestroyed()) win.destroy();
-  });
-  return win;
+    publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
+  workspaces.set(view.webContents.id,workspace);
+  tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,
+    title:boundProfile?.name||store.data.vendor.profileName||'聚水潭账号'});
+  registerIpc(workspace);
+  view.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  view.webContents.on('will-navigate',event=>event.preventDefault());
+  view.webContents.once('did-finish-load',()=>{workspace.startRemote(view.webContents);tabs.notify();});
+  view.webContents.loadFile(path.join(__dirname,'ui','index.html')).catch(error=>console.error(safeMessage(error)));
+  if(!background)selectTab(id);else sizeViews();
 }
 
-app.whenReady().then(async () => {
-  dataRoot = app.getPath('userData');
-  rootStore = new StateStore(dataRoot, safeStorage);
-  const old = await rootStore.read();
-  try {
-    legacyOwner = identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;
-  } catch { legacyOwner = ''; }
-  createWindow(rootStore);
+function createWindow(){
+  const win=new BrowserWindow({show:process.env.JST_PUBLISHER_TEST!=='1',width:1280,height:820,minWidth:960,minHeight:640,
+    frame:false,backgroundColor:designTokens.colors.canvas,title:'聚水潭抖音上架',
+    webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  rootWindow=win;win.on('resize',sizeViews);
+  let closing=false,confirmed=false;
+  win.on('close',event=>{
+    const active=[...tabs.items.values()].filter(item=>item.workspace.busy);
+    if(confirmed||!active.length)return;
+    event.preventDefault();if(closing)return;closing=true;
+    dialog.showMessageBox(win,{type:'info',buttons:['继续运行','停止并关闭'],defaultId:0,cancelId:0,
+      message:'仍有店铺任务运行，停止任务后可关闭软件。'}).then(async result=>{
+      if(result.response!==1)return;
+      // Another profile may have started while the confirmation was open.
+      await Promise.all([...tabs.items.values()].map(item=>item.workspace.stop()));
+      while([...tabs.items.values()].some(item=>item.workspace.busy))await new Promise(resolve=>setTimeout(resolve,250));
+      confirmed=true;win.close();
+    }).catch(error=>console.error(safeMessage(error))).finally(()=>{closing=false;});
+  });
+  win.on('closed',()=>{
+    for(const item of tabs.items.values()){
+      item.workspace.closeRemote();workspaces.delete(item.view.webContents.id);
+      if(!item.view.webContents.isDestroyed())item.view.webContents.close();
+    }
+    tabs.items.clear();tabs.activeId='';rootWindow=null;
+  });
+  createWorkspaceView(rootStore);
+}
+
+app.on('second-instance',()=>{if(rootWindow)showWindow();else if(rootStore)createWindow();});
+app.whenReady().then(async()=>{
+  Menu.setApplicationMenu(null);
+  dataRoot=app.getPath('userData');rootStore=new StateStore(dataRoot,safeStorage);
+  const old=await rootStore.read();
+  try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}
+  createWindow();
   for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
     try{await openProfile(profile,old,{background});}catch(error){console.error(safeMessage(error));}
   }
-}).catch(error => {console.error(safeMessage(error));app.exit(1);});
-
-app.on('window-all-closed', () => app.quit());
-
+}).catch(error=>{console.error(safeMessage(error));app.exit(1);});
+app.on('window-all-closed',()=>app.quit());

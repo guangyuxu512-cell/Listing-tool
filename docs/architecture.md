@@ -12,12 +12,13 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 
 | 层次 | 模块 | 职责与边界 |
 | --- | --- | --- |
-| 界面及入口 | `ui/`、`src/preload.cjs`、`src/main.js` | 展示配置、选择和进度；只通过明确的工作区接口调用业务。 |
+| 界面及入口 | `ui/`、`src/preload.cjs`、`src/main.js`、`src/workspace-tabs.js` | 一个桌面窗口内按比特配置展示标签；每个标签仍绑定独立工作区。界面组件和主题配置集中维护，只通过明确的工作区接口调用业务。 |
 | 工作区 | `src/workspace.js` | 绑定比特窗口，协调连接、检查和任务生命周期；不自行实现 SKU 转换或提交数据校验。 |
+| 单店任务 | `src/local-store-tasks.js`、`src/remote-task-view.js` | 桌面批量启动按店创建独立任务和记录；远程任务状态映射到相应店铺。单店停止不停止其他任务；已发送但未确认的结果只核对、不重发。 |
 | 选品 | `src/listing-selection.js`、`src/sampling.js`、`src/pending.js` | 验证店铺及分组，排除已成功和待确认商品，按店铺抽样。 |
 | 检查 | `src/listing-inspector.js`、`src/listing-checks.js`、`src/preflight.js`、`src/check-cache.js`、`src/shared-product-checks.js` | 商品资料版本不变时跨店及跨电脑复用已通过的记录；复用时仍以目标店铺和类目重新核对平台规则及属性，短时缓存规则数据。类目属性缺项不能作为永久不变的商品缺项缓存。 |
 | 类目和规格规则 | `src/spec-rule.js`、`src/category-attributes.js`、`src/platform-rules.js` | 根据当前类目规则转换明确的规格名称、标准值与度量单位；仅在可保留全部 SKU 且平台支持备注时迁移固定描述。属性及特殊履约要求各自检查；不确定的信息反馈缺项，不改商品库资料。 |
-| 商品库批量预读 | `src/product-batch-cache.js`、`src/product-snapshot.js` | 选品完成后后台读取本次选中的商品；同一账号的店铺共享商品快照，读取并发受控。使用前复核商品版本，变更则重新读取；每店结束或停止后释放其引用。 |
+| 商品库批量预读 | `src/selection-cache.js`、`src/product-batch-cache.js`、`src/product-snapshot.js` | 同账号短时复用分组列表；选品完成后只读取本次选中的商品，同账号的店铺共享商品快照。使用前复核商品版本，变更则重新读取；每店结束或停止后释放其引用。 |
 | 平台与商品库 | `src/vendor-api.js`、`src/vendor-transport.js`、`src/vendor.js`、`src/cloud.js`、`src/shops.js` | 封装服务请求、会话和响应；聚水潭限速、验证通过已有传输层处理。 |
 | 资料准备 | `src/carrier-catalog.js`、`src/carrier-preparation.js`、`src/carrier-selection.js` | 分账号后台收集、缓存和抽取资料标识；写入前重新确认资料和店铺。缓存不包含 Cookie、Token、商品图片或完整商品包。 |
 | 原货源资料 | `src/source-data.js`、`src/listing-source.js` | 按资料编码查找原货源，原货源接口及详情提供可核实的属性；已复用的上架承载资料只用作提交结构，不能视作原商品属性。旧版检查结果仍可在商品版本不变时复用，旧来源属性会重新读取。 |
@@ -29,7 +30,7 @@ AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话�
 | 数据转换与校验 | `engine/`、`src/product-media.js`、`src/product-images.js`、`src/listing-payload.js` | 在内存或独立转换进程中准备资料，提交前核对店铺、运费、SKU、图片和上架方式；不回写商品包。 |
 | SKU 商家编码 | `src/sku-codes.js` | 保留原有编码；空编码根据商品 ID 和规格 ID 生成稳定值，避免不同商品重复使用序号式临时编码。 |
 | 反馈 | `src/listing-feedback.js`、`src/feedback-delivery.js`、`src/platform-history.js` | 生成、持久化和发送商品库反馈；网络失败时只重发反馈，不重复上架。 |
-| 远程任务 | `remote-control/relay_contract.py`、`remote-control/relay_store.py`、`remote-control/relay_http.py`、`src/remote-agent.js`、`src/store-remote-agent.js`、`src/workspace-remote.js`、`src/workspace-remote-jobs.js` | 服务端分别负责请求校验、任务存储及 HTTP 路由；客户端分别负责领取回传和独立任务的追加恢复，复用桌面端检查和提交逻辑。 |
+| 远程任务 | `remote-control/relay_contract.py`、`remote-control/relay_store.py`、`remote-control/relay_http.py`、`src/remote-agent.js`、`src/store-remote-agent.js`、`src/workspace-remote.js`、`src/workspace-remote-jobs.js` | 服务端分别负责请求校验、任务存储及 HTTP 路由；批量入口以事务创建每店独立任务，客户端复用桌面端检查和提交逻辑。旧接口的多店单任务仍按整批停止处理。 |
 
 ## 维护约束
 
