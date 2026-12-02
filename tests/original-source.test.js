@@ -13,6 +13,7 @@ const snapshot={specGroups:[{name:'颜色',values:[{id:'c',name:'黑色'},{id:'e
     {specIds:['extra','a'],merchantCode:'',enabled:true}]};
 const source={original:{categoryIds:['10','20'],skuSpecs:[{code:'sku-a',spec:'XS码建议38-39脚'},
   {code:'sku-b',spec:'S码建议40-41脚'}],afterSaleService:{three_guarantees:{service_type:'1',duration:'90'}},
+  sizeTemplateImage:'https://images.sursung.com/original-size.jpg',
   sizeTemplateData:{specList:[{labelName:'尺码',dataLabelName:'尺码',headColumn:true,required:true},
     {labelName:'脚长(cm)',dataLabelName:'脚长(cm)',checked:true,required:true}],detailList:[
       {'尺码':'XS码建议38-39脚','脚长(cm)':'25.8'},{'尺码':'S码建议40-41脚','脚长(cm)':'26.8'}]}}};
@@ -26,6 +27,7 @@ test('原商品尺码表按真实 SKU 编码转换名称，脚长保留原始值
   const result=await resolveSizeTemplate({rule,snapshot:complete,detail:{},category,mode:'ITEM',loadOriginal:async()=>source,
     loadShopTemplates:async()=>{shopRead++;return {};}});
   assert.equal(result.type,'ITEM');assert.equal(result.fromOriginal,true);assert.equal(shopRead,0);
+  assert.equal(result.image,'https://images.sursung.com/original-size.jpg');
   assert.deepEqual(result.data.detailList,[{'尺码':'38-39','脚长(cm)':'25.8'},{'尺码':'40-41','脚长(cm)':'26.8'}]);
   assert.equal(JSON.stringify({source,snapshot:complete}),before);
 });

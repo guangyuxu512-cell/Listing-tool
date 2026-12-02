@@ -54,13 +54,14 @@ test('尺码与售后只取原货源，SKU 编码对应原商品详情',async()=
   let platformCalls=0;
   const chart={specList:[{labelName:'尺码',headColumn:true}],detailList:[{'尺码':'S'}]};
   const vendor={findSource:async()=>({spu:'s',co:'c'}),
-    supplier:async()=>({categoryData:['11'],sizeTemplateData:chart,
+    supplier:async()=>({categoryData:['11'],sizeTemplateData:chart,sizeTemplateImage:'https://images.sursung.com/original.jpg',
       afterSaleService:{three_guarantees:{service_type:'1',duration:'90'}}}),
     detail:async()=>({itemSkuList:[{itemCode:'source-code',spec:'S'}]}),
     platform:async()=>{platformCalls++;return {sizeTemplateData:{otherProduct:true}};}};
   const result=await sourcePlatformData(vendor,'原资料编码');
   assert.equal(platformCalls,0);assert.deepEqual(result.original.categoryIds,['11']);
   assert.deepEqual(result.original.sizeTemplateData,chart);
+  assert.equal(result.original.sizeTemplateImage,'https://images.sursung.com/original.jpg');
   assert.deepEqual(result.original.skuSpecs,[{code:'source-code',spec:'S'}]);
   assert.equal(result.original.afterSaleService.three_guarantees.duration,'90');
 });

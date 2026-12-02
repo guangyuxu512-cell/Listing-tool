@@ -83,6 +83,7 @@ export async function sourcePlatformData(vendor,code,cache=new Map()){
         attributes:merged.targetAttributes,categoryIds:records.map(platformCategoryIds).find(ids=>ids.length)||[],
         original:original&&typeof original==='object'?{
           categoryIds:platformCategoryIds(original),sizeTemplateData:original.sizeTemplateData||null,
+          sizeTemplateImage:text(original.sizeTemplateImage),
           afterSaleService:original.afterSaleService||null,
           skuSpecs:(Array.isArray(sourceDetail?.itemSkuList)?sourceDetail.itemSkuList:[])
             .map(sku=>({code:text(sku?.itemCode),spec:text(sku?.spec)}))

@@ -100,6 +100,6 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   }
   applySizeTemplate(payload,sizeTemplate);
   validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
-    saleType,threeFourImages,afterSale:afterSale.value});
+    saleType,threeFourImages,afterSale:afterSale.value,sizeTemplate});
   return {sourceBase,payload,category,brand};
 }
