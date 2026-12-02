@@ -1,3 +1,5 @@
+import {BatchCache} from './batch-cache.js';
+
 const productIssueCodes=new Set(['product_data','images','sku']);
 function shareable(value){
   if(!value?.version || !Array.isArray(value.issues))return false;
@@ -9,7 +11,7 @@ function shareable(value){
 // One account worker may process the same product for many shops at once.
 // Share product results while keeping shop failures and submissions separate.
 export class SharedProductChecks {
-  constructor({limit=2048}={}) {this.limit=limit;this.items=new Map();}
+  constructor({limit=2048}={}) {this.limit=limit;this.items=new Map();this.originalSourceCache=new BatchCache({limit});}
 
   async run(key,shopId,check){
     const previous=this.items.get(key);

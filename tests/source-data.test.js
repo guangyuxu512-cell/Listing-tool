@@ -50,6 +50,22 @@ test('同一承载资料已被改写时，只读取原货源而不混入另一�
     {id:'0',name:'品牌',values:['原商品品牌']}]);
 });
 
+test('尺码与售后只取原货源，SKU 编码对应原商品详情',async()=>{
+  let platformCalls=0;
+  const chart={specList:[{labelName:'尺码',headColumn:true}],detailList:[{'尺码':'S'}]};
+  const vendor={findSource:async()=>({spu:'s',co:'c'}),
+    supplier:async()=>({categoryData:['11'],sizeTemplateData:chart,sizeTemplateImage:'https://images.sursung.com/original.jpg',
+      afterSaleService:{three_guarantees:{service_type:'1',duration:'90'}}}),
+    detail:async()=>({itemSkuList:[{itemCode:'source-code',spec:'S'}]}),
+    platform:async()=>{platformCalls++;return {sizeTemplateData:{otherProduct:true}};}};
+  const result=await sourcePlatformData(vendor,'原资料编码');
+  assert.equal(platformCalls,0);assert.deepEqual(result.original.categoryIds,['11']);
+  assert.deepEqual(result.original.sizeTemplateData,chart);
+  assert.equal(result.original.sizeTemplateImage,'https://images.sursung.com/original.jpg');
+  assert.deepEqual(result.original.skuSpecs,[{code:'source-code',spec:'S'}]);
+  assert.equal(result.original.afterSaleService.three_guarantees.duration,'90');
+});
+
 test('原商品详情有品牌但平台资料缺失时，使用详情中的真实品牌',async()=>{
   const vendor={findSource:async()=>({spu:'s',co:'c'}),supplier:async()=>({categoryData:['1']}),
     platform:async()=>null,detail:async()=>({brandName:'无品牌',categoryId:'另一个平台的类目'})};

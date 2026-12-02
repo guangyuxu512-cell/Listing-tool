@@ -1,5 +1,12 @@
+import {originalSizeChart} from './original-source.js';
+import {isVendorFatal} from './vendor-fatal.js';
+
 const text=value=>String(value??'').trim();
 const clean=value=>text(value).replace(/\s+/g,'');
+function realImage(value){
+  try{const url=new URL(text(value));return url.protocol==='https:'&&!url.username&&!url.password?url.href:'';}
+  catch{return '';}
+}
 
 function requiredSizes(snapshot){
   const groups=snapshot?.specGroups||[];
@@ -49,16 +56,28 @@ export function chooseSizeTemplate(rule,response,snapshot){
 
 // ITEM requires the actual product's measurements, not the reused carrier's
 // table. If no product table exists, retain the existing verified shop matching.
-export async function resolveSizeTemplate({rule,snapshot,detail,mode='',loadShopTemplates}){
+export async function resolveSizeTemplate({rule,snapshot,detail,mode='',category,loadOriginal,loadShopTemplates}){
   if(!rule?.componentTemplateRule?.sizeTemplateIsShow||!rule.componentTemplateRule.sizeTemplateRequired)return null;
   if(mode&&mode!=='ITEM'&&mode!=='SHOP')throw new Error('聚水潭尺码表类型无法识别');
   let table=detail?.sizeTemplateData??snapshot?.sizeTemplateData;
   if(typeof table==='string')try{table=JSON.parse(table);}catch{throw new Error('商品尺码表格式无效');}
   if(mode==='ITEM'&&table&&Object.keys(table).length){
     if(!matchesForm(table,requiredSizes(snapshot)))throw new Error('商品尺码表与实际 SKU 尺码不匹配');
-    return {type:'ITEM',data:structuredClone(table)};
+    return {type:'ITEM',data:structuredClone(table),image:realImage(detail?.sizeTemplateImage??snapshot?.sizeTemplateImage)};
   }
-  const shop=chooseSizeTemplate(rule,await loadShopTemplates(),snapshot);
+  let originalReason='';
+  if(mode==='ITEM'&&typeof loadOriginal==='function'){
+    const source=await loadOriginal(),original=originalSizeChart(source,snapshot,category,rule);
+    if(original.chart)return {type:'ITEM',data:original.chart,image:realImage(source?.original?.sizeTemplateImage),fromOriginal:true};
+    originalReason=original.reason;
+  }
+  let shop;
+  try{shop=chooseSizeTemplate(rule,await loadShopTemplates(),snapshot);}
+  catch(error){
+    if(isVendorFatal(error))throw error;
+    if(originalReason)throw new Error(originalReason+'；'+String(error.message||'店铺尺码表不可用'));
+    throw error;
+  }
   return {...shop,type:'SHOP',fallbackFromItem:mode==='ITEM'};
 }
 
@@ -67,6 +86,10 @@ export function applySizeTemplate(payload,template){
   if(!item || !payload?.upsertDouYinData)throw new Error('尺码模板上架数据无效');
   // Avoid retaining the previous product's size table through sourceBase.
   payload.upsertDouYinData.sizeTemplateData={};
+  const image=template?.type==='ITEM'?realImage(template.image):'';
+  payload.upsertDouYinData.sizeTemplateImage=image;
+  if(payload.product&&typeof payload.product==='object')payload.product.sizeTemplateImage=image;
+  if(Object.hasOwn(payload,'sizeTemplateImage'))payload.sizeTemplateImage=image;
   delete item.sizeInfoTemplateId;
   delete item.sizeTemplateType;
   delete item.sizeTemplateData;

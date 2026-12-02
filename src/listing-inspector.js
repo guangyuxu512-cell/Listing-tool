@@ -24,7 +24,9 @@ export class ListingInspector {
     Object.assign(this,{cloud,auth,vendor,fetcher,cancelled,onCheck,inspect,history,formatError,sharedChecks,productSnapshot,signal});
     this.currentRuleCache=new BatchCache();
     this.categoryCache=new Map();this.propertyCache=new Map();this.ruleCache=this.currentRuleCache;
-    this.sizeTemplateCache=this.currentRuleCache;this.sourceCache=new Map();this.detailCache=new Map();this.editCache=new Map();
+    this.sizeTemplateCache=this.currentRuleCache;
+    this.sourceCache={get:(parts,load)=>this.sharedChecks.originalSourceCache.get([String(this.auth.accountKey||''),...parts],load)};
+    this.detailCache=new Map();this.editCache=new Map();
     this.historyCache=new Map();this.forceFresh=new Set();
     const read=async(id,field)=>{
       const cached=this.forceFresh.has(id)?null:await productSnapshot?.(id);
@@ -110,13 +112,16 @@ export class ListingInspector {
           shopId:target.shop.id,shopName:target.shop.name,categoryId:leaf,productId,snapshot,
           getRule:()=>this.vendor.productRule(target.shop.id,leaf)});
         const rule=checked.rule;
+        const loadOriginal=()=>detail?.product?.source_platform==='jushuitan'&&detail.product.source_product_id?
+          sourcePlatformData(this.vendor,detail.product.source_product_id,this.sourceCache):Promise.resolve(null);
         const skuPlan=checked.plan;
         report.skuCheck=checked.skuCheck||{schemaVersion:1,categoryId:String(leaf),status:'unknown',dimensions:[]};
         report.skuCheckShopId=String(target.shop.id);
         if(checked.status==='checked'&&!checked.cached)report.warnings=[...new Set([...(report.warnings||[]),'当前 Token 没有共享规格规则缓存权限'])];
         issues.push(...platformRuleIssues(rule,snapshot,{mainImageCount:selectMainImages(detail.images).length}));
         try{
-          issues.push(...(await resolveAfterSale({vendor:this.vendor,cache:this.currentRuleCache,rule,category:report.category})).issues);
+          issues.push(...(await resolveAfterSale({vendor:this.vendor,cache:this.currentRuleCache,rule,category:report.category,
+            snapshot,loadOriginal})).issues);
         }catch(error){if(isVendorFatal(error))throw error;issues.push({kind:'compatibility',code:'after_sale_config',
           message:String(error.message||'读取聚水潭售后配置失败')});}
         issues.unshift(...(skuPlan?skuRuleIssues(skuPlan):[{kind:'platform',code:'sku_rule_unknown',tab:'sku',message:'平台未返回销售规格规则'}]));
@@ -129,6 +134,7 @@ export class ListingInspector {
           try{
             const config=await shelvesConfig(this.vendor,this.currentRuleCache);
             report.sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,
+              category:report.category,loadOriginal,
               loadShopTemplates:()=>this.currentRuleCache.get(['size-templates',target.shop.id],()=>this.vendor.sizeTemplates(target.shop.id))});
             if(report.sizeTemplate?.fallbackFromItem)report.warnings=[...new Set([...(report.warnings||[]),'商品尺码表缺失，本次使用匹配的店铺尺码表'])];
             report.sizeTemplateShopId=String(target.shop.id);report.sizeTemplateAccountMatches=true;

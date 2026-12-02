@@ -56,7 +56,7 @@ export function platformCategoryIds(data){
 export async function sourcePlatformData(vendor,code,cache=new Map()){
   if(!vendor||!text(code))return null;
   const key=text(code);
-  if(!cache.has(key))cache.set(key,(async()=>{
+  const load=async()=>{
     try{
       const carrier=await vendor.findSource(key),foundAt=Date.now();
       // 品牌有时只保存在原商品详情中。
@@ -75,9 +75,22 @@ export async function sourcePlatformData(vendor,code,cache=new Map()){
       if(!records.length)return null;
       let merged={targetAttributes:[]};
       for(const record of records)merged=mergePlatformAttributes(merged,platformAttributes(record));
+      // Only queryBaseData is original supplier data. queryPlatformData is a
+      // mutable publishing carrier and must never be treated as source proof.
+      const original=results[0].status==='fulfilled'?results[0].value:null;
+      const sourceDetail=detailResult.status==='fulfilled'?detailResult.value:null;
       return {carrier,sourceEvidence:{code:key,carrier:{spu:carrier.spu,co:carrier.co},foundAt},
-        attributes:merged.targetAttributes,categoryIds:records.map(platformCategoryIds).find(ids=>ids.length)||[]};
+        attributes:merged.targetAttributes,categoryIds:records.map(platformCategoryIds).find(ids=>ids.length)||[],
+        original:original&&typeof original==='object'?{
+          categoryIds:platformCategoryIds(original),sizeTemplateData:original.sizeTemplateData||null,
+          sizeTemplateImage:text(original.sizeTemplateImage),
+          afterSaleService:original.afterSaleService||null,
+          skuSpecs:(Array.isArray(sourceDetail?.itemSkuList)?sourceDetail.itemSkuList:[])
+            .map(sku=>({code:text(sku?.itemCode),spec:text(sku?.spec)}))
+        }:null};
     }catch(error){if(isVendorFatal(error)||error?.code==='SOURCE_FORBIDDEN')throw error;return null;}
-  })());
+  };
+  if(!(cache instanceof Map))return cache.get(['original-source',key],load);
+  if(!cache.has(key))cache.set(key,load());
   return cache.get(key);
 }

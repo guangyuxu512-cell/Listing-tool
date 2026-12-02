@@ -5,7 +5,7 @@ import {clearWhiteGroundImage,applyThreeFourImages,selectMainImages} from './pro
 import {applySizeTemplate,resolveSizeTemplate} from './size-template.js';
 import {shelvesConfig,resolveAfterSale,applyAfterSale} from './listing-settings.js';
 import {validatePayload} from './listing-payload.js';
-import {mergePlatformAttributes,platformAttributes} from './source-data.js';
+import {mergePlatformAttributes,platformAttributes,sourcePlatformData} from './source-data.js';
 import {applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
 import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues,applyPlatformSkuPictureRule} from './platform-rules.js';
@@ -56,13 +56,16 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
       categoryId:leaf,productId:detail?.product?.product_id||report.id,snapshot,getRule:()=>api.productRule(target.shop.id,leaf)}),
     metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher))]);
   const rule=checked.rule;
+  const loadOriginal=()=>detail?.product?.source_platform==='jushuitan'&&detail.product.source_product_id?
+    metadataCache.get(['original-source',detail.product.source_product_id],()=>sourcePlatformData(api,detail.product.source_product_id)):
+    Promise.resolve(null);
   if(checked.status==='rule_unavailable')throw new Error('平台未返回销售规格规则');
   // Hash codes from original spec IDs, independent of a shop's conversion.
   const skuCodeSnapshot=snapshot;
   const skuPlan=checked.plan;
   const ruleIssues=platformRuleIssues(rule,snapshot,{mainImageCount:selectMainImages(detail.images).length});
   ruleIssues.unshift(...skuRuleIssues(skuPlan));
-  const afterSale=await resolveAfterSale({vendor:api,cache:metadataCache,rule,category});
+  const afterSale=await resolveAfterSale({vendor:api,cache:metadataCache,rule,category,snapshot,loadOriginal});
   ruleIssues.push(...afterSale.issues);
   const attrs=inspectCategoryAttributes(detail,properties);
   ruleIssues.push(...attrs.issueDetails);
@@ -92,11 +95,11 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
   if(requiresSize){
     const config=await shelvesConfig(api,metadataCache);
-    sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,
+    sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,category,loadOriginal,
       loadShopTemplates:()=>metadataCache.get(['size-templates',target.shop.id],()=>api.sizeTemplates(target.shop.id))});
   }
   applySizeTemplate(payload,sizeTemplate);
   validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
-    saleType,threeFourImages,afterSale:afterSale.value});
+    saleType,threeFourImages,afterSale:afterSale.value,sizeTemplate});
   return {sourceBase,payload,category,brand};
 }
