@@ -135,7 +135,7 @@ test('店铺缺少尺码模板时保留其他必填属性结果，不写回商�
   assert.equal(JSON.stringify(detail),before);
 });
 
-test('平台售后规则需要三包或不支持当前退货选项时，在上架前提示适配问题',async()=>{
+test('平台售后只有一个可用选项时使用该选项，三包缺少配置时提示',async()=>{
   const vendor={productRule:async()=>({afterSaleService:{supplyDayReturnRule:{support:true,options:[{value:'no-return'}]},
     threeGuaranteesRule:{support:true,required:true}}})};
   const fetcher=async url=>{const p=new URL(url);if(p.pathname.endsWith('/getCategory')){const parent=p.searchParams.get('cid');
@@ -143,11 +143,11 @@ test('平台售后规则需要三包或不支持当前退货选项时，在上�
     return {ok:true,json:async()=>({success:true,data:[{property_id:'0',property_name:'品牌',required:true}]})};};
   const report=await inspectProduct({cloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,
     productId:'manual:123456789',fetcher});
-  assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_option'));
+  assert.equal(report.issueDetails.some(issue=>issue.code==='after_sale_option'),false);
   assert.ok(report.issueDetails.some(issue=>issue.kind==='compatibility'&&issue.code==='after_sale_guarantee'));
 });
 
-test('新版平台 SKU 规则不匹配及必填 3:4 图片，在预检时一起报告',async()=>{
+test('新版平台 SKU 规则不匹配时报告，三张主图可用于生成 3:4 图片',async()=>{
   const vendor={productRule:async()=>({mainImageThreeFourRule:{required:true},productSpecRule:{supportPropertyDiy:false,
     requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true},
       {sellPropertyName:'尺码大小',required:true,supportDiy:false,propertyValues:[{sellPropertyValueName:'均码'}]}]}})};
@@ -157,5 +157,5 @@ test('新版平台 SKU 规则不匹配及必填 3:4 图片，在预检时一起�
   const report=await inspectProduct({cloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,
     productId:'manual:123456789',fetcher});
   assert.ok(report.issueDetails.some(issue=>issue.code==='sku_platform_rule'&&/尺码大小/.test(issue.message)));
-  assert.ok(report.issueDetails.some(issue=>issue.code==='main_image_three_four'));
+  assert.equal(report.issueDetails.some(issue=>issue.code==='main_image_three_four'),false);
 });

@@ -43,3 +43,12 @@ export function clearWhiteGroundImage(payload) {
   if(payload && Object.hasOwn(payload,'whiteGroundImage'))payload.whiteGroundImage='';
   return payload;
 }
+
+export function applyThreeFourImages(payload,images){
+  if(!payload?.upsertDouYinData)throw new Error('3:4 主图上架数据无效');
+  if(!Array.isArray(images)||(images.length>0&&(images.length<3||images.length>5)))
+    throw new Error('3:4 主图数量无效');
+  payload.mainImageThreeFour=[...images];
+  payload.upsertDouYinData.mainImageThreeFour=[...images];
+  return payload;
+}

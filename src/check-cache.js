@@ -22,7 +22,9 @@ export function makeCheckCache(report,accountKey){
   const attrs=Array.isArray(report.supplierAttributes)?report.supplierAttributes:[];
   if(attrs.length>80||attrs.some(a=>!safeText(a?.id)||!safeText(a?.name)||!Array.isArray(a?.values)||
     a.values.length>30||a.values.some(v=>!safeText(v))))return null;
-  const template=report.sizeTemplate;
+  // Product-specific size tables can be large and must be re-read for the
+  // exact product/version; only a shop template identifier can be cached here.
+  const template=report.sizeTemplate?.type==='ITEM'?null:report.sizeTemplate;
   if(template&&(!safeText(template.id)||!safeText(template.name,200,true)))return null;
   const warnings=Array.isArray(report.warnings)?report.warnings:[];
   if(warnings.length>20||warnings.some(x=>!safeText(x)))return null;

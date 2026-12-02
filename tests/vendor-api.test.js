@@ -12,6 +12,17 @@ test('资料池可读取至第 250 页，拒绝越界页码',async()=>{
   await assert.rejects(api.listSources(251),/页码无效/);
 });
 
+test('读取抖音铺货模板和按类目匹配售后配置，不提交商品',async()=>{
+  const requests=[];const api=new VendorApi({token:'test',gwfp:'test'},async(url,options)=>{
+    requests.push({path:new URL(url).pathname,method:options.method,body:options.body&&JSON.parse(options.body)});
+    return {ok:true,json:async()=>({success:true,data:[]})};
+  });
+  await api.shelvesConfigs();await api.afterSaleTemplate(['100','200'],'config-id');
+  assert.deepEqual(requests.map(x=>x.method),['GET','POST']);
+  assert.deepEqual(requests[1].body,{categoryData:['100','200'],contentType:'AFTER_SALE',shelvesTemplateId:'config-id'});
+  await assert.rejects(api.afterSaleTemplate(['bad'],'config-id'),/类目无效/);
+});
+
 test('预测未命中时沿用商品库的类目，不强制改成别的类目',async()=>{
   const api=new VendorApi({token:'test',gwfp:'test'},async()=>({ok:true,json:async()=>({success:true,data:[
     {categoryForecastList:[{forecastCategory:[{categoryId:'99',categoryRecommendId:'rec'}]}]}]})}));

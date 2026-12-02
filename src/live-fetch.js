@@ -13,6 +13,7 @@ const LIVE_GET_PATHS = new Set([
   "/api/goods/goods/goGoodsDouyin/queryBrandList",
   "/api/goods/goods/goGoodsDouyin/queryProductUpdateRule",
   "/api/goods/goods/goGoodsDouyin/queryComponentTemplateList",
+  "/api/goods/goods/goItemShelvesTemplate/queryConfigTemplateListV2",
   "/api/goods/shelves/itemSpuShelves/queryShelvesProgres"
 ]);
 const LIVE_POST_PATHS = new Set([
@@ -22,6 +23,7 @@ const LIVE_POST_PATHS = new Set([
   "/api/goods/oss/imageToOss",
   "/api/goods/oss/imageResize",
   "/api/goods/goods/goGoodsDouyin/categoryForecastDyWithNameAndMainImageV2",
+  "/api/goods/shelvesTemplate/matchShelvesCateTemplateByCategory",
   "/api/goods/goods/goShelvesBatch/listV2",
   "/api/goods/goods/goShelvesBatch/asyncLoadGoodsAndShopInfo",
   "/api/goods/goChannelGoodsDouyin/upsertPlatformData",
