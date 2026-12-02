@@ -11,11 +11,16 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.executions=new Map();this.updateTails=new Map();this.heartbeats=new Map();this.controllers=new Map();
     this.canClaim=options.canClaim||(()=>true);this.busyShops=options.busyShops||(()=>[]);
     this.stopTask=options.stopTask||(()=>{});
+    this.onLocalTask=options.onLocalTask||(()=>{});this.onLocalProgress=options.onLocalProgress||(()=>{});
   }
   requestStop(taskId,task){
     if(!task?.stopRequested)return;
     this.controllers.get(taskId)?.abort();
     this.stopTask(taskId);
+  }
+  stopByUi(taskId){
+    if(!this.executions.has(taskId))return false;
+    this.controllers.get(taskId)?.abort();this.stopTask(taskId);return true;
   }
   activeMap(remote){
     const active={...(remote.activeTasks||{})};
@@ -66,10 +71,18 @@ export class StoreRemoteAgent extends RemoteAgent {
     const id=task.taskId;if(this.executions.has(id))return;
     this.status='远程任务执行中';
     const controller=new AbortController();this.controllers.set(id,controller);
-    const hooks={onProgress:value=>this.progressTask(id,value),signal:controller.signal};
-    const work=Promise.resolve().then(()=>recover?this.recover(id,hooks):this.execute(task,hooks))
-      .then(outcome=>this.finishTask(id,outcome||{status:'error',error:'窗口中断，结果待核对',requiresReview:true}),
-        error=>this.finishTask(id,{status:'error',error:error?.message||'远程任务失败',requiresReview:!!error?.requiresReview}))
+    const targets=Array.isArray(task.payload?.targets)?task.payload.targets:(Array.isArray(task.targets)?task.targets:[]);
+    const hooks={onProgress:value=>{this.progressTask(id,value);try{this.onLocalProgress(id,safeProgress(value));}catch{}},signal:controller.signal};
+    const notice=async outcome=>{try{await this.onLocalTask({taskId:id,targets,outcome,recover});}catch{}};
+    const work=Promise.resolve().then(async()=>{
+      await notice(null);return recover?this.recover(id,hooks):this.execute(task,hooks);
+    }).then(async outcome=>{
+      const result=outcome||{status:'error',error:'窗口中断，结果待核对',requiresReview:true};
+      await notice(result);return this.finishTask(id,result);
+    },async error=>{
+      const result={status:'error',error:error?.message||'远程任务失败',requiresReview:!!error?.requiresReview};
+      await notice(result);return this.finishTask(id,result);
+    })
       .finally(()=>{this.executions.delete(id);this.controllers.delete(id);});
     this.executions.set(id,work);
   }
@@ -90,7 +103,7 @@ export class StoreRemoteAgent extends RemoteAgent {
         }
         if(!this.executions.has(taskId)){
           if(item.final)await this.syncTask(taskId,item.final);
-          else this.beginTask({taskId},{recover:true});
+          else this.beginTask({taskId,targets:item.targets},{recover:true});
         }
         this.requestStop(taskId,hb?.task);
       }));
@@ -108,7 +121,9 @@ export class StoreRemoteAgent extends RemoteAgent {
           if(next.remote?.enabled&&next.remote.profileId===state.remote.profileId){
             next.remote.activeTasks ||= {};
             if(!next.remote.activeTasks[task.taskId]){
-              next.remote.activeTasks[task.taskId]={taskId:task.taskId,lease:encrypted};saved=true;
+              const targets=Array.isArray(task.payload.targets)?task.payload.targets.map(({shopId,groupId,freightId,count})=>
+                ({shopId,groupId,freightId,count})):[];
+              next.remote.activeTasks[task.taskId]={taskId:task.taskId,lease:encrypted,targets};saved=true;
             }
           }
         });

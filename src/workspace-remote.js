@@ -9,7 +9,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 // Remote tasks enter through the same preflight/start handlers as the UI.
 // This module translates remote messages and recovery records only.
 export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
-  directoryFor,handlers,getPrepared,getSender,isBusy,appendRemote,recoverRemote,stopTask,canClaim,busyShops,options={}}) {
+  directoryFor,handlers,getPrepared,getSender,isBusy,appendRemote,recoverRemote,stopTask,canClaim,busyShops,
+  onLocalTask,onLocalProgress,options={}}) {
   let executing=0;
   async function catalog(){
     const state=await store.read(),auth=await vendorAuth({refresh:true});
@@ -113,7 +114,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     return {status:job.status,stopReason:job.stopReason||null,tasks:job.tasks};
   }
 
-  return new StoreRemoteAgent({store,execute,recover,catalog,busy:isBusy,canClaim,busyShops,stopTask,
+  return new StoreRemoteAgent({store,execute,recover,catalog,busy:isBusy,canClaim,busyShops,stopTask,onLocalTask,onLocalProgress,
     isReady:async()=>{
       const state=await store.read();
       try{return !!(await (await bitService()).ports())[state.vendor?.profileId];}

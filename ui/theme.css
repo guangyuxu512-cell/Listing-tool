@@ -1,0 +1,82 @@
+body {
+      font-family: var(--font-family);
+      background-color: var(--canvas);
+      background-image: radial-gradient(circle at 20% 15%, var(--canvas-glow-blue), transparent 40%),
+                        radial-gradient(circle at 85% 85%, var(--canvas-glow-green), transparent 40%);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 自定义原生 Select 箭头与精致边框 */
+    .saas-select {
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748B' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 0.65rem center;
+      background-size: 14px 14px;
+      padding-right: 2rem;
+    }
+
+    /* 自定义 Checkbox */
+    .saas-checkbox {
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 5px;
+      border: 1.5px solid var(--muted-border);
+      background-color: var(--white);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.15s ease;
+      flex-shrink: 0;
+    }
+    .saas-checkbox:hover {
+      border-color: var(--brand);
+    }
+    .saas-checkbox:checked {
+      background-color: var(--brand);
+      border-color: var(--brand);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: center;
+    }
+    .saas-checkbox:indeterminate {
+      background-color: var(--brand);
+      border-color: var(--brand);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='5' y1='12' x2='19' y2='12'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: center;
+    }
+
+    /* 细腻滚动条 */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--muted-border);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--scroll-hover);
+    }
+header { -webkit-app-region: drag; }
+header button { -webkit-app-region: no-drag; }
+.settings-input { width: 100%; height: 2.25rem; padding: 0 .75rem; border: 1px solid var(--field-border); border-radius: .5rem; background: var(--field-background); color: var(--field-text); font-size: .75rem; outline: none; }
+.settings-input:focus { background: var(--white); border-color: var(--field-focus); }
+.settings-input.w-24 { width: 6rem; }
+.settings-input.w-20 { width: 5rem; }
+.settings-input.flex-1 { width: auto; }
+.settings-button { flex-shrink: 0; padding: 0 .75rem; height: 2.25rem; border-radius: .5rem; border: 1px solid var(--field-border); background: var(--white); color: var(--field-text); font-size: .75rem; font-weight: 500; cursor: pointer; }
+.settings-button:hover { background: var(--field-background); }
+.settings-primary { flex-shrink: 0; padding: 0 .75rem; height: 2.25rem; border-radius: .5rem; background: var(--brand); color: var(--white); font-size: .75rem; font-weight: 600; cursor: pointer; }
+.settings-primary:hover { background: var(--brand-hover); }

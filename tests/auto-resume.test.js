@@ -158,6 +158,18 @@ test('重启时只重新打开原任务绑定的比特窗口',t=>{
   assert.deepEqual(resumableWindows({dataRoot:root,decrypt}),[]);
 });
 
+test('重启时只打开有未完成单店任务且账号匹配的比特窗口',t=>{
+  const root=dir(t),profile='a'.repeat(32),wrong='b'.repeat(32),done='c'.repeat(32);
+  const token='x.'+Buffer.from(JSON.stringify({coId:'company',uid:'user'})).toString('base64url')+'.x';
+  const owner=identity(token).key;
+  for(const [id,accountKey,status] of [[profile,owner,'running'],[wrong,'f'.repeat(64),'queued'],[done,owner,'finished']]){
+    const folder=path.join(root,'browser-profiles',id);fs.mkdirSync(folder,{recursive:true});
+    fs.writeFileSync(path.join(folder,'publisher-state.json'),JSON.stringify({vendor:{profileId:id,profileName:'窗口 '+id[0],secret:'opaque'},
+      localStoreTasks:{task:{profileId:id,accountKey,status}}}));
+  }
+  assert.deepEqual(resumableWindows({dataRoot:root,decrypt:()=>JSON.stringify({token})}).map(row=>row.id),[profile]);
+});
+
 test('重启后已启用的 AI 接收窗口自动在后台恢复，未配对或已停用的窗口不启动',t=>{
   const root=dir(t),enabled='a'.repeat(32),disabled='b'.repeat(32),wrong='c'.repeat(32),primary='d'.repeat(32);
   const write=(id,remote)=>{

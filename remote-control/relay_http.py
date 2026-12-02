@@ -94,6 +94,9 @@ def make_handler(store,admin_key,public_origin):
             if self.command=='POST' and path==API+'/tasks':
                 task,created=store.submit(self.auth('ai'),self.body())
                 return (202 if created else 200),task,None
+            if self.command=='POST' and path==API+'/tasks/batch':
+                batch,created=store.submit_batch(self.auth('ai'),self.body())
+                return (202 if created else 200),batch,None
             if self.command=='GET' and path==API+'/tasks':
                 worker=self.auth('ai');return 200,{'tasks':store.recent_tasks(worker['id'])},None
             match=re.fullmatch(re.escape(API)+r'/tasks/([a-f0-9]{32})/cancel',path)
