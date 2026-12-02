@@ -74,3 +74,16 @@ test('旧版 AI 多店任务不把停止整个批次伪装成单店停止',async
   const row=w.document.querySelector('tr[data-shop="1003"]');
   assert.match(row.textContent,/远程批次/);assert.equal(row.querySelector('[data-action="stop"]'),null);
 });
+
+test('关闭比特标签不发送停止任务，并且最后一个标签可再次添加',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('#account-tabs-list [data-tab]').length===2);
+  w.document.querySelector('[data-action="hide-tab"][data-tab-id="primary"]').click();
+  await until(()=>w.mockUI.calls.some(call=>call[0]==='tabHide'));
+  assert.equal(w.mockUI.calls.find(call=>call[0]==='tabHide')[1].id,'primary');
+  assert.ok(!w.mockUI.calls.some(call=>call[0]==='storeStop'||call[0]==='tabSwitch'));
+  w.mockUI.emit('onTabs',{activeId:'',tabs:[]});
+  assert.ok(w.document.querySelector('#workspace-main').classList.contains('hidden'));
+  assert.ok(!w.document.querySelector('#empty-account-workspace').classList.contains('hidden'));
+  w.document.querySelector('[data-action="add-tab"]').click();
+  await until(()=>!w.document.querySelector('#add-account-modal').classList.contains('hidden'));
+});

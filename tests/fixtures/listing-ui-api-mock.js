@@ -17,6 +17,7 @@
       {id:'second',title:'41 号 · 测试账号',shopCount:3,runningCount:1}]}),
     tabMeta:input=>{calls.push(['tabMeta',input]);return ok(true);},
     tabSwitch:input=>{calls.push(['tabSwitch',input]);return ok(true);},
+    tabHide:input=>{calls.push(['tabHide',input]);return ok({running:true});},
     storeResult:({taskId})=>ok({status:'running',tasks:taskId==='t1'?Array.from({length:100},(_,i)=>
       ({shopId:'1001',productId:'p'+i,title:'测试商品 '+i,status:i<60?'success':i<62?'failed':'queued'})):[]}),
     storeStart:input=>{calls.push(['storeStart',input]);const tasks=input.targets.map((target,i)=>({

@@ -2,7 +2,7 @@ import {app, BrowserWindow, WebContentsView, ipcMain, safeStorage, dialog, shell
 import path from 'node:path';
 import {StateStore} from './state.js';
 import {createWorkspace, safeMessage} from './workspace.js';
-import {WorkspaceTabs} from './workspace-tabs.js';
+import {WorkspaceTabs,savedTabProfiles} from './workspace-tabs.js';
 import {PublishingCoordinator} from './coordinator.js';
 import {accountJournal, carrierPendingElsewhere} from './account-journal.js';
 import {identity} from './live-fetch.js';
@@ -46,16 +46,22 @@ function selectTab(id){
   rootWindow.contentView.addChildView(selected.view);sizeViews();tabs.select(id);
   selected.view.webContents.focus();return true;
 }
+async function saveTabLayout(){
+  const snapshot=tabs.snapshot();
+  await rootStore.update(state=>{state.tabLayout={activeId:snapshot.activeId,
+    tabs:snapshot.tabs.map(({id,title})=>({id,title}))};});
+}
 
-async function openProfile(profile,connections,{background=false}={}){
+async function openProfile(profile,connections,{background=false,persist=true}={}){
   const key=profileKey(profile.id),existing=tabs.forProfile(key);
-  if(existing){if(!background){selectTab(existing.id);showWindow();}return;}
+  if(existing){if(!background){selectTab(existing.id);if(persist)await saveTabLayout();showWindow();}return;}
   if(profileClaims.has(key))throw new Error('该比特窗口正在读取登录');
   const primary=profileKey((await rootStore.read()).vendor.profileId);
-  if(primary===key){if(!background){selectTab('primary');showWindow();}return;}
+  if(primary===key){if(!background){selectTab('primary');if(persist)await saveTabLayout();showWindow();}return;}
   const store=new StateStore(path.join(dataRoot,'browser-profiles',key),safeStorage,
     {bit:connections.bit,cloud:connections.cloud});
   createWorkspaceView(store,profile,{background});
+  if(!background&&persist)await saveTabLayout();
 }
 async function claimProfile(id,tabId){
   const key=profileKey(id),owner=tabs.forProfile(key);
@@ -71,7 +77,7 @@ function registerIpc(workspace){
       if(!item||!handle)throw new Error('工作区已关闭');
       const result=await handle(input||{},event);
       if(name==='vendor-connect'){
-        const state=await item.store.read();tabs.bind(item.id,state.vendor.profileId,state.vendor.profileName);
+        const state=await item.store.read();tabs.bind(item.id,state.vendor.profileId,state.vendor.profileName);await saveTabLayout();
       }
       return {ok:true,data:result};
     }catch(error){return {ok:false,error:safeMessage(error)};}
@@ -86,7 +92,12 @@ function registerIpc(workspace){
     const snapshot=tabs.snapshot();
     return process.env.JST_PUBLISHER_TEST==='1'?{...snapshot,windowCount:BrowserWindow.getAllWindows().length}:snapshot;
   });
-  local('tab-switch',(_item,input)=>selectTab(String(input.id||'')));
+  local('tab-switch',async(_item,input)=>{selectTab(String(input.id||''));await saveTabLayout();return true;});
+  local('tab-hide',async(_item,input)=>{
+    const prior=tabs.activeId,hidden=tabs.hide(String(input.id||''));
+    if(prior===hidden.id&&tabs.activeId)selectTab(tabs.activeId);
+    await saveTabLayout();return {running:hidden.workspace.busy};
+  });
   local('tab-meta',(item,input)=>{tabs.update(item.id,input);return true;});
   local('window-control',(_item,input)=>{
     if(input.action==='minimize')rootWindow.minimize();
@@ -156,8 +167,15 @@ app.whenReady().then(async()=>{
   const old=await rootStore.read();
   try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}
   createWindow();
+  for(const profile of savedTabProfiles(old.tabLayout)){
+    try{await openProfile(profile,old,{background:true,persist:false});}
+    catch(error){console.error(safeMessage(error));}
+  }
   for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
-    try{await openProfile(profile,old,{background});}catch(error){console.error(safeMessage(error));}
+    try{await openProfile(profile,old,{background,persist:false});}catch(error){console.error(safeMessage(error));}
+  }
+  if(Array.isArray(old.tabLayout?.tabs)){
+    tabs.restore(old.tabLayout);if(tabs.activeId)selectTab(tabs.activeId);
   }
 }).catch(error=>{console.error(safeMessage(error));app.exit(1);});
 app.on('window-all-closed',()=>app.quit());

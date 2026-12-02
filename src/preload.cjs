@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('publisher',Object.freeze({
   preflight:input=>call('preflight',input),start:input=>call('start',input),stop:()=>call('stop'),
   storeTasks:()=>call('store-tasks'),storeStart:input=>call('store-start',input),storeStop:input=>call('store-stop',input),
   storeResult:input=>call('store-result',input),
-  tabList:()=>call('tab-list'),tabSwitch:input=>call('tab-switch',input),tabMeta:input=>call('tab-meta',input),
+  tabList:()=>call('tab-list'),tabSwitch:input=>call('tab-switch',input),tabHide:input=>call('tab-hide',input),tabMeta:input=>call('tab-meta',input),
   windowControl:input=>call('window-control',input),
   checkGroup:input=>call('check-group',input),openProduct:input=>call('open-product',input),
   remotePair:input=>call('remote-pair',input),remoteEnable:input=>call('remote-enable',input),remoteStatus:()=>call('remote-status'),

@@ -10,13 +10,13 @@
 <link rel="stylesheet" href="design.css">
 <link rel="stylesheet" href="theme.css">
 </head>
-<body class="min-h-screen flex items-center justify-center p-2 sm:p-5 lg:p-8">
+<body class="h-screen w-full overflow-hidden">
 
   <!-- 桌面客户端主窗口容器 -->
-  <div id="app-window" class="w-full max-w-[1260px] bg-app-surface rounded-2xl shadow-desktop overflow-hidden flex flex-col border border-white/80 transition-all duration-300">
+  <div id="app-window" class="w-full h-full bg-app-surface overflow-hidden flex flex-col">
 
     <!-- 1. 无边框桌面标题栏 (Frameless Desktop Title Bar) -->
-    <header class="h-13 px-4 sm:px-5 bg-gradient-to-r from-shell-edge via-shell-middle to-shell-edge border-b border-slate-200/80 flex items-center justify-between select-none">
+    <header class="h-13 shrink-0 px-4 sm:px-5 bg-gradient-to-r from-shell-edge via-shell-middle to-shell-edge border-b border-slate-200/80 flex items-center justify-between select-none">
       <!-- 左侧品牌与引擎状态 -->
       <div class="flex items-center gap-3">
         <!-- 圆角渐变应用图标 -->
@@ -66,7 +66,7 @@
     </header>
 
     <!-- 2. 多账号 / 工作区标签栏 (Account / Workspace Tabs Bar) -->
-    <nav class="px-4 sm:px-6 pt-2.5 bg-app-surface border-b border-slate-200/80 flex items-center justify-between gap-2 overflow-x-auto">
+    <nav class="shrink-0 px-4 sm:px-6 pt-2.5 bg-app-surface border-b border-slate-200/80 flex items-center justify-between gap-2 overflow-x-auto">
       <div id="account-tabs-list" class="flex items-center gap-1.5">
         <!-- 动态渲染账号标签页 -->
       </div>
@@ -80,11 +80,11 @@
     </nav>
 
     <!-- 3. 主工作区卡片 (Main Workspace Card) -->
-    <main class="p-3 sm:p-5 flex-1 flex flex-col">
-      <div class="bg-white rounded-xl border border-slate-200/90 shadow-card flex-1 flex flex-col overflow-visible">
+    <main id="workspace-main" class="p-3 sm:p-5 flex-1 min-h-0 min-w-0 flex flex-col">
+      <div class="bg-white rounded-xl border border-slate-200/90 shadow-card flex-1 min-h-0 min-w-0 flex flex-col overflow-visible">
 
         <!-- 3.1 工具栏头部 (Toolbar Header) -->
-        <div class="px-4 sm:px-6 py-4 border-b border-slate-100 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        <div class="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-100 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
           <!-- 左侧：标题 + 状态筛选胶囊 -->
           <div class="flex flex-wrap items-center gap-3 sm:gap-4">
             <h2 class="text-[18px] font-bold text-slate-900 tracking-tight">店铺上架</h2>
@@ -199,9 +199,9 @@
         </div>
 
         <!-- 3.2 店铺任务列表表格 (Store Task Table) -->
-        <div class="overflow-x-auto flex-1">
-          <table class="w-full text-left border-collapse min-w-[920px]">
-            <thead>
+        <div class="overflow-auto flex-1 min-h-0">
+          <table class="w-full text-left border-collapse min-w-[912px]">
+            <thead class="sticky top-0 z-10">
               <tr class="bg-shell-edge border-b border-slate-200/80 text-[12.5px] font-semibold text-slate-600">
                 <th class="py-3 pl-5 pr-3 w-[32%]">店铺与进度</th>
                 <th class="py-3 px-3 w-[17%]">商品库分组</th>
@@ -230,7 +230,7 @@
         </div>
 
         <!-- 3.3 底部信息栏 (Bottom Info Bar) -->
-        <footer class="px-4 sm:px-6 py-3 bg-shell-edge/80 border-t border-slate-200/80 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12.5px] text-slate-500">
+        <footer class="shrink-0 px-4 sm:px-6 py-3 bg-shell-edge/80 border-t border-slate-200/80 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12.5px] text-slate-500">
           <div class="flex items-center gap-2">
             <i data-lucide="info" class="w-4 h-4 text-blue-500 shrink-0"></i>
             <span>店铺独立运行，支持中途加入与单店停止</span>
@@ -242,6 +242,7 @@
         </footer>
       </div>
     </main>
+    <div id="empty-account-workspace" class="hidden flex-1 items-center justify-center text-sm text-slate-500">请选择比特窗口</div>
   </div>
 
   <!-- 4. 右侧滑出抽屉：店铺上架结果与日志 (Slide-Over Result & Log Drawer) -->
