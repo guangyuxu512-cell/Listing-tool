@@ -91,6 +91,10 @@ function saveShop(shop){return persist(()=>call(publisher.shopSettings,{shopId:s
 function renderTabs(){
   $('account-tabs-list').innerHTML=state.tabs.tabs.map(tab=>C.tab(tab,tab.id===state.tabs.activeId)).join('')+
     `<button type="button" data-action="add-tab" title="添加比特窗口" class="w-7 h-7 mb-1 rounded-lg bg-blue-50/90 hover:bg-blue-100 text-blue-600 border border-blue-200/60 flex items-center justify-center transition-colors cursor-pointer"><i data-lucide="plus" class="w-4 h-4"></i></button>`;
+  const empty=state.tabs.tabs.length===0;
+  $('workspace-main').classList.toggle('hidden',empty);
+  $('empty-account-workspace').classList.toggle('hidden',!empty);
+  $('empty-account-workspace').classList.toggle('flex',empty);
 }
 function isFiltered(store){
   if(!store.name.toLowerCase().includes(state.search.trim().toLowerCase()))return false;
@@ -184,6 +188,8 @@ async function refreshDrawer(store){
 }
 
 $('account-tabs-list').onclick=event=>{
+  const close=event.target.closest('[data-action="hide-tab"]');
+  if(close){void call(publisher.tabHide,{id:close.dataset.tabId}).then(result=>{if(result.running)toast('标签已关闭，任务继续运行');}).catch(handleError);return;}
   const tab=event.target.closest('[data-tab]');if(tab){void call(publisher.tabSwitch,{id:tab.dataset.tab}).catch(handleError);return;}
   if(event.target.closest('[data-action="add-tab"]')){modal('add-account-modal',true);void profiles($('new-account-profile')).catch(handleError);}
 };

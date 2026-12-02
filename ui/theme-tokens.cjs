@@ -6,6 +6,7 @@ module.exports = {
     fieldBackground:'#F8FAFC',fieldText:'#334155',fieldFocus:'#3B82F6',
     canvasGlowBlue:'rgba(37, 99, 235, 0.06)',canvasGlowGreen:'rgba(16, 185, 129, 0.05)'},
   fontFamily:['Inter','"Noto Sans SC"','-apple-system','BlinkMacSystemFont','sans-serif'],
+  spacing:{titleBar:'3.25rem'},
   shadows:{desktop:'0 24px 48px -12px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.06)',
     card:'0 1px 3px 0 rgba(15, 23, 42, 0.04), 0 1px 2px -1px rgba(15, 23, 42, 0.03)',
     popover:'0 12px 32px -4px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(226, 232, 240, 0.9)'}
