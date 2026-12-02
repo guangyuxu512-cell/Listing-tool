@@ -799,12 +799,13 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('remote-status',config);
 
-  return {handlers, get busy(){return !!(runner || preflightRunning || starting || localTasks.busy);},
-    stop:async()=>{await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
+  return {handlers, get busy(){return !!(runner || preflightRunning || starting || localTasks.busy ||
+      remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
+    stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
       void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender);});
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
-      remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
+      remoteAgent.stopAllByUi();remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
 }

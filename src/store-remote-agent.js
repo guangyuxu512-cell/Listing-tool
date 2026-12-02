@@ -12,6 +12,7 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.canClaim=options.canClaim||(()=>true);this.busyShops=options.busyShops||(()=>[]);
     this.stopTask=options.stopTask||(()=>{});
     this.onLocalTask=options.onLocalTask||(()=>{});this.onLocalProgress=options.onLocalProgress||(()=>{});
+    this.quiescing=false;
   }
   requestStop(taskId,task){
     if(!task?.stopRequested)return;
@@ -21,6 +22,10 @@ export class StoreRemoteAgent extends RemoteAgent {
   stopByUi(taskId){
     if(!this.executions.has(taskId))return false;
     this.controllers.get(taskId)?.abort();this.stopTask(taskId);return true;
+  }
+  stopAllByUi(){
+    this.quiescing=true;
+    for(const taskId of this.executions.keys())this.stopByUi(taskId);
   }
   activeMap(remote){
     const active={...(remote.activeTasks||{})};
@@ -85,6 +90,9 @@ export class StoreRemoteAgent extends RemoteAgent {
     })
       .finally(()=>{this.executions.delete(id);this.controllers.delete(id);});
     this.executions.set(id,work);
+    // A claim may finish after window shutdown started. Save its lease, then
+    // stop it through the normal result-reporting path without submitting it.
+    if(this.quiescing)this.stopByUi(id);
   }
   async tick(){
     if(this.closed||this.ticking)return;
@@ -108,8 +116,9 @@ export class StoreRemoteAgent extends RemoteAgent {
         this.requestStop(taskId,hb?.task);
       }));
       const syncFailed=syncing.some(result=>result.status==='rejected');
-      if(!this.canClaim()||this.catalogInFlight)return;
+      if(this.quiescing||!this.canClaim()||this.catalogInFlight)return;
       if(!await this.isReady()){this.status='比特窗口未打开';return;}
+      if(this.quiescing||this.closed)return;
       const claimed=await state.client.claim(state.token,state.remote.profileId,
         {parallel:true,busyShops:this.busyShops()});
       const task=claimed?.task;

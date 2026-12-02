@@ -133,7 +133,8 @@ function createWindow(){
     dialog.showMessageBox(win,{type:'info',buttons:['继续运行','停止并关闭'],defaultId:0,cancelId:0,
       message:'仍有店铺任务运行，停止任务后可关闭软件。'}).then(async result=>{
       if(result.response!==1)return;
-      await Promise.all(active.map(item=>item.workspace.stop()));
+      // Another profile may have started while the confirmation was open.
+      await Promise.all([...tabs.items.values()].map(item=>item.workspace.stop()));
       while([...tabs.items.values()].some(item=>item.workspace.busy))await new Promise(resolve=>setTimeout(resolve,250));
       confirmed=true;win.close();
     }).catch(error=>console.error(safeMessage(error))).finally(()=>{closing=false;});
