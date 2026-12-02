@@ -1,6 +1,28 @@
 const text=value=>String(value??'').trim();
 const clean=value=>text(value).replace(/\s+/g,'');
 
+function requiredSizes(snapshot){
+  const groups=snapshot?.specGroups||[];
+  const dimensions=groups.map((group,index)=>({group,index})).filter(({group})=>/尺码|鞋码|码数/.test(text(group.name)));
+  if(dimensions.length!==1)throw new Error('无法唯一识别商品的尺码规格，请检查尺码模板');
+  const {group,index}=dimensions[0],active=(snapshot?.skus||[]).filter(row=>row.enabled!==false);
+  const used=new Set(active.map(row=>text(row.specIds?.[index])).filter(Boolean));
+  const required=[...new Set((group.values||[]).filter(value=>!used.size||used.has(text(value.id)))
+    .map(value=>clean(value.name)).filter(Boolean))];
+  if(!required.length)throw new Error('商品尺码为空，无法匹配店铺尺码模板');
+  return required;
+}
+
+function matchesForm(form,required){
+  if(typeof form==='string'){try{form=JSON.parse(form);}catch{return false;}}
+  const columns=Array.isArray(form?.specList)?form.specList:[];
+  const heads=columns.filter(column=>column?.headColumn&&text(column.labelName));
+  if(heads.length!==1 || !Array.isArray(form?.detailList))return false;
+  const head=text(heads[0].dataLabelName||heads[0].labelName);
+  const values=new Set(form.detailList.map(row=>clean(row?.[head])).filter(Boolean));
+  return required.every(value=>values.has(value));
+}
+
 // Only select an existing shop template when its category type and every
 // actual product size can be checked against the returned template data.
 export function chooseSizeTemplate(rule,response,snapshot){
@@ -8,21 +30,11 @@ export function chooseSizeTemplate(rule,response,snapshot){
   if(!settings?.sizeTemplateIsShow || !settings?.sizeTemplateRequired)return null;
   const templates=Array.isArray(response?.sizeTemplateList)?response.sizeTemplateList:[];
   if(!templates.length)throw new Error('店铺未设置尺码模板，此商品类目需要尺码模板');
-  const dimensions=(snapshot?.specGroups||[]).filter(group=>/尺码|鞋码|码数/.test(text(group.name)));
-  if(dimensions.length!==1)throw new Error('无法唯一识别商品的尺码规格，请检查尺码模板');
-  const required=[...new Set((dimensions[0].values||[]).map(value=>clean(value.name)).filter(Boolean))];
-  if(!required.length)throw new Error('商品尺码为空，无法匹配店铺尺码模板');
+  const required=requiredSizes(snapshot);
   const subtype=text(settings.supportTemplateSubType);
   const matching=templates.filter(item=>{
     if(!item || (subtype && text(item.templateSubType)!==subtype))return false;
-    let form=item.templateFormData;
-    if(typeof form==='string'){try{form=JSON.parse(form);}catch{return false;}}
-    const columns=Array.isArray(form?.specList)?form.specList:[];
-    const heads=columns.filter(column=>column?.headColumn&&text(column.labelName));
-    if(heads.length!==1 || !Array.isArray(form?.detailList))return false;
-    const head=text(heads[0].dataLabelName||heads[0].labelName);
-    const values=new Set(form.detailList.map(row=>clean(row?.[head])).filter(Boolean));
-    return required.every(value=>values.has(value));
+    return matchesForm(item.templateFormData,required);
   });
   if(!matching.length)throw new Error('没有与商品尺码完整对应的店铺尺码模板');
   const defaultId=text(response?.defaultComponentTemplateId);
@@ -35,6 +47,21 @@ export function chooseSizeTemplate(rule,response,snapshot){
   return {id,name:text(chosen.templateName)};
 }
 
+// ITEM requires the actual product's measurements, not the reused carrier's
+// table. If no product table exists, retain the existing verified shop matching.
+export async function resolveSizeTemplate({rule,snapshot,detail,mode='',loadShopTemplates}){
+  if(!rule?.componentTemplateRule?.sizeTemplateIsShow||!rule.componentTemplateRule.sizeTemplateRequired)return null;
+  if(mode&&mode!=='ITEM'&&mode!=='SHOP')throw new Error('聚水潭尺码表类型无法识别');
+  let table=detail?.sizeTemplateData??snapshot?.sizeTemplateData;
+  if(typeof table==='string')try{table=JSON.parse(table);}catch{throw new Error('商品尺码表格式无效');}
+  if(mode==='ITEM'&&table&&Object.keys(table).length){
+    if(!matchesForm(table,requiredSizes(snapshot)))throw new Error('商品尺码表与实际 SKU 尺码不匹配');
+    return {type:'ITEM',data:structuredClone(table)};
+  }
+  const shop=chooseSizeTemplate(rule,await loadShopTemplates(),snapshot);
+  return {...shop,type:'SHOP',fallbackFromItem:mode==='ITEM'};
+}
+
 export function applySizeTemplate(payload,template){
   const item=payload?.shopShelvesParams?.[0]?.itemParam?.[0];
   if(!item || !payload?.upsertDouYinData)throw new Error('尺码模板上架数据无效');
@@ -43,7 +70,12 @@ export function applySizeTemplate(payload,template){
   delete item.sizeInfoTemplateId;
   delete item.sizeTemplateType;
   delete item.sizeTemplateData;
-  if(template){
+  if(template?.type==='ITEM'){
+    if(!template.data||typeof template.data!=='object')throw new Error('商品尺码表无效');
+    item.sizeTemplateType='ITEM';
+    item.sizeTemplateData=structuredClone(template.data);
+    payload.upsertDouYinData.sizeTemplateData=structuredClone(template.data);
+  }else if(template){
     item.sizeInfoTemplateId=template.id;
     item.sizeTemplateType='SHOP';
     item.sizeTemplateData={detailList:[],specList:[]};

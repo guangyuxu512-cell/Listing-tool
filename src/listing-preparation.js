@@ -1,8 +1,9 @@
 import {categoryProperties,listFreight} from './shops.js';
 import {safeId} from './identifiers.js';
 import {prepareProductMedia} from './product-media.js';
-import {clearWhiteGroundImage} from './product-images.js';
-import {applySizeTemplate,chooseSizeTemplate} from './size-template.js';
+import {clearWhiteGroundImage,applyThreeFourImages,selectMainImages} from './product-images.js';
+import {applySizeTemplate,resolveSizeTemplate} from './size-template.js';
+import {shelvesConfig,resolveAfterSale,applyAfterSale} from './listing-settings.js';
 import {validatePayload} from './listing-payload.js';
 import {mergePlatformAttributes,platformAttributes} from './source-data.js';
 import {applySkuRuleExtras,skuRuleIssues} from './spec-rule.js';
@@ -59,14 +60,18 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   // Hash codes from original spec IDs, independent of a shop's conversion.
   const skuCodeSnapshot=snapshot;
   const skuPlan=checked.plan;
-  const ruleIssues=platformRuleIssues(rule,snapshot);
+  const ruleIssues=platformRuleIssues(rule,snapshot,{mainImageCount:selectMainImages(detail.images).length});
   ruleIssues.unshift(...skuRuleIssues(skuPlan));
+  const afterSale=await resolveAfterSale({vendor:api,cache:metadataCache,rule,category});
+  ruleIssues.push(...afterSale.issues);
   const attrs=inspectCategoryAttributes(detail,properties);
   ruleIssues.push(...attrs.issueDetails);
   if(ruleIssues.length)throw Object.assign(new Error(ruleIssues.map(issue=>issue.message).join('；')),{issueDetails:ruleIssues});
   detail=attrs.detail;
   snapshot=skuPlan.snapshot;
-  ({detail,snapshot}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal}));
+  let threeFourImages;
+  ({detail,snapshot,threeFourImages}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal,
+    requireThreeFour:rule?.mainImageThreeFourRule?.required===true}));
   if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
   const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
     .sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
@@ -78,16 +83,20 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   ]);
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
+  applyThreeFourImages(payload,threeFourImages);
+  applyAfterSale(payload,afterSale.value);
   applySkuRuleExtras(payload,skuPlan);
   applyPlatformSkuPictureRule(payload,rule);
   fillMissingSkuCodes(payload,skuCodeSnapshot,detail?.product?.product_id);
-  let sizeTemplate=report.sizeTemplate;
+  let sizeTemplate=null;
   const requiresSize=rule?.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired;
-  if(requiresSize && (report.reusedCheck || !sizeTemplate))
-    sizeTemplate=chooseSizeTemplate(rule,await metadataCache.get(['size-templates',target.shop.id],
-      ()=>api.sizeTemplates(target.shop.id)),snapshot);
-  else if(!requiresSize)sizeTemplate=null;
+  if(requiresSize){
+    const config=await shelvesConfig(api,metadataCache);
+    sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,
+      loadShopTemplates:()=>metadataCache.get(['size-templates',target.shop.id],()=>api.sizeTemplates(target.shop.id))});
+  }
   applySizeTemplate(payload,sizeTemplate);
-  validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType});
+  validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
+    saleType,threeFourImages,afterSale:afterSale.value});
   return {sourceBase,payload,category,brand};
 }

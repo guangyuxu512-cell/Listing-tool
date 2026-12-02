@@ -2,7 +2,8 @@ import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {selectMainImages} from './product-images.js';
-import {chooseSizeTemplate} from './size-template.js';
+import {resolveSizeTemplate} from './size-template.js';
+import {shelvesConfig,resolveAfterSale} from './listing-settings.js';
 import {skuRuleIssues} from './spec-rule.js';
 import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues} from './platform-rules.js';
@@ -150,11 +151,23 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
         report.skuCheckShopId=String(shopId);
         report.issues.push(message);report.issueDetails.push({kind:'platform',code:'sku_rule_unknown',tab:'sku',message});
       }
-      for(const issue of platformRuleIssues(rule,snapshot)){report.issues.push(issue.message);report.issueDetails.push(issue);}
+      for(const issue of platformRuleIssues(rule,snapshot,{mainImageCount:selectMainImages(detail.images).length})){
+        report.issues.push(issue.message);report.issueDetails.push(issue);
+      }
+      try{
+        const afterSale=await resolveAfterSale({vendor,cache:ruleCache,rule,category});
+        for(const issue of afterSale.issues){report.issues.push(issue.message);report.issueDetails.push(issue);}
+      }catch(error){
+        if(isVendorFatal(error))throw error;
+        const message=String(error.message||'读取聚水潭售后配置失败');
+        report.issues.push(message);report.issueDetails.push({kind:'compatibility',code:'after_sale_config',message});
+      }
       if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
         try {
-          const templates=await sizeTemplateCache.get(['size-templates',shopId],()=>vendor.sizeTemplates(shopId));
-          report.sizeTemplate=chooseSizeTemplate(rule,templates,snapshot);
+          const config=await shelvesConfig(vendor,ruleCache);
+          report.sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,
+            loadShopTemplates:()=>sizeTemplateCache.get(['size-templates',shopId],()=>vendor.sizeTemplates(shopId))});
+          if(report.sizeTemplate?.fallbackFromItem)report.warnings.push('商品尺码表缺失，本次使用匹配的店铺尺码表');
         } catch(error){if(isVendorFatal(error))throw error;const message=String(error.message||'读取尺码模板失败');
           report.issues.push(message);report.issueDetails.push({kind:'shop',code:'size_template',message});}
       }

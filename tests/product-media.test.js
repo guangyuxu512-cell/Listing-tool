@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {prepareProductMedia,mediaCache,SQUARE_JPEG,FORMAT_JPEG} from '../src/product-media.js';
+import {prepareProductMedia,mediaCache,SQUARE_JPEG,THREE_FOUR_JPEG,FORMAT_JPEG} from '../src/product-media.js';
 
 function fixture(){
   const calls=[];
@@ -42,4 +42,19 @@ test('图片转存不完整时停止，不把主图冒充 SKU 图',async()=>{
   const f=fixture();f.api.copyImages=async()=>[];
   await assert.rejects(prepareProductMedia(f),/未能读取某张原图/);
   assert.equal(f.snapshot.specGroups[0].values[1].url,'');
+});
+
+test('需要 3:4 主图时仅处理商品自己的主图，保留 SKU 图和商品库原图',async()=>{
+  const f=fixture();f.detail.images.push(
+    {image_type:'main',source_url:'https://example.test/main2.jpg'},
+    {image_type:'main',source_url:'https://example.test/main3.jpg'});
+  const original=JSON.stringify({detail:f.detail,snapshot:f.snapshot}),cache=mediaCache();
+  const result=await prepareProductMedia({...f,cache,requireThreeFour:true});
+  assert.equal(result.threeFourImages.length,3);
+  assert.ok(result.threeFourImages.every(url=>url.includes(encodeURIComponent(THREE_FOUR_JPEG))));
+  assert.equal(result.snapshot.specGroups[0].values[1].url,'');
+  assert.equal(JSON.stringify({detail:f.detail,snapshot:f.snapshot}),original);
+  const calls=f.calls.length;await prepareProductMedia({...f,cache,requireThreeFour:true});
+  assert.equal(f.calls.length,calls);
+  await assert.rejects(prepareProductMedia({...fixture(),requireThreeFour:true}),/至少 3 张/);
 });

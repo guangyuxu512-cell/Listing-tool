@@ -1,10 +1,10 @@
 // Rules which apply to the chosen shop/category and cannot be inferred from a
 // previous product preflight or from a different shop.
-export function platformRuleIssues(rule,snapshot){
+export function platformRuleIssues(rule,snapshot,{mainImageCount=0}={}){
   const issues=[];
   const add=(code,message,tab)=>issues.push({kind:'compatibility',code,message,...(tab?{tab}:{})});
-  if(rule?.mainImageThreeFourRule?.required===true)
-    add('main_image_three_four','此类目需要 3:4 主图，上架工具暂不支持该素材','images');
+  if(rule?.mainImageThreeFourRule?.required===true&&mainImageCount<3)
+    add('main_image_three_four','此类目需要至少 3 张可用主图以生成 3:4 主图','images');
   if(rule?.goldPriceRule?.required===true)
     add('gold_price_unsupported','此类目需要金价信息，当前程序尚不支持');
   if(rule?.skuRule?.skuClassificationRule?.enable===true&&rule.skuRule.skuClassificationRule.required===true)
@@ -26,12 +26,6 @@ export function platformRuleIssues(rule,snapshot){
     if(missing)issues.push({kind:'product',code:'sku_images_missing',tab:'sku',
       message:`此类目要求 SKU 图片，${missing} 个启用的 SKU 缺图`});
   }
-  const after=rule?.afterSaleService;
-  if(after?.supplyDayReturnRule?.support===true&&Array.isArray(after.supplyDayReturnRule.options)&&
-      !after.supplyDayReturnRule.options.some(option=>String(option?.value)==='7-1'))
-    add('after_sale_option','此类目的售后选项与当前上架设置不匹配');
-  if(after?.threeGuaranteesRule?.support===true&&after.threeGuaranteesRule.required===true)
-    add('after_sale_guarantee','此类目需要三包服务，上架工具尚未配置');
   return issues;
 }
 

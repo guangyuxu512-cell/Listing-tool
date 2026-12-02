@@ -2,12 +2,17 @@ import {validSaleType} from './sale-mode.js';
 
 const text=value=>String(value??'').trim();
 
-export function validatePayload(payload,{shopId,freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType}){
+export function validatePayload(payload,{shopId,freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType,
+  threeFourImages,afterSale}){
   const param=payload?.shopShelvesParams?.[0],item=param?.itemParam?.[0],u=payload?.upsertDouYinData;
   if(!validSaleType(saleType)||payload?.saleType!==saleType||u?.saleType!==saleType)throw new Error('商品上架方式检查未通过');
   if(payload?.mainVideo || u?.mainVideo)throw new Error('商品包含未核实的视频素材');
   if(text(payload?.product?.whiteGroundImage)||text(u?.whiteGroundImage)||text(payload?.whiteGroundImage))
     throw new Error('白底图未清空，已停止提交');
+  if(threeFourImages && (JSON.stringify(payload?.mainImageThreeFour)!==JSON.stringify(threeFourImages)||
+      JSON.stringify(u?.mainImageThreeFour)!==JSON.stringify(threeFourImages)))throw new Error('3:4 主图检查未通过');
+  if(afterSale && (JSON.stringify(payload?.product?.afterSaleService)!==JSON.stringify(afterSale)||
+      JSON.stringify(u?.afterSaleService)!==JSON.stringify(afterSale)))throw new Error('售后配置检查未通过');
   if(String(param?.shopId)!==shopId||String(param?.costTemplateId)!==freightId||
       String(item?.itemSpuId)!==carrier.spu||String(payload?.coId)!==carrier.co ||
       String(payload?.shopReleaseInfo?.shopId)!==shopId || String(payload?.shopReleaseInfo?.itemSpuId)!==carrier.spu ||

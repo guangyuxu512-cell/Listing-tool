@@ -8,6 +8,8 @@ const READ_PATHS=new Set(['/api/goods/buyer/partnerSpu/queryChannelPartnerSpuLis
   '/api/goods/goChannelGoodsDouyin/queryPlatformData','/api/goods/goods/goGoodsDouyin/queryBaseData',
   '/api/goods/shelves/mxStoresInformation/selectStoresInfo','/api/goods/goods/goGoodsDouyin/queryBrandList',
   '/api/goods/goods/goGoodsDouyin/queryProductUpdateRule','/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
+  '/api/goods/goods/goItemShelvesTemplate/queryConfigTemplateListV2',
+  '/api/goods/shelvesTemplate/matchShelvesCateTemplateByCategory',
   '/api/goods/goods/goGoodsDouyin/categoryForecastDyWithNameAndMainImageV2',
   '/api/goods/shelves/itemSpuShelves/queryShelvesProgres',
   '/api/goods/goods/goShelvesBatch/listV2','/api/goods/goods/goShelvesBatch/asyncLoadGoodsAndShopInfo']);
@@ -92,6 +94,16 @@ export class VendorApi {
   async sizeTemplates(shopId){
     return this.request('/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
       {query:{shopId,pageSize:1000,pageNum:0,templateType:'size_info'}});
+  }
+  async shelvesConfigs(){
+    return this.request('/api/goods/goods/goItemShelvesTemplate/queryConfigTemplateListV2');
+  }
+  async afterSaleTemplate(category,templateId){
+    if(!Array.isArray(category)||!category.length||category.some(id=>!/^\d{1,30}$/.test(String(id))))
+      throw new Error('商品类目无效，无法匹配售后配置');
+    return this.request('/api/goods/shelvesTemplate/matchShelvesCateTemplateByCategory',{
+      method:'POST',body:{categoryData:category.map(String),contentType:'AFTER_SALE',
+        shelvesTemplateId:safeId(templateId,'铺货配置 ID')}});
   }
   async supplier(carrier,{signal}={}){return this.request('/api/goods/goods/goGoodsDouyin/queryBaseData',{signal,query:{itemSpuId:carrier.spu,
     itemCoId:carrier.co,shelvesType:'DISTRIBUTION',originator:'CHANNEL'}});}

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chooseSizeTemplate,applySizeTemplate} from '../src/size-template.js';
+import {chooseSizeTemplate,resolveSizeTemplate,applySizeTemplate} from '../src/size-template.js';
 
 const rule={componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:true,supportTemplateSubType:'shoes'}};
 const snapshot={specGroups:[{name:'颜色',values:[{name:'白色'}]},
@@ -27,4 +27,27 @@ test('提交使用选中店铺模板，清除从旧商品带来的尺码表',()=
   assert.equal(payload.upsertDouYinData.skuInfo.goodsSku[0].label,'颜色');
   applySizeTemplate(payload,null);
   assert.deepEqual(payload.shopShelvesParams[0].itemParam[0],{});
+});
+
+test('商品尺码表只使用当前商品的真实尺码数据，不读取其他商品模板',async()=>{
+  const chart={specList:[{headColumn:true,labelName:'尺码'},{labelName:'胸围'}],
+    detailList:[{'尺码':'S','胸围':'90'},{'尺码':'M','胸围':'94'}]};
+  const detail={sizeTemplateData:chart};let reads=0;
+  const chosen=await resolveSizeTemplate({rule,snapshot,detail,mode:'ITEM',loadShopTemplates:async()=>{reads++;return {};}});
+  assert.equal(chosen.type,'ITEM');assert.equal(reads,0);
+  const payload={shopShelvesParams:[{itemParam:[{sizeInfoTemplateId:'other-product'}]}],upsertDouYinData:{}};
+  applySizeTemplate(payload,chosen);
+  assert.equal(payload.shopShelvesParams[0].itemParam[0].sizeInfoTemplateId,undefined);
+  assert.deepEqual(payload.upsertDouYinData.sizeTemplateData,chart);
+  assert.notEqual(payload.upsertDouYinData.sizeTemplateData,chart);
+  await assert.rejects(resolveSizeTemplate({rule,snapshot,detail:{sizeTemplateData:{...chart,detailList:chart.detailList.slice(0,1)}},
+    mode:'ITEM',loadShopTemplates:async()=>({})}),/与实际 SKU 尺码不匹配/);
+});
+
+test('商品没有尺码表时只回退到目标店完整匹配的店铺模板',async()=>{
+  const chosen=await resolveSizeTemplate({rule,snapshot,detail:{},mode:'ITEM',
+    loadShopTemplates:async()=>({sizeTemplateList:[template('this-shop')]})});
+  assert.deepEqual(chosen,{id:'this-shop',name:'模板 this-shop',type:'SHOP',fallbackFromItem:true});
+  await assert.rejects(resolveSizeTemplate({rule,snapshot,detail:{},mode:'ITEM',
+    loadShopTemplates:async()=>({sizeTemplateList:[template('wrong','shoes',['S'])]})}),/没有与商品尺码完整对应/);
 });

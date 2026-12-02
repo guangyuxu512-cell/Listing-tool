@@ -42,3 +42,44 @@ test('跨店复用商品检查时，为目标店匹配自己的尺码模板',asy
     assert.equal(result.payload.shopShelvesParams[0].itemParam[0].sizeInfoTemplateId,'target-template');
   }
 });
+
+test('同账号两店分别核对三包，3:4 图来自本商品且不带旧白底图',async()=>{
+  const category=[{id:'11',name:'类目'}],carrier={spu:'123',co:'456'};
+  const detail={product:{product_id:'manual:12345678',title:'测试商品'},images:[0,1,2].map(index=>({image_type:'main',sort_order:index,
+    source_url:`https://images.sursung.com/${index}.jpg`})),sourceAttributes:[],targetAttributes:[]};
+  const snapshot={version:'a'.repeat(64),specGroups:[{name:'尺码',values:[{id:'v',name:'M',url:''}]}],
+    skus:[{specIds:['v'],price:'10',stock:4,merchantCode:'code',enabled:true}]};
+  const api={store:async(_carrier,shopId)=>({shopId,supplierId:'456'}),
+    platform:async()=>({id:'1',itemSpuId:'123',itemCoId:'456',categoryData:['11']}),
+    resizeImages:async items=>items.map(item=>({oldUrl:item.url,newUrl:item.url+'?style='+encodeURIComponent(item.styleType)})),
+    brand:async()=>({brandId:'5',brandName:'无品牌'}),forecast:async()=>[{categoryId:'11',categoryName:'类目',isLeaf:true}],
+    shelvesConfigs:async()=>[{shopType:'TouTiaoFXG',configTemplateList:[{id:'cfg',templateType:'shelves',content:{sizeTemplateType:'ITEM'}}]}],
+    afterSaleTemplate:async()=>({afterSaleService:{supply_day_return_selector:'7-1',three_guarantees:{service_type:'1',duration:'365'}}}),
+    sizeTemplates:async shop=>({sizeTemplateList:[{templateId:'size-'+shop,templateName:'目标店',templateSubType:'clothes',
+      templateFormData:{specList:[{headColumn:true,labelName:'尺码'}],detailList:[{'尺码':'M'}]}}]}),
+    productRule:async shop=>({...openSkuRule('尺码大小'),mainImageThreeFourRule:{required:true},
+      componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:true,supportTemplateSubType:'clothes'},
+      afterSaleService:{supplyDayReturnRule:{support:true,options:[{value:'7-1'}]},threeGuaranteesRule:{support:true,required:true,
+        options:[{value:'1',optionList:[{value:shop==='101'?'365':'730'}]}]}}})};
+  const fetcher=async url=>({ok:true,json:async()=>url.includes('queryFreightTemplateList')?
+    {success:true,data:{expressTemplateDetailVOS:[{id:'77',templateName:'运费'}]}}:
+    {success:true,data:[{property_id:'0',property_name:'品牌'}]}});
+  const engine=async input=>({coId:'456',categoryData:['11'],saleType:1,product:{whiteGroundImage:'old',afterSaleService:{old:true}},
+    shopShelvesParams:[{shopId:input.store.shopId,costTemplateId:'77',itemParam:[{itemSpuId:'123'}]}],
+    shopReleaseInfo:{shopId:input.store.shopId,itemSpuId:'123'},upsertDouYinData:{saleType:1,whiteGroundImage:'old',
+      afterSaleService:{old:true},shopShelvesFreights:[{shopId:input.store.shopId,data:{id:'77'}}],
+      skuInfo:{goodsSku:[{name:1,label:'尺码大小',value:[{value:2,label:'M',pic:null}]}],
+        goodsSkuDetail:[{price:10,quantity:4,itemNo:'code',douYinSkuDetailExtra:{skuStatus:true},skus:[{kid:1,k:'尺码大小',vid:2,v:'M'}]}]}}});
+  const metadataCache=new BatchCache(),original=JSON.stringify({detail,snapshot});
+  const common={cloud:{skuPlan:mockSkuPlan(()=>snapshot)},api,auth:{accountKey:'b'.repeat(64),token:'x',gwfp:'y'},fetcher,engine,template:{},
+    metadataCache,mediaCache:mediaCache(),isStopped:()=>false,report:{category},detail,snapshot,carrier,supplierSkus:{},requiresSupplier:false,saleType:1,usingPool:false};
+  const first=await prepareListing({...common,target:{shop:{id:'101'},freightId:'77'}});
+  assert.equal(first.payload.mainImageThreeFour.length,3);
+  assert.deepEqual(first.payload.mainImageThreeFour,first.payload.upsertDouYinData.mainImageThreeFour);
+  assert.ok(first.payload.mainImageThreeFour.every(url=>url.includes('w_1200%2Ch_1600')));
+  assert.equal(first.payload.product.whiteGroundImage,'');
+  assert.equal(first.payload.product.afterSaleService.three_guarantees.duration,'365');
+  assert.equal(first.payload.shopShelvesParams[0].itemParam[0].sizeInfoTemplateId,'size-101');
+  await assert.rejects(prepareListing({...common,target:{shop:{id:'102'},freightId:'77'}}),/三包服务或期限不符合/);
+  assert.equal(JSON.stringify({detail,snapshot}),original);
+});

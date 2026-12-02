@@ -9,7 +9,9 @@ import {BatchCache} from './batch-cache.js';
 import {skuRuleIssues} from './spec-rule.js';
 import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues} from './platform-rules.js';
-import {chooseSizeTemplate} from './size-template.js';
+import {resolveSizeTemplate} from './size-template.js';
+import {shelvesConfig,resolveAfterSale} from './listing-settings.js';
+import {selectMainImages} from './product-images.js';
 import {categoryProperties} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
@@ -98,6 +100,7 @@ export class ListingInspector {
     // Refresh only the small rule/template metadata, never the full preflight.
     if(report.reusedCheck && leaf && typeof this.vendor?.productRule==='function'){
       const issues=[];
+      report.warnings=(report.warnings||[]).filter(item=>item!=='商品尺码表缺失，本次使用匹配的店铺尺码表');
       try{
         const [snapshot,detail,properties]=await Promise.all([
           this.cachedCloud.edit(productId),this.cachedCloud.detail(productId),
@@ -111,7 +114,11 @@ export class ListingInspector {
         report.skuCheck=checked.skuCheck||{schemaVersion:1,categoryId:String(leaf),status:'unknown',dimensions:[]};
         report.skuCheckShopId=String(target.shop.id);
         if(checked.status==='checked'&&!checked.cached)report.warnings=[...new Set([...(report.warnings||[]),'当前 Token 没有共享规格规则缓存权限'])];
-        issues.push(...platformRuleIssues(rule,snapshot));
+        issues.push(...platformRuleIssues(rule,snapshot,{mainImageCount:selectMainImages(detail.images).length}));
+        try{
+          issues.push(...(await resolveAfterSale({vendor:this.vendor,cache:this.currentRuleCache,rule,category:report.category})).issues);
+        }catch(error){if(isVendorFatal(error))throw error;issues.push({kind:'compatibility',code:'after_sale_config',
+          message:String(error.message||'读取聚水潭售后配置失败')});}
         issues.unshift(...(skuPlan?skuRuleIssues(skuPlan):[{kind:'platform',code:'sku_rule_unknown',tab:'sku',message:'平台未返回销售规格规则'}]));
         const data=mergePlatformAttributes(mergePlatformAttributes(detail,report.supplierAttributes||[]),
           [{id:'0',name:'品牌',values:['无品牌']}]);
@@ -120,8 +127,10 @@ export class ListingInspector {
         report.warnings=[...new Set([...(report.warnings||[]),...attrs.warnings])];
         if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule.sizeTemplateRequired){
           try{
-            const templates=await this.currentRuleCache.get(['size-templates',target.shop.id],()=>this.vendor.sizeTemplates(target.shop.id));
-            report.sizeTemplate=chooseSizeTemplate(rule,templates,snapshot);
+            const config=await shelvesConfig(this.vendor,this.currentRuleCache);
+            report.sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,
+              loadShopTemplates:()=>this.currentRuleCache.get(['size-templates',target.shop.id],()=>this.vendor.sizeTemplates(target.shop.id))});
+            if(report.sizeTemplate?.fallbackFromItem)report.warnings=[...new Set([...(report.warnings||[]),'商品尺码表缺失，本次使用匹配的店铺尺码表'])];
             report.sizeTemplateShopId=String(target.shop.id);report.sizeTemplateAccountMatches=true;
           }catch(error){if(isVendorFatal(error))throw error;issues.push({kind:'shop',code:'size_template',
             message:String(error.message||'读取尺码模板失败')});}

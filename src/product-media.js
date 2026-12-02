@@ -1,9 +1,11 @@
 import {isVendorFatal} from './vendor-fatal.js';
+import {selectMainImages} from './product-images.js';
 
 // These styles and response mappings match 聚水潭's own image tools. Main and
 // SKU pictures retain the original content with padding; detail images keep
 // their original aspect ratio. No product-library write is performed.
 const SQUARE_JPEG='image/resize,m_pad,w_1200,h_1200,color_FFFFFF/format,jpg';
+const THREE_FOUR_JPEG='image/resize,m_pad,w_1200,h_1600,color_FFFFFF/format,jpg';
 const FORMAT_JPEG='image/format,jpg';
 const BATCH=20;
 
@@ -84,7 +86,7 @@ async function styleImages(api,requests,cache,signal){
   }
 }
 
-export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(),signal}){
+export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(),signal,requireThreeFour=false}){
   stopped(signal);
   const images=(Array.isArray(detail.images)?detail.images:[]).map(item=>({...item}));
   const specGroups=(Array.isArray(snapshot.specGroups)?snapshot.specGroups:[]).map(group=>({...group,
@@ -99,6 +101,8 @@ export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(
     const url=imageUrl(value.url,'SKU 图');
     if(url)refs.push({owner:value,key:'url',url,role:'sku'});
   }
+  const mainRefs=requireThreeFour?selectMainImages(images).map(image=>refs.find(ref=>ref.role==='main'&&ref.url===image.source_url)):[];
+  if(requireThreeFour&&(mainRefs.length<3||mainRefs.some(ref=>!ref)))throw new Error('生成 3:4 主图需要至少 3 张可用主图');
   await copyImages(api,refs.map(ref=>ref.url),cache,signal);
   const requests=[];
   for(const ref of refs){
@@ -106,10 +110,12 @@ export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(
     ref.style=ref.role==='main'||ref.role==='sku'?SQUARE_JPEG:needsJpegFormat(ref.url)?FORMAT_JPEG:'';
     if(ref.style)requests.push({url:ref.copied,style:ref.style});
   }
+  for(const ref of mainRefs)requests.push({url:ref.copied,style:THREE_FOUR_JPEG});
   await styleImages(api,requests,cache,signal);
   for(const ref of refs)ref.owner[ref.key]=ref.style?cache.styles.get(JSON.stringify([ref.copied,ref.style])):ref.copied;
+  const threeFourImages=mainRefs.map(ref=>cache.styles.get(JSON.stringify([ref.copied,THREE_FOUR_JPEG])));
   stopped(signal);
-  return {detail:{...detail,images},snapshot:{...snapshot,specGroups}};
+  return {detail:{...detail,images},snapshot:{...snapshot,specGroups},threeFourImages};
 }
 
-export {SQUARE_JPEG,FORMAT_JPEG};
+export {SQUARE_JPEG,THREE_FOUR_JPEG,FORMAT_JPEG};
