@@ -88,6 +88,38 @@ test('商品库未保存类目属性时，使用聚水潭原商品的真实资�
   assert.ok(report.supplierAttributes.some(attr=>attr.name==='品牌'&&attr.values[0]==='无品牌'));
 });
 
+test('真实原货源尺码与售后可用于预检，未对应的 SKU 必须报告',async()=>{
+  const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='货源编码';
+  const sizes={version:'a'.repeat(64),specGroups:[{name:'尺码',values:[{id:'s',name:'38-39'},{id:'m',name:'40-41'}]}],
+    skus:[{specIds:['s'],price:'10',stock:10,merchantCode:'code-s',enabled:true},
+      {specIds:['m'],price:'10',stock:10,merchantCode:'code-m',enabled:true}]};
+  const rule={...openSkuRule('尺码'),componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:true,
+    sizeDimensions:{requiredDimension:['脚长(cm)']}},afterSaleService:{threeGuaranteesRule:{support:true,required:true,
+      options:[{value:'1',optionList:[{value:'90'}]}]}}};
+  const vendor={productRule:async()=>rule,findSource:async()=>({spu:'s',co:'c'}),
+    detail:async()=>({itemSkuList:[{itemCode:'code-s',spec:'XS码建议38-39脚'},{itemCode:'code-m',spec:'S码建议40-41脚'}]}),
+    supplier:async()=>({categoryData:['1001','1002','1003'],afterSaleService:{three_guarantees:{service_type:'1',duration:'90'}},
+      sizeTemplateData:{specList:[{headColumn:true,labelName:'尺码',required:true},{labelName:'脚长(cm)',required:true}],
+        detailList:[{'尺码':'XS码建议38-39脚','脚长(cm)':'25.8'},{'尺码':'S码建议40-41脚','脚长(cm)':'26.8'}]}}),
+    shelvesConfigs:async()=>[{shopType:'TouTiaoFXG',configTemplateList:[{id:'cfg',templateType:'shelves',
+      content:{sizeTemplateType:'ITEM'}}]}],afterSaleTemplate:async()=>({afterSaleService:null}),
+    sizeTemplates:async()=>({sizeTemplateList:[]})};
+  const fetcher=async url=>{const parsed=new URL(url);if(parsed.pathname.endsWith('/getCategory')){
+    const parent=parsed.searchParams.get('cid');return {ok:true,json:async()=>({success:true,
+      data:branches[parent].map(x=>({id:x.id,name:x.name,parent_id:parent,is_leaf:x.isLeaf,enable:x.enabled}))})};}
+    return {ok:true,json:async()=>({success:true,data:[]})};};
+  const localCloud={...cloud,detail:async()=>detail,edit:async()=>sizes,skuPlan:mockSkuPlan(()=>sizes)};
+  const args={cloud:localCloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,
+    productId:'manual:123456789',fetcher};
+  const good=await inspectProduct(args);
+  assert.deepEqual(good.issues,[]);assert.equal(good.sizeTemplate.type,'ITEM');
+  assert.deepEqual(good.sizeTemplate.data.detailList,[{'尺码':'38-39','脚长(cm)':'25.8'},
+    {'尺码':'40-41','脚长(cm)':'26.8'}]);
+  sizes.skus.push({specIds:['s'],price:'10',stock:10,merchantCode:'',enabled:true});
+  const bad=await inspectProduct(args);
+  assert.ok(bad.issues.some(message=>message.includes('1 个 SKU 未能对应原货源')));
+});
+
 test('店铺类目树缺失原类目时，预测只能说明名称，不能代替类目权限',async()=>{
   const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='资料一';
   detail.product.category_path='';detail.sourceCategoryId='';detail.sourceAttributes=[];

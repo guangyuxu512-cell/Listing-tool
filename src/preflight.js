@@ -155,7 +155,7 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
         report.issues.push(issue.message);report.issueDetails.push(issue);
       }
       try{
-        const afterSale=await resolveAfterSale({vendor,cache:ruleCache,rule,category});
+        const afterSale=await resolveAfterSale({vendor,cache:ruleCache,rule,category,snapshot,loadOriginal:async()=>source});
         for(const issue of afterSale.issues){report.issues.push(issue.message);report.issueDetails.push(issue);}
       }catch(error){
         if(isVendorFatal(error))throw error;
@@ -165,7 +165,8 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
       if(rule.componentTemplateRule?.sizeTemplateIsShow && rule.componentTemplateRule?.sizeTemplateRequired){
         try {
           const config=await shelvesConfig(vendor,ruleCache);
-          report.sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,
+          report.sizeTemplate=await resolveSizeTemplate({rule,snapshot,detail,mode:config?.sizeTemplateType,category,
+            loadOriginal:async()=>source,
             loadShopTemplates:()=>sizeTemplateCache.get(['size-templates',shopId],()=>vendor.sizeTemplates(shopId))});
           if(report.sizeTemplate?.fallbackFromItem)report.warnings.push('商品尺码表缺失，本次使用匹配的店铺尺码表');
         } catch(error){if(isVendorFatal(error))throw error;const message=String(error.message||'读取尺码模板失败');

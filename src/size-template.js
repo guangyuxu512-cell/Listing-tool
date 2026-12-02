@@ -1,3 +1,6 @@
+import {originalSizeChart} from './original-source.js';
+import {isVendorFatal} from './vendor-fatal.js';
+
 const text=value=>String(value??'').trim();
 const clean=value=>text(value).replace(/\s+/g,'');
 
@@ -49,7 +52,7 @@ export function chooseSizeTemplate(rule,response,snapshot){
 
 // ITEM requires the actual product's measurements, not the reused carrier's
 // table. If no product table exists, retain the existing verified shop matching.
-export async function resolveSizeTemplate({rule,snapshot,detail,mode='',loadShopTemplates}){
+export async function resolveSizeTemplate({rule,snapshot,detail,mode='',category,loadOriginal,loadShopTemplates}){
   if(!rule?.componentTemplateRule?.sizeTemplateIsShow||!rule.componentTemplateRule.sizeTemplateRequired)return null;
   if(mode&&mode!=='ITEM'&&mode!=='SHOP')throw new Error('聚水潭尺码表类型无法识别');
   let table=detail?.sizeTemplateData??snapshot?.sizeTemplateData;
@@ -58,7 +61,19 @@ export async function resolveSizeTemplate({rule,snapshot,detail,mode='',loadShop
     if(!matchesForm(table,requiredSizes(snapshot)))throw new Error('商品尺码表与实际 SKU 尺码不匹配');
     return {type:'ITEM',data:structuredClone(table)};
   }
-  const shop=chooseSizeTemplate(rule,await loadShopTemplates(),snapshot);
+  let originalReason='';
+  if(mode==='ITEM'&&typeof loadOriginal==='function'){
+    const original=originalSizeChart(await loadOriginal(),snapshot,category,rule);
+    if(original.chart)return {type:'ITEM',data:original.chart,fromOriginal:true};
+    originalReason=original.reason;
+  }
+  let shop;
+  try{shop=chooseSizeTemplate(rule,await loadShopTemplates(),snapshot);}
+  catch(error){
+    if(isVendorFatal(error))throw error;
+    if(originalReason)throw new Error(originalReason+'；'+String(error.message||'店铺尺码表不可用'));
+    throw error;
+  }
   return {...shop,type:'SHOP',fallbackFromItem:mode==='ITEM'};
 }
 

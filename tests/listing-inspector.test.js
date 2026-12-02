@@ -4,7 +4,7 @@ import {ListingInspector} from '../src/listing-inspector.js';
 import {makeCheckCache} from '../src/check-cache.js';
 import {checkReports} from '../src/listing-feedback.js';
 import {SharedProductChecks} from '../src/shared-product-checks.js';
-import {mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
+import {openSkuRule,mockSkuPlan} from './fixtures/sku-rule-test-helper.js';
 
 const group='12345678-1234-1234-1234-123456789012',accountKey='a'.repeat(64),version='b'.repeat(64);
 const ids=['manual:12345678','manual:23456789'],target={shop:{id:'101',name:'测试店'},groupId:group,productIds:ids};
@@ -117,6 +117,33 @@ test('50 家店复用旧通过记录时仅刷新一次原货源属性，避免�
   const feedback=checkReports(written,undefined,{accountKey});
   assert.equal(feedback.length,50);assert.ok(feedback.every(item=>item.status==='ready'));
   assert.ok(feedback.every(item=>item.checkCache.supplierAttributes[0].values[0]==='原商品材质'));
+});
+
+test('50 店复用旧预检时并发读取同一原货源一次，三包仍按各店规则核对',async()=>{
+  const sharedChecks=new SharedProductChecks();let sourceReads=0;
+  const row={productId:ids[0],shopId:'101',groupId:group,version,stage:'check',status:'ready',stale:false,
+    observedAt:new Date().toISOString(),issues:[],checkCache:makeCheckCache(report(ids[0]),accountKey)};
+  const sizes={version,category:[{id:'10',name:'家居'}],specGroups:[{name:'尺码',values:[{id:'s',name:'38-39'}]}],
+    skus:[{specIds:['s'],merchantCode:'source-sku',price:'10',stock:3,enabled:true}]};
+  const sharedCloud={...cloud,edit:async()=>structuredClone(sizes),skuPlan:mockSkuPlan(()=>sizes),detail:async id=>({
+    product:{product_id:id,source_platform:'jushuitan',source_product_id:'真实资料编码'},targetAttributes:[],sourceAttributes:[]})};
+  const vendor={findSource:async()=>{sourceReads++;await new Promise(resolve=>setTimeout(resolve,10));return {spu:'123',co:'456'};},
+    detail:async()=>({itemSkuList:[{itemCode:'source-sku',spec:'XS码建议38-39脚'}]}),
+    supplier:async()=>({categoryData:['10'],afterSaleService:{three_guarantees:{service_type:'1',duration:'90'}},
+      sizeTemplateData:{specList:[{headColumn:true,labelName:'尺码',required:true},{labelName:'脚长(cm)',required:true}],
+        detailList:[{'尺码':'XS码建议38-39脚','脚长(cm)':'25.8'}]}}),
+    shelvesConfigs:async()=>[{shopType:'TouTiaoFXG',configTemplateList:[{id:'cfg',templateType:'shelves',content:{sizeTemplateType:'ITEM'}}]}],
+    afterSaleTemplate:async()=>({afterSaleService:null}),sizeTemplates:async()=>{throw new Error('不应读取店铺尺码表');},
+    productRule:async shop=>({...openSkuRule('尺码'),componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:true,
+      sizeDimensions:{requiredDimension:['脚长(cm)']}},afterSaleService:{threeGuaranteesRule:{support:true,required:true,
+        options:[{value:'1',optionList:[{value:Number(shop)%2?'90':'365'}]}]}}})};
+  const make=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher:propertyFetcher,
+    sharedChecks,history:async()=>[row],inspect:async()=>{throw new Error('不应重复商品预检');}});
+  const results=await Promise.all(Array.from({length:50},(_,i)=>make().check({...target,shop:{id:String(201+i)}},ids[0])));
+  assert.equal(sourceReads,1);
+  assert.equal(results.filter(result=>result.issues.length===0).length,25);
+  assert.equal(results.filter(result=>result.issues.some(message=>message.includes('三包服务或期限不符合'))).length,25);
+  assert.ok(results.every(result=>result.sizeTemplate?.data?.detailList?.[0]?.['脚长(cm)']==='25.8'));
 });
 
 test('旧的商品库通过记录在 50 家店并发时共用资料，但逐店核对 SKU 规则',async()=>{
