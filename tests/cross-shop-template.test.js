@@ -30,16 +30,20 @@ test('跨店复用商品检查时，为目标店匹配自己的尺码模板',asy
       skuInfo:{goodsSku:[{name:1,label:'尺码大小',value:[{value:2,label:'M',pic:null}]}],
         goodsSkuDetail:[{price:10,quantity:4,itemNo:'code',douYinSkuDetailExtra:{skuStatus:true},
           skus:[{kid:1,k:'尺码大小',vid:2,v:'M'}]}]}}});
-  for(const sizeTemplate of [{id:'source-template'},null]){
+  for(const [sizeTemplate,missingCode] of [[{id:'source-template'},false],[null,true]]){
     calls.length=0;
-    const result=await prepareListing({cloud:{skuPlan:mockSkuPlan(()=>snapshot)},api,
+    const current=structuredClone(snapshot);if(missingCode)current.skus[0].merchantCode='';
+    const before=JSON.stringify(current);
+    const result=await prepareListing({cloud:{skuPlan:mockSkuPlan(()=>current)},api,
       auth:{accountKey:'b'.repeat(64),token:'x',gwfp:'y'},fetcher,engine,template:{},
       metadataCache:new BatchCache(),mediaCache:mediaCache(),isStopped:()=>false,
       target:{shop:{id:'102'},freightId:'77'},report:{category,reusedCheck:true,sizeTemplate,
-        sizeTemplateShopId:'101',sizeTemplateAccountMatches:true},detail,snapshot,carrier,supplierSkus:{},
+        sizeTemplateShopId:'101',sizeTemplateAccountMatches:true},detail,snapshot:current,carrier,supplierSkus:{},
       requiresSupplier:false,saleType:1,usingPool:false});
     assert.deepEqual(calls,[['rule','102'],['templates','102']]);
     assert.equal(result.payload.shopShelvesParams[0].itemParam[0].sizeInfoTemplateId,'target-template');
+    if(missingCode)assert.match(result.payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].itemNo,/^RUU-[a-f0-9]{24}$/);
+    assert.equal(JSON.stringify(current),before);
   }
 });
 
@@ -90,7 +94,7 @@ test('最终提交使用原货源尺码和售后，不使用承载商品的数�
     images:[0,1,2].map(index=>({image_type:'main',sort_order:index,source_url:`https://images.sursung.com/${index}.jpg`})),
     sourceAttributes:[],targetAttributes:[]};
   const snapshot={version:'a'.repeat(64),specGroups:[{name:'尺码',values:[{id:'v',name:'38-39',url:''}]}],
-    skus:[{specIds:['v'],price:'10',stock:4,merchantCode:'original-sku',enabled:true}]};
+    skus:[{specIds:['v'],price:'10',stock:4,merchantCode:'',enabled:true}]};
   const api={store:async()=>({shopId:'101',supplierId:'456'}),
     platform:async()=>({id:'1',itemSpuId:'123',itemCoId:'456',sizeTemplateData:{wrongCarrier:true},sizeTemplateImage:'https://example.test/other.jpg',
       afterSaleService:{three_guarantees:{service_type:'1',duration:'999'}}}),
@@ -124,6 +128,7 @@ test('最终提交使用原货源尺码和售后，不使用承载商品的数�
   assert.equal(result.payload.product.afterSaleService.three_guarantees.duration,'90');
   assert.deepEqual(result.payload.upsertDouYinData.sizeTemplateData.detailList,[{'尺码':'38-39','脚长(cm)':'25.8'}]);
   assert.equal(result.payload.upsertDouYinData.sizeTemplateImage,'https://images.sursung.com/original-size.jpg');
+  assert.match(result.payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].itemNo,/^RUU-[a-f0-9]{24}$/);
   assert.equal(result.payload.product.sizeTemplateImage,'https://images.sursung.com/original-size.jpg');
   assert.equal(result.payload.product.whiteGroundImage,'');
   assert.equal(JSON.stringify({detail,snapshot}),before);

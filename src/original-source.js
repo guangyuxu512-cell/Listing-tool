@@ -21,43 +21,57 @@ function sourceByCode(original){
   return result.size?result:null;
 }
 
-export function originalAfterSale(source,snapshot,category){
+export function originalAfterSale(source,category){
   const original=originalForCategory(source,category),service=original?.afterSaleService;
-  if(!service?.three_guarantees)return {service:null,unmatched:0};
-  const codes=sourceByCode(original),active=(snapshot?.skus||[]).filter(row=>row.enabled!==false);
-  if(!codes||!active.length)return {service:null,unmatched:active.length||1};
-  const unmatched=active.filter(row=>!text(row.merchantCode)||!codes.has(text(row.merchantCode))).length;
-  return {service:unmatched?null:service,unmatched};
+  return service?.three_guarantees?service:null;
 }
 
-// Relate every target SKU to its real source before using its measurements.
+// A size belongs to the size dimension, not to each colour/size SKU. Existing
+// source SKU codes can establish a name mapping, but are not required when the
+// original product's chart itself identifies the requested size unambiguously.
+function matchesSizeLabel(label,target){
+  label=clean(label);target=clean(target);
+  if(label===target)return true;
+  if(!/^\d{1,3}[-/~]\d{1,3}$/.test(target))return false;
+  let start=label.indexOf(target);
+  while(start>=0){
+    const before=label[start-1]||'',after=label[start+target.length]||'';
+    if(!/\d/.test(before)&&!/\d/.test(after))return true;
+    start=label.indexOf(target,start+1);
+  }
+  return false;
+}
+
 export function originalSizeChart(source,snapshot,category,rule){
   const original=originalForCategory(source,category),codes=sourceByCode(original);
-  if(!original?.sizeTemplateData||!codes)return {chart:null,reason:''};
+  if(!original?.sizeTemplateData)return {chart:null,reason:''};
   let form=original.sizeTemplateData;
   if(typeof form==='string')try{form=JSON.parse(form);}catch{return {chart:null,reason:'原货源尺码表格式无效'};}
+  const columns=Array.isArray(form?.specList)?form.specList:[],heads=columns.filter(col=>col?.headColumn&&text(col.labelName));
+  if(heads.length!==1||!Array.isArray(form?.detailList))return {chart:null,reason:'原货源尺码表格式无效'};
+  const head=text(heads[0].dataLabelName||heads[0].labelName);
   const groups=snapshot?.specGroups||[];
   const dimensions=groups.map((group,index)=>({group,index})).filter(({group})=>/尺码|鞋码|码数/.test(text(group.name)));
   const active=(snapshot?.skus||[]).filter(row=>row.enabled!==false);
   if(dimensions.length!==1||!active.length)return {chart:null,reason:''};
   const {group,index}=dimensions[0],values=new Map((group.values||[]).map(value=>[text(value.id),clean(value.name)]));
   const required=new Set(),mapped=new Map();
-  const unmatched=active.filter(sku=>!text(sku.merchantCode)||!codes.has(text(sku.merchantCode))).length;
-  if(unmatched)return {chart:null,reason:'原货源尺码表有数据，但 '+unmatched+' 个 SKU 未能对应原货源'};
   for(const sku of active){
     const target=values.get(text(sku.specIds?.[index]));
     if(!target)return {chart:null,reason:'商品尺码与 SKU 对应关系不完整'};
     required.add(target);
-    const spec=codes.get(text(sku.merchantCode));
+    const spec=codes?.get(text(sku.merchantCode));
     if(!spec)continue;
     if(mapped.has(target)&&mapped.get(target)!==spec)return {chart:null,reason:'同一商品尺码对应多个原货源尺码'};
     mapped.set(target,spec);
   }
-  if([...required].some(size=>!mapped.has(size)))return {chart:null,reason:'部分商品尺码无法对应原货源'};
+  for(const target of required){
+    if(mapped.has(target))continue;
+    const matches=form.detailList.filter(row=>matchesSizeLabel(row?.[head],target));
+    if(matches.length!==1)return {chart:null,reason:'商品尺码无法唯一对应原尺码表'};
+    mapped.set(target,clean(matches[0]?.[head]));
+  }
   if(new Set([...mapped.values()]).size!==mapped.size)return {chart:null,reason:'多个商品尺码对应同一原货源尺码'};
-  const columns=Array.isArray(form?.specList)?form.specList:[],heads=columns.filter(col=>col?.headColumn&&text(col.labelName));
-  if(heads.length!==1||!Array.isArray(form?.detailList))return {chart:null,reason:'原货源尺码表格式无效'};
-  const head=text(heads[0].dataLabelName||heads[0].labelName);
   const mandatory=columns.filter(col=>!col?.headColumn&&col?.required).map(col=>text(col.dataLabelName||col.labelName)).filter(Boolean);
   if((rule?.componentTemplateRule?.sizeDimensions?.requiredDimension||[]).length&&!mandatory.length)
     return {chart:null,reason:'原货源尺码表缺少必填尺寸'};
