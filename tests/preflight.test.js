@@ -88,7 +88,7 @@ test('商品库未保存类目属性时，使用聚水潭原商品的真实资�
   assert.ok(report.supplierAttributes.some(attr=>attr.name==='品牌'&&attr.values[0]==='无品牌'));
 });
 
-test('真实原货源尺码与售后可用于预检，未对应的 SKU 必须报告',async()=>{
+test('原商品尺码与售后可用于预检，缺 SKU 编码不会拦截',async()=>{
   const detail=sample();detail.product.source_platform='jushuitan';detail.product.source_product_id='货源编码';
   const sizes={version:'a'.repeat(64),specGroups:[{name:'尺码',values:[{id:'s',name:'38-39'},{id:'m',name:'40-41'}]}],
     skus:[{specIds:['s'],price:'10',stock:10,merchantCode:'code-s',enabled:true},
@@ -115,9 +115,12 @@ test('真实原货源尺码与售后可用于预检，未对应的 SKU 必须报
   assert.deepEqual(good.issues,[]);assert.equal(good.sizeTemplate.type,'ITEM');
   assert.deepEqual(good.sizeTemplate.data.detailList,[{'尺码':'38-39','脚长(cm)':'25.8'},
     {'尺码':'40-41','脚长(cm)':'26.8'}]);
-  sizes.skus.push({specIds:['s'],price:'10',stock:10,merchantCode:'',enabled:true});
-  const bad=await inspectProduct(args);
-  assert.ok(bad.issues.some(message=>message.includes('1 个 SKU 未能对应原货源')));
+  sizes.skus[0].merchantCode='';
+  const noCode=await inspectProduct(args);
+  assert.deepEqual(noCode.issues,[]);assert.equal(noCode.sizeTemplate.type,'ITEM');
+  sizes.specGroups[0].values[0].name='42-43';
+  const missingSize=await inspectProduct(args);
+  assert.ok(missingSize.issues.some(message=>message.includes('尺码无法唯一对应原尺码表')));
 });
 
 test('店铺类目树缺失原类目时，预测只能说明名称，不能代替类目权限',async()=>{

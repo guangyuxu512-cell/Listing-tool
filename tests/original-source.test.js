@@ -21,46 +21,62 @@ const rule={componentTemplateRule:{sizeTemplateIsShow:true,sizeTemplateRequired:
   sizeDimensions:{requiredDimension:['脚长(cm)']}},afterSaleService:{threeGuaranteesRule:{support:true,required:true,
     options:[{value:'1',optionList:[{value:'90'}]}]}}};
 
-test('原商品尺码表按真实 SKU 编码转换名称，脚长保留原始值',async()=>{
-  const complete=structuredClone(snapshot);complete.skus.pop();
-  const before=JSON.stringify({source,snapshot:complete});let shopRead=0;
-  const result=await resolveSizeTemplate({rule,snapshot:complete,detail:{},category,mode:'ITEM',loadOriginal:async()=>source,
+test('同一尺码下部分 SKU 无编码时仍使用原商品的真实尺寸',async()=>{
+  const before=JSON.stringify({source,snapshot});let shopRead=0;
+  const result=await resolveSizeTemplate({rule,snapshot,detail:{},category,mode:'ITEM',loadOriginal:async()=>source,
     loadShopTemplates:async()=>{shopRead++;return {};}});
   assert.equal(result.type,'ITEM');assert.equal(result.fromOriginal,true);assert.equal(shopRead,0);
   assert.equal(result.image,'https://images.sursung.com/original-size.jpg');
   assert.deepEqual(result.data.detailList,[{'尺码':'38-39','脚长(cm)':'25.8'},{'尺码':'40-41','脚长(cm)':'26.8'}]);
-  assert.equal(JSON.stringify({source,snapshot:complete}),before);
+  assert.equal(JSON.stringify({source,snapshot}),before);
+});
+
+test('没有 SKU 编码时按原商品尺码表中的明确尺码匹配',()=>{
+  const noCodes=structuredClone(snapshot);
+  for(const sku of noCodes.skus)sku.merchantCode='';
+  assert.deepEqual(originalSizeChart(source,noCodes,category,rule).chart.detailList,
+    [{'尺码':'38-39','脚长(cm)':'25.8'},{'尺码':'40-41','脚长(cm)':'26.8'}]);
+  const exact=structuredClone(source);
+  exact.original.skuSpecs=[];
+  exact.original.sizeTemplateData.detailList=[{'尺码':'38-39','脚长(cm)':'25.8'},
+    {'尺码':'40-41','脚长(cm)':'26.8'}];
+  assert.deepEqual(originalSizeChart(exact,noCodes,category,rule).chart.detailList,
+    [{'尺码':'38-39','脚长(cm)':'25.8'},{'尺码':'40-41','脚长(cm)':'26.8'}]);
 });
 
 test('尺码或类目不能证明对应、原表缺真实尺寸时不猜测',()=>{
   assert.equal(originalSizeChart(source,snapshot,[{id:'99'}],rule).chart,null);
-  assert.match(originalSizeChart(source,snapshot,category,rule).reason,/1 个 SKU 未能对应/);
   const complete=structuredClone(snapshot);complete.skus.pop();
   const missing=structuredClone(source);delete missing.original.sizeTemplateData.detailList[1]['脚长(cm)'];
   assert.match(originalSizeChart(missing,complete,category,rule).reason,/缺少必填尺寸/);
   const conflict=structuredClone(source);conflict.original.skuSpecs[1].spec='XS码建议38-39脚';
   assert.match(originalSizeChart(conflict,complete,category,rule).reason,/同一原货源尺码/);
-  const absent=structuredClone(complete);absent.skus[1].merchantCode='unknown';
-  assert.match(originalSizeChart(source,absent,category,rule).reason,/未能对应原货源/);
+  const missingSize=structuredClone(complete);missingSize.specGroups[1].values[1].name='42-43';
+  missingSize.skus[1].merchantCode='';
+  assert.match(originalSizeChart(source,missingSize,category,rule).reason,/尺码无法唯一对应/);
+  const ambiguous=structuredClone(source);ambiguous.original.skuSpecs=[];
+  ambiguous.original.sizeTemplateData.detailList.push({'尺码':'另一种38-39脚','脚长(cm)':'26'});
+  const noCodes=structuredClone(snapshot);for(const sku of noCodes.skus)sku.merchantCode='';
+  assert.match(originalSizeChart(ambiguous,noCodes,category,rule).reason,/尺码无法唯一对应/);
+  ambiguous.original.sizeTemplateData.detailList[0]['尺码']='建议138-39脚';
+  ambiguous.original.sizeTemplateData.detailList[2]['尺码']='建议38-390脚';
+  assert.match(originalSizeChart(ambiguous,noCodes,category,rule).reason,/尺码无法唯一对应/);
 });
 
-test('原货源三包仅适用于全部 SKU 可对应的商品，并逐店验证期限',async()=>{
-  assert.deepEqual(originalAfterSale(source,snapshot,category),{service:null,unmatched:1});
-  const complete=structuredClone(snapshot);complete.skus.pop();
+test('同一原商品的三包按商品读取，不要求每个 SKU 有编码，并逐店验证期限',async()=>{
+  assert.deepEqual(originalAfterSale(source,category),source.original.afterSaleService);
+  assert.equal(originalAfterSale(source,[{id:'99'}]),null);
   const vendor={shelvesConfigs:async()=>[{shopType:'TouTiaoFXG',configTemplateList:[
     {id:'cfg',templateType:'shelves',content:{sizeTemplateType:'ITEM'}}]}],afterSaleTemplate:async()=>({afterSaleService:null})};
   const loadOriginal=async()=>source,cache=new BatchCache();
-  const blocked=await resolveAfterSale({vendor,cache,rule,category,snapshot,loadOriginal});
-  assert.match(blocked.issues[0].message,/1 个 SKU 未能对应原货源/);
-  const accepted=await resolveAfterSale({vendor,cache,rule,category,snapshot:complete,loadOriginal});
+  const accepted=await resolveAfterSale({vendor,cache,rule,category,snapshot,loadOriginal});
   assert.deepEqual(accepted.value.three_guarantees,{service_type:'1',duration:'90'});
   assert.deepEqual(accepted.issues,[]);
   const other=structuredClone(rule);other.afterSaleService.threeGuaranteesRule.options[0].optionList=[{value:'365'}];
-  assert.match((await resolveAfterSale({vendor,cache,rule:other,category,snapshot:complete,loadOriginal})).issues[0].message,/不符合/);
+  assert.match((await resolveAfterSale({vendor,cache,rule:other,category,snapshot,loadOriginal})).issues[0].message,/不符合/);
 });
 
 test('50 店并发只复用本账号配置，分别校验原货源三包与商品尺码',async()=>{
-  const complete=structuredClone(snapshot);complete.skus.pop();
   let configReads=0,matchReads=0;
   const vendor={shelvesConfigs:async()=>{configReads++;return [{shopType:'TouTiaoFXG',configTemplateList:[
     {id:'cfg',templateType:'shelves',content:{sizeTemplateType:'ITEM'}}]}];},
@@ -71,8 +87,8 @@ test('50 店并发只复用本账号配置，分别校验原货源三包与商�
     current.afterSaleService.threeGuaranteesRule.options[0].optionList=[{value:i%2?'365':'90'}];
     const loadOriginal=async()=>source;
     const [afterSale,size]=await Promise.all([
-      resolveAfterSale({vendor,cache,rule:current,category,snapshot:complete,loadOriginal}),
-      resolveSizeTemplate({rule:current,snapshot:complete,detail:{},mode:'ITEM',category,loadOriginal,
+      resolveAfterSale({vendor,cache,rule:current,category,snapshot,loadOriginal}),
+      resolveSizeTemplate({rule:current,snapshot,detail:{},mode:'ITEM',category,loadOriginal,
         loadShopTemplates:async()=>{throw new Error('不应读取店铺尺码表');}})]);
     return {afterSale,size};
   }));
@@ -84,6 +100,8 @@ test('50 店并发只复用本账号配置，分别校验原货源三包与商�
 
 test('原表不能用时不吞掉店铺尺码接口的限频或登录异常',async()=>{
   const limited=Object.assign(new Error('限频'),{code:'VENDOR_PAUSE'});
-  await assert.rejects(resolveSizeTemplate({rule,snapshot,detail:{},category,mode:'ITEM',loadOriginal:async()=>source,
+  const mismatch=structuredClone(snapshot);mismatch.specGroups[1].values[1].name='42-43';
+  mismatch.skus[1].merchantCode='';
+  await assert.rejects(resolveSizeTemplate({rule,snapshot:mismatch,detail:{},category,mode:'ITEM',loadOriginal:async()=>source,
     loadShopTemplates:async()=>{throw limited;}}),error=>error===limited);
 });

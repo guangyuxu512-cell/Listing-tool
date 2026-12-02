@@ -57,18 +57,15 @@ export async function resolveAfterSale({vendor,cache,rule,category,snapshot,load
   }
   const guarantees=rules.threeGuaranteesRule;
   if(guarantees?.support){
-    let current=configured?.three_guarantees||{},unmatched=0;
+    let current=configured?.three_guarantees||{};
     if(!text(current.service_type)&&!text(current.duration)&&typeof loadOriginal==='function'){
-      const original=originalAfterSale(await loadOriginal(),snapshot,category);
-      if(original.service)current=original.service.three_guarantees;
-      unmatched=original.unmatched;
+      const original=originalAfterSale(await loadOriginal(),category);
+      if(original)current=original.three_guarantees;
     }
     const kind=text(current.service_type),duration=text(current.duration);
     if(kind||duration||guarantees.required){
       const selected=option(guarantees.options,kind);
-      if(!kind||!duration)add('after_sale_guarantee',unmatched?
-        '原货源有三包设置，但 '+unmatched+' 个 SKU 未能对应原货源':
-        '此类目需要三包服务，请在聚水潭配置服务和期限');
+      if(!kind||!duration)add('after_sale_guarantee','此类目需要三包服务，请在聚水潭配置服务和期限');
       else if(!selected||!option(selected.optionList,duration))
         add('after_sale_guarantee','聚水潭三包服务或期限不符合目标店铺类目');
       else value.three_guarantees={service_type:kind,duration};
