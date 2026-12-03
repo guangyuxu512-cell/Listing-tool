@@ -162,6 +162,7 @@ export class PublisherRunner {
     this.job={version:1,id:randomUUID(),accountKey:this.auth.accountKey||'',saleType,status:'running',createdAt:new Date().toISOString(),
       ...(prepared.remoteTaskId?{remoteTaskId:prepared.remoteTaskId}:{}),
       ...(prepared.parentJobId?{parentJobId:prepared.parentJobId}:{}),
+      ...(prepared.receiptScope?{receiptScope:prepared.receiptScope}:{}),
       pendingTasks:prepared.pendingTasks||[],completedTasks:prepared.completedTasks||[],tasks:[]};
     for(const target of plan){
       const reports=results.find(x=>x.shopId===target.shop.id)?.reports||[];
@@ -211,6 +212,7 @@ export class PublisherRunner {
           record.issueDetails=report.issueDetails||[];
         }catch(error){
           record.status=isVendorFatal(error)?'queued':'failed';
+          if(error?.code)record.receiptProblemCode=error.code;
           record.message=safeMessage(error||new Error('检查失败'));
           if(isVendorFatal(error)||error?.code==='VENDOR_PAUSE'){
             if(!this.stopRequested)this.stop(error);
@@ -218,7 +220,10 @@ export class PublisherRunner {
           this.save();this.update(target);batch.release(report.id);if(this.stopRequested)break;continue;
         }
       }
-      if(report.issues.length){record.status='failed';record.message=report.issues.join('；');this.save();this.update(target);batch.release(report.id);continue;}
+      if(report.issues.length){
+        record.status='failed';record.message=report.issues.join('；');record.issueDetails=report.issueDetails||[];
+        this.save();this.update(target);batch.release(report.id);continue;
+      }
       const shopAttempt=this.lastAttemptByShop.get(String(target.shop.id));
       const lastAttempt=Math.max(this.lastAttemptAt??-Infinity,shopAttempt??-Infinity);
       const remaining=lastAttempt===-Infinity?0:15000-(this.now()-lastAttempt);
@@ -234,6 +239,7 @@ export class PublisherRunner {
         const result=await this.one(target,report,record,saleType,lease,batch.get(report.id));record.status='success';record.result=result;
       }catch(error){
         if(Array.isArray(error?.issueDetails))record.issueDetails=error.issueDetails;
+        if(error?.code)record.receiptProblemCode=error.code;
         const safeToRetry=isVendorFatal(error) && !error?.uncertain &&
           (error?.beforeRequest===true || ['preparing','checking'].includes(record.status));
         record.status=error?.uncertain?'uncertain':(error?.code==='STOPPED'||this.stopRequested||safeToRetry)?'queued':

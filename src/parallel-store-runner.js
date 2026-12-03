@@ -104,6 +104,7 @@ export class ParallelStoreRunner {
       const id=randomUUID();
       this.job={version:1,id,accountKey:input.auth.accountKey||'',saleType,status:'running',createdAt:new Date().toISOString(),
         ...(prepared.remoteTaskId?{remoteTaskId:prepared.remoteTaskId}:{}),
+        ...(prepared.receiptScope?{receiptScope:prepared.receiptScope}:{}),
         autoResume:true,resumePlan:snapshotResumePlan(prepared),
         pendingTasks:prepared.pendingTasks||[],completedTasks:prepared.completedTasks||[],tasks:[],workerShops:ids};
       for(const target of plan){
@@ -206,7 +207,7 @@ export class ParallelStoreRunner {
         try{
         const workerDirectory=path.join(this.directory,'store-workers',id,shopId);
         fs.mkdirSync(workerDirectory,{recursive:true});
-        const workerPrepared={...prepared,resumeJob:undefined,parentJobId:id,plan:[target],
+        const workerPrepared={...prepared,resumeJob:undefined,parentJobId:id,receiptScope:this.job.receiptScope,plan:[target],
           results:results.filter(row=>String(row.shopId)===shopId)};
         const notifyJournal=()=>{
           try{this.mergeWorker(shopId,workerDirectory);}catch(error){this.failure=error;this.stop(error);}

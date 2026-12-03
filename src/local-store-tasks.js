@@ -126,7 +126,7 @@ export class LocalStoreTasks {
           const current=await this.identity();
           if(current.accountKey!==item.accountKey||current.profileId!==item.profileId)
             throw new Error('聚水潭账号已切换，请重新选择');
-          const task={taskId:item.id,payload:{targets:[item.target],saleType:item.saleType,
+          const task={taskId:item.id,local:true,payload:{targets:[item.target],saleType:item.saleType,
             allowRepeat:item.allowRepeat,stream:true}};
           const launching=async()=>{
             if(signal.aborted)throw stopped();

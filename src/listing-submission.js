@@ -9,7 +9,7 @@ const text=value=>String(value??'').trim();
 
 // Owns the platform write boundary: snapshot, update, verify and submit once.
 // A response that cannot be confirmed stays uncertain and is never replayed.
-export async function submitListing({api,directory,target,record,carrier,lease,sourceBase,payload,category,brand,
+export async function submitListing({api,directory,target,record,carrier,lease,sourceBase,payload,category,brand,receiptSku,
   save,isStopped,now,sleep,onProgress}){
   const backupDir=path.join(directory,'backups');fs.mkdirSync(backupDir,{recursive:true});
   fs.writeFileSync(path.join(backupDir,randomUUID()+'.json'),JSON.stringify({carrier,source:clone(sourceBase)},null,2),
@@ -31,8 +31,11 @@ export async function submitListing({api,directory,target,record,carrier,lease,s
     throw uncertainResult('商品资料已提交，但复核不一致，请检查聚水潭');
   if(isStopped())throw Object.assign(new Error('已停止，尚未提交上架'),{code:'STOPPED'});
   payload.product.id=safeId(refreshed.id,'商品资料 ID');payload.upsertDouYinData.id=payload.product.id;
+  record.receiptSku=receiptSku;
+  record.receiptSubmittedAt=new Date(now()).toISOString();
   record.status='submitting';save();
-  const response=await api.submit(payload),progressId=text(response?.progressId);
+  const response=await api.submit(payload),rawProgressId=response?.progressId;
+  const progressId=typeof rawProgressId==='number'&&!Number.isSafeInteger(rawProgressId)?'':text(rawProgressId);
   if(!progressId)throw uncertainResult('上架请求已提交，但未返回进度编号，请检查店铺');
   record.status='watching';record.progressId=progressId;save();
   return waitForListingResult({api,progressId,shopId:target.shop.id,now,sleep,onProgress});

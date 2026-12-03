@@ -18,7 +18,7 @@ global.fetch=async(address,options={})=>{
   }
   if(shared&&url.pathname==='/api/v1/listing-readiness/query'){
     if(process.connected)process.send({type:'progress',data:{historyRead:1}});
-    return reply({reports:[{productId:'manual:12345678',shopId:'1',groupId:'group',version:'a'.repeat(64),
+    return reply({reports:[{productId:'manual:12345678',shopId:'1',groupId:process.env.JST_TEST_GROUP||'group',version:'a'.repeat(64),
       stage:'check',status:'ready',stale:false,observedAt:new Date().toISOString(),issues:[]}]});
   }
   if(url.pathname==='/api/v1/listing-readiness/query')return reply({reports:[]});

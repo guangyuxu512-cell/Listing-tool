@@ -4,16 +4,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {PublisherRunner,validatePayload} from '../src/publisher.js';
 import {carrierKey} from '../src/pending.js';
 import {recoverPrevious} from '../src/recovery.js';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {publishReports} from '../src/listing-feedback.js';
+import {ReceiptDelivery} from '../src/receipt-delivery.js';
+import {receiptScope,receiptsDirectory} from '../src/listing-receipts.js';
+import {RemoteClient} from '../src/remote-client.js';
 
-function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false}={}){
+function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false,accountRoot}={}){
   const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
   const snapshot={version:'version1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
-    skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
+    skus:[{skuId:'catalog-sku-1',specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
   const detail={product:{product_id:'manual:123456789',source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'})),
     sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]};
@@ -42,7 +47,8 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
         goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true},
           skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
   const progress=[];
-  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
+  const directory=accountRoot?path.join(accountRoot,'account-jobs','a'.repeat(64)):
+    fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
   const runner=new PublisherRunner({cloud,api,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},template,engine,directory,fetcher,
     onProgress:p=>progress.push(p),sleep:async()=>{},now:()=>100000});
   const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:['manual:123456789']});
@@ -50,6 +56,94 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   const prepared={saleType:0,plan:[target('1'),target('2')],results:[{shopId:'1',reports:[report]},{shopId:'2',reports:[report]}]};
   return {runner,prepared,progress,stats:()=>({writes,submits,updated}),sentModes,directory};
 }
+
+test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执', {timeout:30000},async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'listing-receipts-e2e-'));
+  const relay=spawn('python',['-B','tests/fixtures/receipt-relay.py',path.join(root,'relay.sqlite3')],
+    {windowsHide:true,stdio:['ignore','pipe','inherit']});
+  const exited=once(relay,'exit');
+  try{
+    const connection=await new Promise((resolve,reject)=>{
+      let buffer='';
+      relay.stdout.setEncoding('utf8').on('data',part=>{
+        buffer+=part;
+        if(buffer.includes('\n'))try{resolve(JSON.parse(buffer.split('\n')[0]));}catch(error){reject(error);}
+      });
+      relay.once('error',reject);relay.once('exit',()=>reject(new Error('测试中转已退出')));
+    });
+    const base='http://127.0.0.1:'+connection.port+'/listing-api/v1';
+    const account='a'.repeat(64),relayBase='https://relay.test/listing-api/v1';
+    const state={vendor:{profileId:connection.profileId,secret:JSON.stringify({accountKey:account})},
+      remote:{base:relayBase,profileId:connection.profileId,workerId:connection.workerId,workerToken:connection.workerToken,
+        accountKey:account,enabled:false}};
+    const store={read:async()=>structuredClone(state),decrypt:value=>value};
+    const scope=source=>receiptScope({state,accountKey:account,libraryBase:'https://example.test',source});
+    const query=async()=>{
+      const response=await fetch(base+'/trace/receipts?libraryBase=https%3A%2F%2Fexample.test&productId=manual%3A123456789',
+        {headers:{Authorization:'Bearer '+connection.reader}});
+      assert.equal(response.status,200);
+      return (await response.json()).items;
+    };
+    const f=fixture({accountRoot:root});
+    f.prepared.receiptScope=scope('desktop');
+    f.runner.api.progress=async(_,shop)=>{
+      if(shop==='2')throw new Error('simulated progress outage');
+      return {progressInfo:[{isEnd:true,exceptionStatus:false,successInfo:{productId:'3800000000000000001'}}]};
+    };
+    const first=await f.runner.run(f.prepared);
+    assert.deepEqual(first.tasks.map(row=>row.status),['success','uncertain']);
+    const directoryFor=()=>f.directory;
+    const files=()=>fs.readdirSync(receiptsDirectory(f.directory));
+    assert.equal(files().length,2);
+    assert.ok(files().every(name=>JSON.parse(fs.readFileSync(path.join(receiptsDirectory(f.directory),name),'utf8'))
+      .data.skuInputs[0].librarySkuId==='catalog-sku-1'));
+    assert.equal(first.tasks[0].receiptSku,undefined);
+    let lost=true;
+    const clientFactory=()=>new RemoteClient(base,{allowLoopbackHttp:true,fetcher:async(...args)=>{
+      const response=await fetch(...args);
+      if(lost)throw new Error('test lost reply after relay commits');
+      return response;
+    }});
+    await new ReceiptDelivery({store,directoryFor,clientFactory}).tick();
+    assert.equal(files().length,2);
+    let saved=await query();
+    assert.equal(saved.length,2);
+    assert.ok(saved.every(row=>row.outcome==='pending'&&!row.platform&&row.source==='desktop'));
+    assert.equal(f.stats().submits,2);
+    f.runner.api.progress=async()=>({progressInfo:[{isEnd:true,exceptionStatus:false,
+      successInfo:{productId:'3800000000000000002'}}]});
+    await recoverPrevious({directory:f.directory,api:f.runner.api,accountKey:account});
+    assert.equal(f.stats().submits,2);
+    assert.equal(files().length,3);
+    lost=false;
+    await new ReceiptDelivery({store,directoryFor,clientFactory}).tick();
+    assert.equal(files().length,0);
+    saved=await query();
+    assert.equal(saved.length,2);
+    assert.equal(saved.find(row=>row.jstShopId==='2').vendorProductId,'3800000000000000002');
+    assert.ok(saved.every(row=>row.productVersion==='version1'&&row.outcome==='pending'));
+    const response=await fetch(base+'/tasks',{method:'POST',headers:{Authorization:'Bearer '+connection.ai,
+      'Content-Type':'application/json'},body:JSON.stringify({requestId:'receipt-test-task',saleType:1,
+      targets:[{shopId:'1',freightId:'77',groupId:f.prepared.plan[0].groupId}]})});
+    assert.equal(response.status,202);
+    const {taskId}=await response.json();
+    const next=fixture({accountRoot:root});
+    next.prepared={...next.prepared,remoteTaskId:taskId,receiptScope:scope('remote'),saleType:1,
+      plan:next.prepared.plan.slice(0,1),results:next.prepared.results.slice(0,1)};
+    await next.runner.run(next.prepared);
+    await new ReceiptDelivery({store,directoryFor,clientFactory}).tick();
+    saved=await query();
+    const remote=saved.find(row=>row.listingTaskId===taskId);
+    assert.equal(saved.length,3);
+    assert.equal(remote.source,'remote');
+    assert.equal(remote.outcome,'draft_saved');
+    assert.equal(next.stats().submits,1);
+    assert.equal(files().length,0);
+  }finally{
+    relay.kill();await exited;
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
 
 test('多店串行发布并绑定各自店铺、运费及供货价',async()=>{
   const f=fixture();const job=await f.runner.run(f.prepared);
