@@ -14,8 +14,10 @@ import {publishReports} from '../src/listing-feedback.js';
 import {ReceiptDelivery} from '../src/receipt-delivery.js';
 import {receiptScope,receiptsDirectory} from '../src/listing-receipts.js';
 import {RemoteClient} from '../src/remote-client.js';
+import {identity} from '../src/live-fetch.js';
 
-function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,missingSku=false,accountRoot}={}){
+function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,
+  missingSku=false,accountRoot,accountKey='a'.repeat(64)}={}){
   const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
   const snapshot={version:'version1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
     skus:[{skuId:'catalog-sku-1',specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
@@ -47,9 +49,9 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
         goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true},
           skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}});
   const progress=[];
-  const directory=accountRoot?path.join(accountRoot,'account-jobs','a'.repeat(64)):
+  const directory=accountRoot?path.join(accountRoot,'account-jobs',accountKey):
     fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
-  const runner=new PublisherRunner({cloud,api,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},template,engine,directory,fetcher,
+  const runner=new PublisherRunner({cloud,api,auth:{accountKey,token:'x',gwfp:'y'},template,engine,directory,fetcher,
     onProgress:p=>progress.push(p),sleep:async()=>{},now:()=>100000});
   const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:['manual:123456789']});
   const report={id:'manual:123456789',title:'测试商品',version:'version1',category,issues:[]};
@@ -72,8 +74,9 @@ test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执'
       relay.once('error',reject);relay.once('exit',()=>reject(new Error('测试中转已退出')));
     });
     const base='http://127.0.0.1:'+connection.port+'/listing-api/v1';
-    const account='a'.repeat(64),relayBase='https://relay.test/listing-api/v1';
-    const state={vendor:{profileId:connection.profileId,secret:JSON.stringify({accountKey:account})},
+    const token='x.'+Buffer.from(JSON.stringify({uid:'801',coId:'800'})).toString('base64url')+'.y';
+    const account=identity(token).key,relayBase='https://relay.test/listing-api/v1';
+    const state={vendor:{profileId:connection.profileId,secret:JSON.stringify({token})},
       remote:{base:relayBase,profileId:connection.profileId,workerId:connection.workerId,workerToken:connection.workerToken,
         accountKey:account,enabled:false}};
     const store={read:async()=>structuredClone(state),decrypt:value=>value};
@@ -84,7 +87,7 @@ test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执'
       assert.equal(response.status,200);
       return (await response.json()).items;
     };
-    const f=fixture({accountRoot:root});
+    const f=fixture({accountRoot:root,accountKey:account});
     f.prepared.receiptScope=scope('desktop');
     f.runner.api.progress=async(_,shop)=>{
       if(shop==='2')throw new Error('simulated progress outage');
@@ -127,7 +130,7 @@ test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执'
       targets:[{shopId:'1',freightId:'77',groupId:f.prepared.plan[0].groupId}]})});
     assert.equal(response.status,202);
     const {taskId}=await response.json();
-    const next=fixture({accountRoot:root});
+    const next=fixture({accountRoot:root,accountKey:account});
     next.prepared={...next.prepared,remoteTaskId:taskId,receiptScope:scope('remote'),saleType:1,
       plan:next.prepared.plan.slice(0,1),results:next.prepared.results.slice(0,1)};
     await next.runner.run(next.prepared);

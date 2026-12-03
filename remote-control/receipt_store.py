@@ -268,7 +268,9 @@ class ReceiptStore:
             raise ApiError(400, "分页参数无效")
         conditions, values = [SCOPE_SQL, "r.sequence>?"], [self.policy.filters(workers), int(after)]
         if pending and set(args) <= {"libraryBase"}:
-            conditions.append("r.outcome<>'failed' AND r.binding IS NULL")
+            conditions.append("""r.outcome<>'failed' AND (
+                r.binding IS NULL OR (SELECT COUNT(*) FROM json_each(r.sku_links)) <
+                json_extract(r.body,'$.skuCount'))""")
             if "libraryBase" in args:
                 conditions.append("r.library_base=?")
                 values.append(library_base(args["libraryBase"]))

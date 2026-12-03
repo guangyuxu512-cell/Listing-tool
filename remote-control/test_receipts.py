@@ -177,10 +177,14 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(result[1]["traceState"], "partial")
         self.assertEqual({x["librarySkuId"]: x["platformSkuId"] for x in result[1]["skuLinks"]},
                          {"local-s": "101", "local-m": "102"})
+        pending = self.http("GET", "/trace/pending", self.read)[1]["items"]
+        self.assertIn(first["receiptId"], {row["receiptId"] for row in pending})
         self.assertNotIn("skuInputs", result[1])
         changed = [{"platformSkuId": "201", "merchantCode": "S"}]
         self.assertEqual(self.verify(first, skuRows=changed, skuSnapshotComplete=True)[0], 409)
         self.assertEqual(self.verify(first, skuRows=rows[1:], skuSnapshotComplete=True)[1]["traceState"], "verified")
+        pending = self.http("GET", "/trace/pending", self.read)[1]["items"]
+        self.assertNotIn(first["receiptId"], {row["receiptId"] for row in pending})
         self.assertEqual(self.shop(shop="12", platform="102")[0], 200)
         self.assertEqual(self.verify(second, platformShopId="102", platformState="draft")[1]["outcome"], "draft_saved")
         third = entry(version="v2", candidate=first["vendorProductId"])

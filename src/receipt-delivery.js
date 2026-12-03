@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {RemoteClient,normalizeRemoteBase,DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {receiptsDirectory} from './listing-receipts.js';
+import {identity} from './live-fetch.js';
 
 const filename=/^[a-f0-9]{64}-[12]\.json$/;
 const batchBytes=1_900_000;
@@ -55,7 +56,7 @@ export class ReceiptDelivery {
       if(!remote?.workerToken||!workerId.test(remote.workerId)||!accountId.test(remote.accountKey)||
         !workerId.test(remote.profileId)||remote.profileId!==state.vendor?.profileId||!state.vendor.secret)return;
       const vendor=JSON.parse(this.store.decrypt(state.vendor.secret));
-      if(vendor.accountKey!==remote.accountKey)return;
+      if(identity(vendor.token).key!==remote.accountKey)return;
       const base=normalizeRemoteBase(remote.base||DEFAULT_REMOTE_BASE);
       const directory=receiptsDirectory(this.directoryFor(remote.accountKey));
       const names=(await fs.readdir(directory)).filter(name=>filename.test(name)).sort();
