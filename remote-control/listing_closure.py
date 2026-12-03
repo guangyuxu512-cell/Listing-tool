@@ -10,7 +10,7 @@ from relay_contract import ApiError, PRODUCT_ID, digest, encoded, validate_job
 
 
 ATTRIBUTE_REASONS = frozenset({"missing_attribute", "attribute_unmatched"})
-RETRY_OUTCOMES = frozenset({"attribute_failed", "failed"})
+RETRY_OUTCOMES = frozenset({"attribute_failed", "failed", "not_submitted"})
 
 
 def validate_batch(body):
@@ -88,7 +88,7 @@ class ListingClosure:
             product = item["productId"]
             key = (base,batch,shop,product)
             prior = db.execute("""
-                SELECT a.attempt,a.attempt_id,a.outcome,a.sale_type,t.status,t.hold
+                SELECT a.attempt,a.attempt_id,a.outcome,a.sale_type,t.status,t.hold,t.stop_requested
                 FROM listing_closure_attempts a JOIN tasks t ON t.id=a.task_id
                 WHERE a.library_base=? AND a.batch_id=? AND a.shop_id=? AND a.product_id=?
                 ORDER BY a.attempt DESC LIMIT 1
@@ -99,10 +99,11 @@ class ListingClosure:
                     raise ApiError(409, "重试目标不属于原批次")
                 attempt = 1
             else:
+                stopped_before_submit = prior["outcome"] == "not_submitted" and prior["stop_requested"]
                 if (retry_of != prior["attempt_id"] or item["attemptId"] == retry_of or prior["outcome"] not in RETRY_OUTCOMES or
-                    prior["status"] not in ("attention", "completed") or prior["hold"] or
+                    prior["status"] not in ("attention", "completed") or prior["hold"] or stopped_before_submit or
                     prior["sale_type"] != sale_type):
-                    raise ApiError(409, "此店铺商品已派发、待确认或已成功")
+                    raise ApiError(409, "此店铺商品正在执行、已取消、待确认或已成功")
                 if db.execute("""SELECT 1 FROM listing_closure_attempts
                     WHERE library_base=? AND batch_id=? AND shop_id=? AND product_id=? AND attempt_id=?""",
                     (*key,item["attemptId"])).fetchone():

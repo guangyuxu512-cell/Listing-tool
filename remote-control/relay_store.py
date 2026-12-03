@@ -394,8 +394,9 @@ class Store:
             if status in ('completed','attention'):
                 self._record_outcomes(db,task_id,results,now)
                 if self.closure and 'closure' in payload:
+                    not_submitted_reason='stopped_before_submit' if row['stop_requested'] else 'preparation_not_started'
                     self.closure.finish_without_receipt(db,task_id,now,results=results if row['stop_requested'] and not hold else (),
-                        not_submitted='preparation_not_started' if not_submitted else False)
+                        not_submitted=not_submitted_reason if not_submitted else False)
             return self.task_view(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
 
     def listing_history(self,worker,body,*,policy=None):

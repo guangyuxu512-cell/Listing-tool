@@ -133,6 +133,7 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(denied, "conflict")
         failure, saved = self.observe(b, status="failed", reason="missing_attribute")
         self.assertEqual(saved, "saved")
+        self.send(self.request([("12",[self.item(retry=selected["12"]["attemptId"])])], batch=batch), expect=409)
         unknown, _ = self.observe(c, status="unconfirmed")
         for task,state in [(a,"success"),(b,"failed"),(c,"uncertain")]:
             self.assertEqual(self.finish(task,state)[0], 200)
@@ -188,7 +189,10 @@ class ClosureTests(unittest.TestCase):
     def test_cancel_before_claim_preparation_failure_and_expired_lease(self):
         now = [1796250000]
         self.relay.now = lambda: now[0]
-        created = self.send(self.request([(shop,[self.item()]) for shop in (11,12,13)]))
+        selected = {str(shop):self.item() for shop in (11,12,13)}
+        request = self.request([(shop,[item]) for shop,item in selected.items()])
+        batch = request["closure"]["batchId"]
+        created = self.send(request)
         owner = self.workers[0]
         self.assertEqual(self.http("POST", "/worker/claim", owner["workerToken"],
                                   {"profileId":owner["profileId"], "closureVersion":1})[0],400)
@@ -203,9 +207,24 @@ class ClosureTests(unittest.TestCase):
                           ("not_submitted","preparation_not_started",1,None),
                           ("pending","lease_expired",0,None)])
         self.assertEqual(self.http("GET",f"/tasks/{expired['taskId']}",owner["aiToken"])[1]["status"],"attention")
+        for shop in ("11","13"):
+            self.send(self.request([(shop,[self.item(retry=selected[shop]["attemptId"])])], batch=batch), expect=409)
+        item = self.item(version=UPDATED, retry=selected["12"]["attemptId"])
+        retry_request = self.request([("12",[item])], batch=batch)
+        retry_tasks = self.send(retry_request)
+        self.assertEqual(self.send(retry_request,expect=200),retry_tasks)
+        task = self.claim()
+        self.assertEqual(task["payload"]["targets"][0]["products"], [item])
+        self.assertEqual(self.http("POST",f"/tasks/{task['taskId']}/stop",owner["aiToken"],{})[0],200)
+        self.assertEqual(self.finish(task,"failed",not_started=True)[0],200)
+        for old_attempt in (selected["12"]["attemptId"],item["attemptId"]):
+            self.send(self.request([("12",[self.item(retry=old_attempt)])], batch=batch), expect=409)
+        replacement = self.feed(after=rows[-1]["cursor"])[1]["items"]
+        self.assertEqual([(row["jstShopId"],row["attempt"],row["expectedProductVersion"],row["reasonCode"]) for row in replacement],
+                         [("12",2,UPDATED,"stopped_before_submit")])
         missing, state = self.observe(expired,status="failed",version="",reason="listing_precheck_failed")
         self.assertEqual(state,"saved")
-        late = self.feed(after=rows[-1]["cursor"])[1]["items"]
+        late = self.feed(after=replacement[-1]["cursor"])[1]["items"]
         self.assertEqual([(row["outcome"],row["productVersion"],row["submissionState"]) for row in late],
                          [("failed",None,"not_submitted")])
         self.assertEqual(self.finish(expired,"failed")[1]["requiresReview"],False)
