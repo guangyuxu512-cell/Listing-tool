@@ -20,13 +20,13 @@ test('准备在后台运行，取消时等待只读请求结束并关闭连接',
   assert.equal(worker.status().ready,1);assert.ok(states.some(state=>state.preparing));
 });
 
-test('已关闭窗口的准备器不会重新开始，离线登录不会发起列表请求',async()=>{
+test('浏览器关闭时仍可通过直连准备货源，关闭准备器后停止运行',async()=>{
   let scans=0,closed=0;
   const worker=new CarrierPreparation({getAuth:async()=>({accountKey:'account'}),directoryFor:()=>'.',
-    openTransport:async()=>({live:false,close:()=>closed++}),
+    openTransport:async()=>({live:false,api:{},close:()=>closed++}),
     makeCatalog:()=>({snapshot:()=>[],refresh:async()=>{scans++;return [];}})});
   worker.start();await worker.active.promise;
-  assert.equal(scans,0);assert.equal(closed,1);
+  assert.equal(scans,1);assert.equal(closed,1);
   await worker.close();worker.start();assert.equal(worker.active,null);
 });
 

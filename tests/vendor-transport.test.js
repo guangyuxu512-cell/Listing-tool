@@ -4,31 +4,62 @@ import {createVendorFetcher} from '../src/vendor-transport.js';
 
 const store={read:async()=>({vendor:{profileId:'profile-a',profileName:'窗口 A'}})};
 const pacer={wrap:(fetcher,options)=>{fetcher.testOptions=options;return fetcher;}};
+const detail='https://gyl.scm121.com/api/goods/goods/queryGoodsDetail';
+const detailRead={method:'POST',body:JSON.stringify({itemSpuId:'item-a',itemCoId:'100'})};
+const challenge=()=>Response.json({success:false,code:10209998});
+const success=()=>Response.json({success:true,data:{}});
 
-test('账号变化时关闭会话并阻止复用其他账号的登录',async()=>{
+test('普通请求及提交始终直连，详情普通报错和后台校验也不会接触比特',async()=>{
+  let bitCalls=0,requests=0;
+  const create=createVendorFetcher({store,vendorPacer:pacer,
+    bitService:async()=>{bitCalls++;throw new Error('unexpected Bit lookup');},
+    fetchDirect:async _url=>{requests++;return requests===1?success():requests===2?
+      Response.json({success:false,code:1020200}):challenge();}});
+  const auth={accountKey:'account'};
+  const active=await create(auth,{onVerification:()=>{}});
+  const idle=await create(auth);
+  assert.equal((await (await active.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal((await (await active.fetcher(detail,detailRead)).json()).code,1020200);
+  const submit='https://gyl.scm121.com/api/goods/supplier/shelves/singleShelvesDouDian';
+  assert.equal((await (await active.fetcher(submit,{method:'POST'})).json()).code,10209998);
+  assert.equal((await (await idle.fetcher(detail,detailRead)).json()).code,10209998);
+  assert.equal(bitCalls,0);
+  assert.equal(requests,4);
+});
+
+test('收到平台验证响应后核对绑定账号，拒绝复用其他账号',async()=>{
   let closed=0;
   const create=createVendorFetcher({store,bitService:async()=>({ports:async()=>({'profile-a':1234})}),vendorPacer:pacer,
-    openSession:async()=>({account:{key:'other-account'},close:()=>closed++})});
-  await assert.rejects(create({accountKey:'expected-account'}),error=>error.code==='AUTH');
+    fetchDirect:async()=>challenge(),openSession:async()=>({account:{key:'other-account'},close:()=>closed++})});
+  const result=await create({accountKey:'expected-account'},{onVerification:()=>{}});
+  await assert.rejects(result.fetcher(detail,detailRead),error=>error.code==='AUTH');
   assert.equal(closed,1);
 });
 
-test('验证过的浏览器断开时暂停，不悄悄退回旧登录上下文',async()=>{
-  const create=createVendorFetcher({store,bitService:async()=>({ports:async()=>({})}),vendorPacer:pacer});
-  await assert.rejects(create({accountKey:'account'},{verification:{used:true}}),error=>error.code==='10209998');
-  assert.equal((await create({accountKey:'account'},{verification:{used:false}})).live,false);
+test('需要验证且比特未打开时保留平台的验证响应',async()=>{
+  const create=createVendorFetcher({store,bitService:async()=>({ports:async()=>({})}),vendorPacer:pacer,
+    fetchDirect:async()=>challenge(),openSession:async()=>{throw new Error('unexpected browser connection');}});
+  const result=await create({accountKey:'account'},{onVerification:()=>{},verification:{used:true}});
+  assert.equal((await (await result.fetcher(detail,detailRead)).json()).code,10209998);
 });
 
-test('真实会话的限频、验证通知与窗口参数交给现有组件',async()=>{
-  let closed=0,attempt=null,notice=null;
-  const session={account:{key:'account'},port:1234,fetch:async()=>{},close:()=>closed++};
+test('只有商品详情明确要求验证时才复用正确账号的浏览器连接',async()=>{
+  let opened=0,closed=0,reads=0,notice=null;
+  const session={account:{key:'account'},port:1234,fetch:async(url,options)=>{
+    assert.equal(url,detail);assert.deepEqual(options,detailRead);reads++;return success();
+  },close:()=>closed++};
   const create=createVendorFetcher({store,bitService:async()=>({ports:async()=>({'profile-a':1234})}),vendorPacer:pacer,
-    openSession:async()=>session,runSliderAttempt:async input=>{attempt=input;},
-    notifyVerificationFailure:async(name,reason)=>{notice={name,reason};}});
+    fetchDirect:async url=>url===detail?challenge():success(),
+    openSession:async()=>{opened++;return session;},notifyVerificationFailure:async(name,reason)=>{notice={name,reason};}});
   const states=[],transport=await create({accountKey:'account'},{onVerification:state=>states.push(state),verification:{}});
-  assert.equal(transport.live,true);assert.equal(transport.fetcher.testOptions.retryReads,true);
+  assert.equal(opened,0);
+  assert.equal(transport.fetcher.testOptions.retryReads,true);
   transport.fetcher.testOptions.onCooldown();assert.deepEqual(states,['cooldown']);
-  await session.runSliderAttempt({targetId:'page-id'});assert.deepEqual(attempt,{port:1234,targetId:'page-id'});
-  await session.onVerificationFailure('unconfirmed');assert.deepEqual(notice,{name:'窗口 A',reason:'unconfirmed'});
+  await Promise.all([transport.fetcher(detail,detailRead),transport.fetcher(detail,detailRead)]);
+  assert.equal(opened,1);assert.equal(reads,2);
+  await transport.fetcher('https://gyl.scm121.com/api/company/shop/queryUserAuthShops');
+  assert.equal(reads,2);
+  await session.onVerificationFailure('unconfirmed');
+  assert.deepEqual(notice,{name:'窗口 A',reason:'unconfirmed'});
   transport.close();assert.equal(closed,1);
 });

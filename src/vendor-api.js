@@ -31,6 +31,7 @@ export class VendorApi {
       // A cancellation can race a request already sent to 聚水潭. Only an
       // explicit transport guarantee that it was not sent permits replay.
       if(cause?.beforeRequest)throw cause;
+      if(!write&&isVendorFatal(cause))throw cause;
       if(cause?.code==='VENDOR_PAUSE'){if(write)cause.uncertain=true;throw cause;}
       if(write){
         const error=new Error('请求结果待确认，请勿重复提交');error.uncertain=true;

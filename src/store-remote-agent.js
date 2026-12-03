@@ -118,7 +118,7 @@ export class StoreRemoteAgent extends RemoteAgent {
       }));
       const syncFailed=syncing.some(result=>result.status==='rejected');
       if(this.quiescing||!this.canClaim()||this.catalogInFlight)return;
-      if(!await this.isReady()){this.status='比特窗口未打开';return;}
+      if(!await this.isReady()){this.status='聚水潭登录不可用，请重新读取登录';return;}
       if(this.quiescing||this.closed)return;
       const claimed=await state.client.claim(state.token,state.remote.profileId,
         {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{}),

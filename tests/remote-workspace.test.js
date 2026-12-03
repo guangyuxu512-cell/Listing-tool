@@ -345,10 +345,11 @@ test('真实平台缺项在商品未改动时被两种检查发现并反馈，�
   }finally{globalThis.fetch=originalFetch;bit.close();}
 });
 
-test('AI 任务通过真实工作区流程执行，并将模拟平台结果回传', {timeout:120000},async()=>{
+test('比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并回传模拟结果', {timeout:120000},async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-workspace-test-'));
   const {child,origin}=await relay(path.join(dir,'relay.sqlite3'));const bit=await bitService();
   const originalFetch=globalThis.fetch,calls=[];let workspace;
+  let bitRequests=0;bit.on('request',()=>bitRequests++);
   try{
     const admin=await originalFetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',
       'X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),Origin:origin},body:JSON.stringify({name:'窗口 A'})});
@@ -368,15 +369,26 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     globalThis.fetch=fakePlatform(originalFetch,calls);
     workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
       publishCoordinator:new PublishingCoordinator(),templatePath:template,buildPayload,carrierPending:()=>false,
-      remoteAgentOptions:{isReady:async()=>true,clientFactory:base=>new RemoteClient(base,{allowLoopbackHttp:true}),
-        normalizeBase:base=>normalizeRemoteBase(base,{allowLoopbackHttp:true}),intervalMs:1000,catalogMs:Number.MAX_SAFE_INTEGER}});
+      remoteAgentOptions:{clientFactory:base=>new RemoteClient(base,{allowLoopbackHttp:true}),
+        normalizeBase:base=>normalizeRemoteBase(base,{allowLoopbackHttp:true}),intervalMs:1000}});
     const events=[],sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};
-    workspace.startRemote(sender);
     const base=origin+'/listing-api/v1';
+    await workspace.handlers.get('remote-pair')({base,pairCode:credentials.pairCode});
+    const firstPairingRequests=bitRequests;
+    workspace.startRemote(sender);
+    const headers={Authorization:'Bearer '+credentials.aiToken};
+    let catalog;
+    for(let check=0;check<20;check++){
+      const response=await originalFetch(base+'/catalog',{headers});
+      catalog=(await response.json()).catalog;
+      if(catalog?.shops?.length)break;
+      await delay(250);
+    }
+    assert.equal(catalog?.shops?.[0]?.id,'101');
+    assert.equal(catalog?.freights?.['101']?.[0]?.id,'77');
     const input={requestId:'workspace-test-001',saleType:1,targets:[{shopId:'101',groupId:group,freightId:'77',count:1}]};
     const submitted=await originalFetch(base+'/tasks',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+credentials.aiToken},
       body:JSON.stringify(input)});assert.equal(submitted.status,202);const task=await submitted.json();
-    await workspace.handlers.get('remote-pair')({base,pairCode:credentials.pairCode});
     let result;const end=Date.now()+105000;
     while(Date.now()<end){
       const response=await originalFetch(base+'/tasks/'+task.taskId,{headers:{Authorization:'Bearer '+credentials.aiToken}});
@@ -386,6 +398,7 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     assert.equal(result.results.length,1);assert.equal(result.results[0].result.productId,'123456789');
     assert.ok(events.some(event=>event.name==='publisher:remote-state'&&event.value.busy));
     assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
+    assert.equal(bitRequests,firstPairingRequests);
     assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/(?:listing-readiness\/(?:reports|query)|sku-rules\/plan)$/.test(call.path))
       .every(call=>call.method==='GET'));
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}

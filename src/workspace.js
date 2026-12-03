@@ -107,9 +107,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const state=await store.read();
       if(!state.vendor?.secret||!state.vendor.profileId||
         (boundProfile&&state.vendor.profileId!==boundProfile.id))return null;
-      const ports=await (await bitService()).ports();
-      if(!ports[state.vendor.profileId])return null;
-      return vendorAuth({refresh:true});
+      return vendorAuth({requireUsable:true});
     },
     openTransport:async(auth,isCancelled)=>{
       const transport=await vendorFetcher(auth,{isCancelled});
@@ -216,7 +214,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         onJobResult:(key,job,error)=>{if(key==='initial'&&!initialReport&&!willResume(job))
           initialReport=reportInitial(job,error).catch(failure=>console.error(safeMessage(failure)));},
         onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
-      workerInput={auth,cloud:{base:cloud.base,token:cloud.token},live:transport.live,port:transport.port,
+      workerInput={auth,cloud:{base:cloud.base,token:cloud.token},
         template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
     }else{
       if(chosen.resumeJob)throw new Error('当前版本无法恢复多店任务');
@@ -331,7 +329,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(!validSaleType(chosen.saleType))throw new Error('原任务上架方式无效');
       resumeNotice(sender,'checking','正在恢复上次未执行商品');
       await carrierPreparation.stop();cancelled();
-      const auth=await vendorAuth({refresh:true}),cloud=await cloudClient(),{vendor}=await store.read();
+      const auth=await vendorAuth({requireUsable:true}),cloud=await cloudClient(),{vendor}=await store.read();
       if(auth.accountKey!==job.accountKey||vendor.profileId!==state.vendor.profileId)throw new Error('原任务账号已变化');
       assertReceiptLibrary(job,cloud);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
@@ -493,13 +491,13 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       return {shops,profileName:name,config:await config()};
     } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();} }
   });
-  register('shops', async (input,event) => {const auth=await vendorAuth({refresh:true});
+  register('shops', async (input,event) => {const auth=await vendorAuth({requireUsable:true});
     try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
     if(input?.force===true)shopCache.delete(['shops',auth.accountKey]);
     return withVendorFetcher(auth,fetcher=>shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher)));});
   register('previous', async () => {
     if(runner || preflightRunning || starting || autoResumePending)return null;
-    const auth=await vendorAuth({refresh:true});
+    const auth=await vendorAuth({requireUsable:true});
     const {vendor}=await store.read();
     const release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey});
     try {
@@ -514,7 +512,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     } finally { release(); }
   });
   register('freight', async input => {
-    const auth=await vendorAuth({refresh:true});
+    const auth=await vendorAuth({requireUsable:true});
     return withVendorFetcher(auth,async fetcher=>{
       const shops=await shopCache.get(['shops',auth.accountKey],()=>listShops(auth,fetcher));
       if (!shops.some(shop => shop.enabled && shop.id === String(input.shopId || ''))) throw new Error('请选择当前账号下的可用店铺');
@@ -574,7 +572,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
       await carrierPreparation.stop();
-      cloud=await cloudClient();auth=await vendorAuth({refresh:true});
+      cloud=await cloudClient();auth=await vendorAuth({requireUsable:true});
       const {vendor}=await store.read();
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:targets.map(t=>String(t.shopId))});
@@ -638,7 +636,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
       await carrierPreparation.stop();
-      cloud=await cloudClient();assertClosureSource(closure,cloud);auth=await vendorAuth({refresh:true});
+      cloud=await cloudClient();assertClosureSource(closure,cloud);auth=await vendorAuth({requireUsable:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
@@ -710,7 +708,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     let transport, release;
     try {
       await carrierPreparation.stop();
-      const auth=await vendorAuth({refresh:true}),cloud=await cloudClient();
+      const auth=await vendorAuth({requireUsable:true}),cloud=await cloudClient();
       assertClosureSource(prepared.closure,cloud);
       const connectedState=await store.read(),{vendor}=connectedState;
       if(auth.accountKey!==prepared.accountKey || vendor.profileId!==prepared.profileId){prepared=null;throw new Error('聚水潭账号已切换，请刷新店铺后重新选择');}
@@ -791,7 +789,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     return {status:job.status,stopReason:job.stopReason||null,tasks:job.tasks||[]};
   });
 
-  remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
+  remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
     canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&(!runner||typeof runner.add==='function'),
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
@@ -799,8 +797,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onLocalTask:value=>remoteTaskView.record(value),onLocalProgress:(id,value)=>remoteTaskView.progress(id,value),options:remoteAgentOptions});
   register('remote-pair',async input=>{
     requireConnectionIdle();
-    if(!await remoteAgent.isReady())throw new Error('请先打开所选比特窗口');
     await vendorAuth({refresh:true});
+    await vendorAuth({requireUsable:true});
     await remoteAgent.pair(input.base||DEFAULT_REMOTE_BASE,input.pairCode);return config();
   });
   register('remote-enable',async input=>{
