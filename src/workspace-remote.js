@@ -8,12 +8,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 // Remote tasks enter through the same preflight/start handlers as the UI.
 // This module translates remote messages and recovery records only.
-export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,bitService,
+export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
   directoryFor,handlers,getPrepared,getSender,isBusy,appendRemote,recoverRemote,stopTask,canClaim,busyShops,
   onLocalTask,onLocalProgress,options={}}) {
   let executing=0;
   async function catalog(){
-    const state=await store.read(),auth=await vendorAuth({refresh:true});
+    const state=await store.read(),auth=await vendorAuth({requireUsable:true});
     if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化');
     const cloud=await cloudClient();
     const [groups,data]=await Promise.all([cloud.groups(),withVendorFetcher(auth,async fetcher=>{
@@ -38,7 +38,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     let state,maySubmit=false;
     try{
       state=await store.read();
-      const auth=await vendorAuth({refresh:true});
+      const auth=await vendorAuth({requireUsable:true});
       if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
     }catch(error){
       if(closure)error.notSubmitted=true;
@@ -126,8 +126,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
 
   return new StoreRemoteAgent({store,execute,recover,catalog,busy:isBusy,canClaim,busyShops,stopTask,onLocalTask,onLocalProgress,
     isReady:async()=>{
-      const state=await store.read();
-      try{return !!(await (await bitService()).ports())[state.vendor?.profileId];}
+      try{await vendorAuth({requireUsable:true});return true;}
       catch{return false;}
     },...options});
 }

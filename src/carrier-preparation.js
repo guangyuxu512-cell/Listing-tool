@@ -38,7 +38,7 @@ export class CarrierPreparation {
       this.count=catalog.snapshot().length;this.notify();
       const transport=await this.openTransport(auth,()=>controller.signal.aborted);
       try {
-        if(!transport?.live || controller.signal.aborted)return;
+        if(!transport || controller.signal.aborted)return;
         const rows=await catalog.refresh(transport.api,{signal:controller.signal,onProgress:count=>{
           if(!controller.signal.aborted){this.count=count;this.notify();}
         }});

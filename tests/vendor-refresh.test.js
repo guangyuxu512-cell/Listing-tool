@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {refreshVendorSession} from '../src/vendor-refresh.js';
+import {createVendorAuth} from '../src/vendor-auth.js';
+
+test('保存的登录可脱离浏览器使用，过期时仍可识别原账号但不能领取任务',async()=>{
+  let expires=Math.floor(Date.now()/1000)+3600;
+  const vendorAuth=createVendorAuth({
+    store:{read:async()=>({vendor:{secret:JSON.stringify({gwfp:'fixture',
+      token:'x.'+Buffer.from(JSON.stringify({coId:'100',uid:'22',exp:expires})).toString('base64url')+'.y'})}}),
+      decrypt:value=>value},bitService:async()=>{throw new Error('unexpected browser connection');}
+  });
+  const first=await vendorAuth({requireUsable:true});
+  assert.ok(first.accountKey);
+  expires=1;
+  await assert.rejects(vendorAuth({requireUsable:true}),error=>error.code==='AUTH');
+  assert.equal((await vendorAuth()).accountKey,first.accountKey);
+});
 
 test('打开的比特窗口切换账号后使用当前登录并标记账号变化',async()=>{
   let closed=false;

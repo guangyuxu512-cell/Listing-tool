@@ -8,17 +8,22 @@ import {refreshVendorSession} from './vendor-refresh.js';
 export function createVendorAuth({store,boundProfile,bitService,openSession}) {
   let refreshing=null;
 
-  async function readAuth(refresh) {
+  async function readAuth(refresh,requireUsable=false) {
     const state=await store.read();
     if(!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id))
       throw new Error('请先读取聚水潭登录');
-    let saved;
+    let saved,expires;
     try {
       saved=JSON.parse(store.decrypt(state.vendor.secret));
       const who=identity(saved.token);
+      expires=who.expires;
       saved={...saved,accountKey:who.key,companyKey:who.companyKey};
     } catch { throw new Error('聚水潭登录信息无法读取，请重新获取'); }
-    if(!refresh)return saved;
+    if(!refresh){
+      if(requireUsable&&(!saved.gwfp||(Number.isFinite(expires)&&expires<=Date.now()/1000)))
+        throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
+      return saved;
+    }
     const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
       readPorts:async()=>(await bitService()).ports(),openSession});
     if(synced.live){
@@ -35,8 +40,8 @@ export function createVendorAuth({store,boundProfile,bitService,openSession}) {
     return synced.auth;
   }
 
-  return function vendorAuth({refresh=false}={}) {
-    if(!refresh)return readAuth(false);
+  return function vendorAuth({refresh=false,requireUsable=false}={}) {
+    if(!refresh)return readAuth(false,requireUsable);
     if(!refreshing){
       const current=readAuth(true);
       refreshing=current;
