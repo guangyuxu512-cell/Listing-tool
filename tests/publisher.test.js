@@ -581,6 +581,34 @@ test('预读之后商品版本变化会阻止后续提交',async()=>{
   assert.match(job.tasks[1].message,/商品资料持续变化/);assert.equal(f.stats().submits,1);
 });
 
+test('闭环在转换期间的商品改版、移组和删除都拦在第一次写入前',async()=>{
+  const version='a'.repeat(64),updated='b'.repeat(64);
+  const cases=[['version','product_version_changed',updated],['group','product_group_changed',version],
+    ['missing','product_not_found','']];
+  for(const [change,code,observed] of cases){
+    const f=fixture({snapshotVersion:version});
+    const [target]=f.prepared.plan,[shop]=f.prepared.results,[report]=shop.reports;
+    f.prepared.plan=[{...target,expectedVersions:{[report.id]:version}}];
+    f.prepared.results=[shop];
+    let converted=false;
+    const {engine,cloud:{edit,detail}}=f.runner;
+    f.runner.engine=async input=>{const payload=await engine(input);converted=true;return payload;};
+    f.runner.cloud.edit=async id=>({...await edit(id),version:converted&&change==='version'?updated:version});
+    f.runner.cloud.detail=async id=>{
+      if(converted&&change==='missing')throw Object.assign(new Error('商品库请求失败（404）'),{status:404});
+      const value=await detail(id);
+      if(converted&&change==='group')value.product.group_id='22345678-1234-1234-1234-123456789012';
+      return value;
+    };
+    const {tasks}=await f.runner.run(f.prepared);
+    assert.equal(converted,true);
+    assert.equal(tasks[0].status,'failed');
+    assert.equal(tasks[0].receiptProblemCode,code);
+    assert.equal(tasks[0].productVersion,observed);
+    assert.deepEqual(f.stats(),{writes:0,submits:0,updated:false});
+  }
+});
+
 test('商品改变后重新检查最新资料，通过且版本稳定时才继续',async()=>{
   const f=fixture(),original=f.runner.cloud.edit,report=f.prepared.results[0].reports[0];let checked=0;
   f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);

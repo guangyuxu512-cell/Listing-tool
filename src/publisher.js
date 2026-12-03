@@ -15,7 +15,7 @@ import {resolveSupplierSource} from './listing-source.js';
 import {reservePreparedCarrier} from './carrier-selection.js';
 import {prepareListing} from './listing-preparation.js';
 import {submitListing} from './listing-submission.js';
-import {loadCheckedProduct} from './product-snapshot.js';
+import {confirmListingSource,loadCheckedProduct} from './product-snapshot.js';
 import {ProductBatchCache} from './product-batch-cache.js';
 import {writeJournal} from './journal-store.js';
 import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
@@ -143,6 +143,7 @@ export class PublisherRunner {
     const prepared=await prepareListing({cloud:this.cloud,api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
       template:this.template,metadataCache:this.metadataCache,mediaCache:this.mediaCache,signal:this.stopSignal.signal,
       isStopped:()=>this.stopRequested,target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
+    await confirmListingSource({cloud:this.cloud,target,record,signal:this.stopSignal.signal});
     return submitListing({api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
       save:()=>this.save(),isStopped:()=>this.stopRequested,now:()=>this.now(),sleep:ms=>this.sleep(ms),
       onProgress:message=>{if(message!==record.progressMessage){record.progressMessage=message;this.save();this.update(target);}}});
