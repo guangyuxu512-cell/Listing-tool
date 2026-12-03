@@ -204,6 +204,11 @@ export class PublisherRunner {
       }
       const {target}=entries[index];let {report}=entries[index];
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
+      if(target.blockedProductIds?.includes(report.id)){
+        record.status='deferred';record.message='已有上架记录，结果待核对';
+        record.receiptProblemCode='existing_listing_pending';
+        this.save();this.update(target);batch.release(report.id);continue;
+      }
       if(report.pendingCheck){
         record.status='checking';this.save();this.update(target);
         try{
@@ -219,6 +224,12 @@ export class PublisherRunner {
             if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}}
           this.save();this.update(target);batch.release(report.id);if(this.stopRequested)break;continue;
         }
+      }
+      const expectedVersion=target.expectedVersions?.[report.id];
+      if(expectedVersion&&report.version&&report.version!==expectedVersion){
+        record.status='failed';record.message='商品资料已改变，请按当前版本重新派发';
+        record.receiptProblemCode='product_version_changed';record.issueDetails=[];
+        this.save();this.update(target);batch.release(report.id);continue;
       }
       if(report.issues.length){
         record.status='failed';record.message=report.issues.join('；');record.issueDetails=report.issueDetails||[];

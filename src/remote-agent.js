@@ -30,7 +30,8 @@ export function finalReport(outcome={}){
   }));
   const completed=results.length>0&&results.every(row=>row.status==='success')&&outcome.status!=='error';
   return {status:completed?'completed':'attention',results,message:text(outcome.error||outcome.message||outcome.stopReason?.message),
-    requiresReview:!!outcome.requiresReview||results.some(row=>row.status==='uncertain')};
+    requiresReview:!!outcome.requiresReview||results.some(row=>row.status==='uncertain'),
+    ...(outcome.notSubmitted===true&&!completed&&!outcome.requiresReview&&!results.length?{notSubmitted:true}:{})};
 }
 
 // One agent belongs to one workspace/profile. It never obtains another window's

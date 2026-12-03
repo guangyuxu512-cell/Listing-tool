@@ -8,7 +8,7 @@ import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
 import {inspectListingSet} from './listing-checks.js';
 import {ListingInspector} from './listing-inspector.js';
-import {validateListingTargets,selectListingPlan} from './listing-selection.js';
+import {assertClosureSource,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
 import {PublisherProcess} from './publisher-process.js';
@@ -148,11 +148,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       token:store.decrypt(remote.workerToken),profileId,accountKey:auth.accountKey});
   }
 
-  async function sharedListingHistory(auth,profileId){
+  async function sharedListingHistory(auth,profileId,libraryBase){
     const state=await store.read(),remote=state.remote;
     if(!remote?.workerToken || remote.profileId!==profileId || remote.accountKey!==auth.accountKey)return null;
     return remoteListingHistory({client:remoteAgent.clientFactory(remote.base||DEFAULT_REMOTE_BASE),
-      token:store.decrypt(remote.workerToken),profileId});
+      token:store.decrypt(remote.workerToken),profileId,libraryBase});
   }
 
   async function acquireCarrier(accountKey, key, signal, tryOnly=false,remoteLock=null) {
@@ -628,6 +628,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(input.stream!==undefined && typeof input.stream!=='boolean')throw new Error('检查模式无效');
     const targets=Array.isArray(input.targets)?input.targets:[];
     const candidates=input.candidates && typeof input.candidates==='object'?input.candidates:{};
+    const closure=event.remoteTask?input.closure:undefined;
     validateListingTargets(targets,{freight:true});
     preflightRunning=true;preflightCancelled=false;
     prepared=null;
@@ -637,7 +638,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
       await carrierPreparation.stop();
-      cloud=await cloudClient();auth=await vendorAuth({refresh:true});
+      cloud=await cloudClient();assertClosureSource(closure,cloud);auth=await vendorAuth({refresh:true});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
@@ -653,27 +654,29 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const allPending=pendingTasks({accountKey:auth.accountKey,tasks:[],pendingTasks:accountJobs.flatMap(pendingTasks)});
       const relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));
       const previousForAccount=visibleJob(previous,auth.accountKey)||visibleJob({accountKey:auth.accountKey,tasks:allPending},auth.accountKey);
-      const completed=completedHistory([previousForAccount,...accountJobs,...retryBackupJobs(directory,auth.accountKey)],auth.accountKey);
+      const history=[previousForAccount,...accountJobs,...retryBackupJobs(directory,auth.accountKey)]
+        .filter(job=>!closure||!job?.receiptScope||job.receiptScope.libraryBase===closure.libraryBase);
+      const completed=completedHistory(history,auth.accountKey);
       let locks={unknown:false,keys:[]};
       if(relatedPending.length){
         const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
         locks=await pendingLocks({tasks:relatedPending,cloud,template});
         if(locks.unknown)return {blocked:true,previous:previousForAccount};
       }
-      const plan=await selectListingPlan({targets,candidates,shops,cloud,completed,relatedPending,
+      const sameLibraryPending=relatedPending.filter(task=>!closure||!task.receipt?.scope||task.receipt.scope.libraryBase===closure.libraryBase);
+      const plan=await selectListingPlan({targets,candidates,closure,shops,cloud,completed,relatedPending:sameLibraryPending,
         readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,
-        deferFreight:input.stream===true,remoteHistory:await sharedListingHistory(auth,vendor.profileId),ensureRunning});
+        deferFreight:input.stream===true,remoteHistory:await sharedListingHistory(auth,vendor.profileId,closure?.libraryBase),ensureRunning});
       if(!plan)return {blocked:true,previous:previousForAccount};
       if(event.remoteTask&&plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)
         throw new Error('单次远程任务最多处理 10000 条商品，请拆分任务');
       if(input.stream===true){
         // Reserve the exact selection, but inspect each item in the worker
         // immediately before submission instead of waiting for the whole set.
-        const results=plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
-          reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));
+        const results=streamListingResults(plan);
         prepared={id:randomUUID(),plan,results,streamChecks:true,saleType:input.saleType,accountKey:auth.accountKey,
           profileId:vendor.profileId,journalRevision:journalRevision(directory),pendingTasks:allPending,
-          completedTasks:completed,pendingLocks:locks,verification};
+          completedTasks:completed,pendingLocks:locks,verification,closure};
         return {planId:prepared.id,results};
       }
       const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
@@ -708,6 +711,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try {
       await carrierPreparation.stop();
       const auth=await vendorAuth({refresh:true}),cloud=await cloudClient();
+      assertClosureSource(prepared.closure,cloud);
       const connectedState=await store.read(),{vendor}=connectedState;
       if(auth.accountKey!==prepared.accountKey || vendor.profileId!==prepared.profileId){prepared=null;throw new Error('聚水潭账号已切换，请刷新店铺后重新选择');}
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);

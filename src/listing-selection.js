@@ -3,6 +3,16 @@ import {excludedProducts} from './pending.js';
 
 const groupPattern=/^[a-f0-9-]{36}$/i;
 const productPattern=/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i;
+const versionPattern=/^[a-f0-9]{64}$/;
+
+export function assertClosureSource(closure,cloud){
+  if(closure&&closure.libraryBase!==cloud.base)throw new Error('闭环任务与当前商品库地址不一致');
+}
+
+export function streamListingResults(plan){
+  return plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
+    reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));
+}
 
 export function validateListingTargets(targets,{freight=false}={}){
   if(!Array.isArray(targets)||!targets.length||targets.length>100||targets.some(target=>
@@ -13,7 +23,8 @@ export function validateListingTargets(targets,{freight=false}={}){
 }
 
 // Owns selection and duplicate exclusion. It does not inspect or publish.
-export async function selectListingPlan({targets,candidates={},shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,remoteHistory,ensureRunning=()=>{}}){
+export async function selectListingPlan({targets,candidates={},closure,shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,remoteHistory,ensureRunning=()=>{}}){
+  assertClosureSource(closure,cloud);
   const groups=await cloud.groups(),pools=new Map();ensureRunning();
   async function groupPool(groupId){
     if(pools.has(groupId))return pools.get(groupId);
@@ -46,14 +57,25 @@ export async function selectListingPlan({targets,candidates={},shops,cloud,readF
       const freight=await readFreight(shop.id);ensureRunning();
       if(!freight.items.some(item=>item.id===String(target.freightId)))throw new Error(shop.name+'的运费模板不可用');
     }
-    const excluded=excludedProducts(completed,relatedPending,shop.id,allowRepeat===true);
-    const groupProducts=await groupPool(groupId);
+    const repeat=!closure&&allowRepeat===true;
+    const excluded=excludedProducts(completed,relatedPending,shop.id,repeat);
+    const selected=target.products;
+    if(closure&&(!Array.isArray(selected)||!selected.length||selected.length>1000||selected.some(item=>
+      !productPattern.test(item?.productId||'')||!versionPattern.test(item?.productVersion||''))||
+      new Set(selected.map(item=>item.productId)).size!==selected.length))throw new Error('闭环派单商品或版本无效');
+    const groupProducts=closure?selected.map(item=>item.productId):await groupPool(groupId);
     if(remoteHistory){
       const shared=await remoteHistory(shop.id,groupProducts);ensureRunning();
       for(const item of shared){
         if(item.state==='uncertain')sharedUncertain=true;
-        if(item.state==='uncertain'||(item.state==='success'&&allowRepeat!==true))excluded.add(String(item.productId));
+        if(item.state==='uncertain'||(item.state==='success'&&!repeat))excluded.add(String(item.productId));
       }
+    }
+    if(closure){
+      rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),productIds:groupProducts,
+        expectedVersions:Object.fromEntries(selected.map(item=>[item.productId,item.productVersion])),
+        blockedProductIds:groupProducts.filter(id=>excluded.has(id))});
+      continue;
     }
     const {pool,count}=availableSelection(groupProducts,excluded,target.count,shop.name);
     if(pool.length&&count!==0)rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});
@@ -62,5 +84,5 @@ export async function selectListingPlan({targets,candidates={},shops,cloud,readF
     if(relatedPending.length||sharedUncertain)return null;
     throw new Error('所选商品在上次任务中已提交');
   }
-  return makePlans(rows);
+  return closure?rows:makePlans(rows);
 }

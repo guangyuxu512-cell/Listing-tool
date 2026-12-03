@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import writeFileAtomic from 'write-file-atomic';
 import {DEFAULT_REMOTE_BASE,normalizeRemoteBase} from './remote-client.js';
 import {validSaleType} from './sale-mode.js';
+import {classifyListingIssue} from './listing-feedback.js';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const rowId=/^[0-9a-f]{64}$/;
@@ -94,7 +95,10 @@ function snapshot(task,job,scope,executionId,kind,previous,now){
   if(previous?.receiptId===receiptId&&previous.revision>=rev)return previous;
   const sku=task.receiptSku||{skuCount:0,skuInputs:[]};
   const candidate=clean(task.result?.productId,32);
-  const issue=task.issueDetails?.find(item=>typeof item?.code==='string')?.code||task.receiptProblemCode||'';
+  const explicitIssue=task.issueDetails?.find(item=>typeof item?.code==='string')?.code;
+  const classified=kind==='failed'&&!explicitIssue&&task.message?classifyListingIssue(task.message).code:'';
+  const issue=explicitIssue||(['missing_attribute','attribute_unmatched'].includes(classified)?classified:'')||
+    task.receiptProblemCode||'';
   const reasonCode=kind==='vendor_success'?'':/^[a-z][a-z0-9_.-]{0,63}$/i.test(issue)?issue.toLowerCase():
     task.status==='deferred'?'carrier_waiting':kind==='unconfirmed'?'result_uncertain':
       task.receiptSubmittedAt?'listing_rejected':'listing_precheck_failed';

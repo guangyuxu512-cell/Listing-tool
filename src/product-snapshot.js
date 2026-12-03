@@ -23,6 +23,11 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   } else data=await read(report);
   if(!data)data=await read(report);
   let {detail,snapshot}=data;
+  const expectedVersion=target.expectedVersions?.[report.id];
+  if(expectedVersion&&snapshot.version!==expectedVersion){
+    record.productVersion=snapshot.version||'';
+    throw Object.assign(new Error('商品资料已改变，请按当前版本重新派发'),{code:'product_version_changed'});
+  }
   if(!report.version || snapshot.version!==report.version){
     const latest=await inspect({cloud,auth,shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
       productId:report.id,vendor:api,fetcher,expectedVersion:snapshot.version});
@@ -34,6 +39,10 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
     data=await read(latest);
     if(data.snapshot?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
     const confirm=await cloud.edit(report.id,{signal});
+    if(expectedVersion&&confirm?.version!==expectedVersion){
+      record.productVersion=confirm?.version||'';
+      throw Object.assign(new Error('商品资料已改变，请按当前版本重新派发'),{code:'product_version_changed'});
+    }
     if(confirm?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
     detail=data.detail;snapshot=confirm;report=latest;
   }

@@ -6,6 +6,7 @@ from collections import Counter
 
 from receipt_contract import HASH, REFERENCE, SHOP_ID, clean_receipt, library_base, matches, timestamp
 from receipt_reporting import create_outbox, enqueue_reporting, outcome
+from listing_closure import ListingClosure
 from relay_contract import ApiError, HEX_ID, PRODUCT_ID, clean_string, digest, encoded
 
 MAX_RECEIPT_BODY = 2 * 1024 * 1024
@@ -49,6 +50,8 @@ class ReceiptStore:
                 );
             """)
             create_outbox(db)
+        self.closure = ListingClosure(relay, policy)
+        relay.closure = self.closure
 
     def _require_scope(self, worker, base, shop):
         if not self.policy.allows(worker, base, shop):
@@ -89,7 +92,10 @@ class ReceiptStore:
                     row = clean_receipt(item)
                     self._require_scope(worker["id"], row["libraryBase"], row["jstShopId"])
                     remote_id = self._remote_task(db, worker["id"], row)
+                    attempt = self.closure.for_receipt(db, worker["id"], row)
                     status = self._save(db, worker["id"], remote_id, row)
+                    if status == "saved":
+                        self.closure.record(db, attempt, row, outcome(row, None))
                 except ApiError as error:
                     status = error_status.get(error.status, "invalid")
                 items.append({**ack, "status": status})
@@ -220,6 +226,8 @@ class ReceiptStore:
                        (encoded(binding), encoded(sku_links), shop, product, outcome(row, binding), receipt_id))
             if row["saleType"] == 0:
                 enqueue_reporting(db, row, binding)
+            attempt = self.closure.for_receipt(db, saved["worker_id"], row)
+            self.closure.record(db, attempt, row, outcome(row, binding), binding)
             return self._view(db, self._scoped_row(db, workers, receipt_id))
 
     @staticmethod
