@@ -20,7 +20,7 @@ export function resumableWindows({dataRoot,decrypt,primaryId=''}){
       try{
         const job=JSON.parse(fs.readFileSync(file,'utf8'));
         legacy=job.accountKey===owner&&['running','waiting','stopped'].includes(job.status)&&
-          job.stopReason?.kind!=='manual'&&job.autoResume&&job.resumePlan?.version===1&&job.resumePlan?.profileId===id&&
+          job.stopReason?.kind!=='manual'&&job.autoResume&&[1,2].includes(job.resumePlan?.version)&&job.resumePlan?.profileId===id&&
           !!job.tasks?.some(task=>task.status==='queued');
       }catch(error){if(error.code!=='ENOENT')throw error;}
       const local=Object.values(state.localStoreTasks||{}).some(task=>task.profileId===id&&task.accountKey===owner&&

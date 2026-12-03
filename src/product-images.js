@@ -35,6 +35,16 @@ export function prepareProductImages(detail) {
   return {...detail, images:[...selectMainImages(images), ...images.filter(item => item?.image_type !== 'main')]};
 }
 
+export function validMainImageUrls(urls){
+  if(!Array.isArray(urls)||urls.length<3||urls.length>5)return false;
+  const keys=urls.map(url=>typeof url==='string'&&url.length<=4096&&!/[\s\x00-\x1f\x7f|\\#]/.test(url)?mainImageKey(url):'');
+  return keys.every(Boolean)&&new Set(keys).size===urls.length;
+}
+
+export function mainImageError(code,message){
+  return Object.assign(new Error(message),{code,issueDetails:[{kind:'product',code,tab:'images',message}]});
+}
+
 // The library has no dedicated white-background image; never inherit one from
 // a source template or substitute the first main image.
 export function clearWhiteGroundImage(payload) {

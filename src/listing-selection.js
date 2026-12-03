@@ -1,5 +1,6 @@
 import {makePlans,availableSelection} from './sampling.js';
 import {excludedProducts} from './pending.js';
+import {readListingPackage} from './listing-package.js';
 
 const groupPattern=/^[a-f0-9-]{36}$/i;
 const productPattern=/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i;
@@ -72,9 +73,11 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
       }
     }
     if(closure){
+      const packets=selected.map(item=>readListingPackage(item,target,closure)).filter(Boolean);
       rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),productIds:groupProducts,
         expectedVersions:Object.fromEntries(selected.map(item=>[item.productId,item.productVersion])),
-        blockedProductIds:groupProducts.filter(id=>excluded.has(id))});
+        blockedProductIds:groupProducts.filter(id=>excluded.has(id)),
+        ...(packets.length?{listingPackages:Object.fromEntries(packets.map(packet=>[packet.productId,packet]))}:{})});
       continue;
     }
     const {pool,count}=availableSelection(groupProducts,excluded,target.count,shop.name);

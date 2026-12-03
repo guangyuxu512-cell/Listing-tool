@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 from carrier_registry import CarrierRegistry
 from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded
 from receipt_store import MAX_RECEIPT_BODY
+from listing_assets import MAX_IMAGE_BODY
+from listing_packages import ListingPackages
 
 
 class RelayHTTPServer(ThreadingHTTPServer):
@@ -18,6 +20,8 @@ class RelayHTTPServer(ThreadingHTTPServer):
 
 def make_handler(store,admin_key,public_origin,receipts=None):
     carriers=CarrierRegistry(store,ApiError)
+    packages=ListingPackages(store,receipts.policy,public_origin) if receipts is not None else None
+    store.packages=packages
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*_):
             pass  # Never log bearer tokens, pairing codes or product payloads.
@@ -45,12 +49,17 @@ def make_handler(store,admin_key,public_origin,receipts=None):
             if not value.startswith('Bearer '): raise ApiError(401,'未授权')
             return store.authenticate(value[7:],role)
 
-        def body(self,limit=MAX_BODY):
-            if self.headers.get_content_type()!='application/json': raise ApiError(415,'需要 application/json')
+        def request_bytes(self,limit):
             try: length=int(self.headers.get('Content-Length','0'))
             except ValueError: raise ApiError(400,'请求长度无效') from None
             if not 0<length<=limit: raise ApiError(413,'请求长度无效')
-            try: return json.loads(self.rfile.read(length))
+            data=self.rfile.read(length)
+            if len(data)!=length: raise ApiError(400,'请求未完整接收')
+            return data
+
+        def body(self,limit=MAX_BODY):
+            if self.headers.get_content_type()!='application/json': raise ApiError(415,'需要 application/json')
+            try: return json.loads(self.request_bytes(limit))
             except (UnicodeDecodeError,ValueError): raise ApiError(400,'JSON 格式无效') from None
 
         def dispatch(self):
@@ -89,11 +98,27 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     return 200,store.request_stop(match.group(1)),None
                 raise ApiError(404,'接口不存在')
             if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
+            if packages is not None:
+                if self.command=='POST' and path==API+'/packages':
+                    worker=self.auth('ai')
+                    return 200,packages.prepare(worker['id'],self.body()),None
+                if self.command=='GET' and path.startswith(API+'/packages/'):
+                    worker=self.auth('ai')
+                    return 200,packages.read(worker['id'],path[len(API+'/packages/'):]),None
+                if self.command=='POST' and path==API+'/assets':
+                    worker=self.auth('ai')
+                    return 201,packages.upload(worker['id'],self.headers.get('X-Library-Base',''),
+                        self.request_bytes(MAX_IMAGE_BODY),self.headers.get_content_type()),None
+                if self.command=='GET' and path.startswith(API+'/assets/'):
+                    content,media_type=packages.assets.read(path[len(API+'/assets/'):])
+                    return 200,content,media_type
             if self.command=='POST' and path==API+'/worker/pair':return 200,store.pair(self.body()),None
             if self.command=='POST' and path==API+'/worker/heartbeat':
                 heartbeat=store.heartbeat(self.auth('worker'),self.body())
                 if receipts is not None:
                     heartbeat['closureVersion']=1
+                if packages is not None:
+                    heartbeat['listingPackageVersion']=1
                 return 200,heartbeat,None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/listing-history':

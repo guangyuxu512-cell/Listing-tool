@@ -2,6 +2,7 @@ import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {selectMainImages} from './product-images.js';
+import {applyListingPackage} from './listing-package.js';
 import {resolveSizeTemplate} from './size-template.js';
 import {shelvesConfig,resolveAfterSale} from './listing-settings.js';
 import {skuRuleIssues} from './spec-rule.js';
@@ -95,8 +96,9 @@ async function forecastSourceCategory(vendor,shopId,source,detail){
 
 export async function inspectProduct({cloud,auth,shopId,shopName,groupId,productId,categoryCache=new Map(),propertyCache=new Map(),
   ruleCache=new BatchCache(),sizeTemplateCache=new BatchCache(),
-  vendor=null,sourceCache=new Map(),fetcher=fetch}) {
+  vendor=null,sourceCache=new Map(),fetcher=fetch,listingPackage}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
+  detail=applyListingPackage(detail,listingPackage);
   let source=null,sourceIssue=null;
   if(detail?.product?.source_platform==='jushuitan'){
     try{source=await sourcePlatformData(vendor,detail.product.source_product_id,sourceCache);}
