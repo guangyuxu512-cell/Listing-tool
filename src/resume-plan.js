@@ -1,14 +1,18 @@
 import {carrierKey,pendingTasks,sameAccount} from './pending.js';
+import {streamListingResults} from './listing-selection.js';
 
 const key=(shopId,productId)=>JSON.stringify([String(shopId),String(productId)]);
 const pendingState=new Set(['uncertain','watching','submitting','upserting']);
+const exactSelection=target=>target.expectedVersions?{
+  expectedVersions:target.expectedVersions,blockedProductIds:target.blockedProductIds||[]
+}:{};
 
 // Store only the original routing and product IDs: no session, token or
 // mutable product package belongs in the recovery journal.
 export function snapshotResumePlan(prepared){
   return {version:1,profileId:String(prepared.profileId||''),targets:prepared.plan.map(target=>({
     shopId:String(target.shop.id),shopName:String(target.shop.name||''),groupId:String(target.groupId||''),
-    freightId:String(target.freightId||''),productIds:target.productIds.map(String)
+    freightId:String(target.freightId||''),productIds:target.productIds.map(String),...exactSelection(target)
   }))};
 }
 
@@ -48,12 +52,19 @@ export function restoreResumePlan(job,profileId){
   if(!job?.autoResume || snapshot?.version!==1 || !snapshot.profileId || snapshot.profileId!==profileId ||
     !Array.isArray(snapshot.targets) || !snapshot.targets.length || !Array.isArray(job.tasks))return null;
   const plan=snapshot.targets.map(target=>({shop:{id:String(target.shopId),name:String(target.shopName||''),enabled:true},
-    groupId:String(target.groupId||''),freightId:String(target.freightId||''),productIds:(target.productIds||[]).map(String)}));
+    groupId:String(target.groupId||''),freightId:String(target.freightId||''),productIds:(target.productIds||[]).map(String),
+    ...exactSelection(target)}));
   const expected=new Map();
-  for(const target of plan)for(const id of target.productIds){
-    const item=key(target.shop.id,id);
-    if(expected.has(item))throw new Error('原任务包含重复商品');
-    expected.set(item,target.groupId);
+  for(const target of plan){
+    if(target.expectedVersions&&(Object.keys(target.expectedVersions).length!==target.productIds.length||
+      target.productIds.some(id=>!Object.hasOwn(target.expectedVersions,id)||!/^[a-f0-9]{64}$/.test(target.expectedVersions[id]))||
+      !Array.isArray(target.blockedProductIds)||target.blockedProductIds.some(id=>!target.productIds.includes(id))))
+      throw new Error('原闭环任务的商品版本无效');
+    for(const id of target.productIds){
+      const item=key(target.shop.id,id);
+      if(expected.has(item))throw new Error('原任务包含重复商品');
+      expected.set(item,target.groupId);
+    }
   }
   const actual=new Set();
   for(const task of job.tasks){
@@ -63,8 +74,7 @@ export function restoreResumePlan(job,profileId){
     actual.add(item);
   }
   if(actual.size!==expected.size)throw new Error('原任务的商品记录不完整');
-  const results=plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
-    reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));
+  const results=streamListingResults(plan);
   const prepared={plan,results,saleType:job.saleType,accountKey:job.accountKey,profileId,streamChecks:true,
     pendingTasks:job.pendingTasks||[],completedTasks:job.completedTasks||[],pendingLocks:{unknown:false,keys:[]}};
   // Validate membership before any platform request can be made.
@@ -79,7 +89,7 @@ export function validateResumeRoute(job,prepared){
   if(!original||prepared?.accountKey!==job.accountKey||prepared?.saleType!==job.saleType)
     throw new Error('原任务的账号、窗口或上架方式不一致');
   const route=plan=>plan.map(target=>({shopId:String(target.shop.id),groupId:String(target.groupId),
-    freightId:String(target.freightId),productIds:target.productIds.map(String)}));
+    freightId:String(target.freightId),productIds:target.productIds.map(String),...exactSelection(target)}));
   if(JSON.stringify(route(original.plan))!==JSON.stringify(route(prepared.plan)))
     throw new Error('原任务的店铺、分组、运费模板或商品不一致');
   return original;

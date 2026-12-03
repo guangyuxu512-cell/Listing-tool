@@ -15,7 +15,7 @@ import {resolveSupplierSource} from './listing-source.js';
 import {reservePreparedCarrier} from './carrier-selection.js';
 import {prepareListing} from './listing-preparation.js';
 import {submitListing} from './listing-submission.js';
-import {loadCheckedProduct} from './product-snapshot.js';
+import {confirmListingSource,loadCheckedProduct} from './product-snapshot.js';
 import {ProductBatchCache} from './product-batch-cache.js';
 import {writeJournal} from './journal-store.js';
 import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
@@ -143,6 +143,7 @@ export class PublisherRunner {
     const prepared=await prepareListing({cloud:this.cloud,api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
       template:this.template,metadataCache:this.metadataCache,mediaCache:this.mediaCache,signal:this.stopSignal.signal,
       isStopped:()=>this.stopRequested,target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
+    await confirmListingSource({cloud:this.cloud,target,record,signal:this.stopSignal.signal});
     return submitListing({api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
       save:()=>this.save(),isStopped:()=>this.stopRequested,now:()=>this.now(),sleep:ms=>this.sleep(ms),
       onProgress:message=>{if(message!==record.progressMessage){record.progressMessage=message;this.save();this.update(target);}}});
@@ -204,6 +205,11 @@ export class PublisherRunner {
       }
       const {target}=entries[index];let {report}=entries[index];
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
+      if(target.blockedProductIds?.includes(report.id)){
+        record.status='deferred';record.message='已有上架记录，结果待核对';
+        record.receiptProblemCode='existing_listing_pending';
+        this.save();this.update(target);batch.release(report.id);continue;
+      }
       if(report.pendingCheck){
         record.status='checking';this.save();this.update(target);
         try{
@@ -219,6 +225,12 @@ export class PublisherRunner {
             if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}}
           this.save();this.update(target);batch.release(report.id);if(this.stopRequested)break;continue;
         }
+      }
+      const expectedVersion=target.expectedVersions?.[report.id];
+      if(expectedVersion&&report.version&&report.version!==expectedVersion){
+        record.status='failed';record.message='商品资料已改变，请按当前版本重新派发';
+        record.receiptProblemCode='product_version_changed';record.issueDetails=[];
+        this.save();this.update(target);batch.release(report.id);continue;
       }
       if(report.issues.length){
         record.status='failed';record.message=report.issues.join('；');record.issueDetails=report.issueDetails||[];

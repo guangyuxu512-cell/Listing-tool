@@ -85,7 +85,8 @@ export class StoreRemoteAgent extends RemoteAgent {
       const result=outcome||{status:'error',error:'窗口中断，结果待核对',requiresReview:true};
       await notice(result);return this.finishTask(id,result);
     },async error=>{
-      const result={status:'error',error:error?.message||'远程任务失败',requiresReview:!!error?.requiresReview};
+      const result={status:'error',error:error?.message||'远程任务失败',requiresReview:!!error?.requiresReview,
+        ...(error?.notSubmitted===true?{notSubmitted:true}:{})};
       await notice(result);return this.finishTask(id,result);
     })
       .finally(()=>{this.executions.delete(id);this.controllers.delete(id);});
@@ -100,7 +101,7 @@ export class StoreRemoteAgent extends RemoteAgent {
     try{
       const state=await this.state();if(!state)return;
       const active=this.activeMap(state.remote);
-      await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
+      const capabilities=await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
       const syncing=await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{
         if(this.executions.has(taskId)&&this.now()-(this.heartbeats.get(taskId)||0)<10000)return;
         const lease=this.store.decrypt(item.lease);
@@ -120,7 +121,7 @@ export class StoreRemoteAgent extends RemoteAgent {
       if(!await this.isReady()){this.status='比特窗口未打开';return;}
       if(this.quiescing||this.closed)return;
       const claimed=await state.client.claim(state.token,state.remote.profileId,
-        {parallel:true,busyShops:this.busyShops()});
+        {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{})});
       const task=claimed?.task;
       if(task){
         if(!idPattern.test(String(task.taskId||''))||!leasePattern.test(String(task.lease||''))||

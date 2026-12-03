@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {createVendorPacer} from '../src/vendor-pacer.js';
@@ -384,6 +386,76 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
     assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/(?:listing-readiness\/(?:reports|query)|sku-rules\/plan)$/.test(call.path))
       .every(call=>call.method==='GET'));
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
+});
+
+test('闭环通过实际工作区领取，版本变化及未授权店铺各自回传，已选店继续', {timeout:45000},async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-closure-workspace-'));
+  const child=spawn('python',['-B','tests/fixtures/receipt-relay.py',path.join(dir,'relay.sqlite3'),'101','102','103'],
+    {windowsHide:true,stdio:['ignore','pipe','inherit']});
+  const exited=once(child,'exit'),bit=await bitService();
+  const originalFetch=globalThis.fetch,calls=[];let workspace;
+  try{
+    const connection=await new Promise((resolve,reject)=>{
+      let text='';
+      child.stdout.setEncoding('utf8').on('data',part=>{
+        text+=part;
+        if(text.includes('\n'))try{resolve(JSON.parse(text.split('\n')[0]));}catch(error){reject(error);}
+      });
+      child.once('error',reject);child.once('exit',()=>reject(new Error('隔离中转已退出')));
+    });
+    const base='http://127.0.0.1:'+connection.port+'/listing-api/v1',libraryBase='https://example.test';
+    const savedRelay='https://relay.test/listing-api/v1';
+    const bundle=path.join(dir,'workspace.cjs'),template=path.join(dir,'template.json');
+    dependencies('esbuild').buildSync({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
+    fs.writeFileSync(template,JSON.stringify({coId:'456',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}));
+    const {createWorkspace}=require(bundle),jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
+    const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:libraryBase,secret:'enc:cloud-token'},
+      vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
+      selected:{shopIds:[],shopSettings:{},freightByShop:{}},remote:{base:savedRelay,workerId:connection.workerId,profileId:profile,
+        accountKey:identity(jwt).key,workerToken:'enc:'+connection.workerToken,enabled:true}},
+      encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),async read(){return structuredClone(this.data);},
+      async update(fn){fn(this.data);}};
+    const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    const mock=fakePlatform(originalFetch,calls),stores=['101','102'].map(shopId=>({shopId,shopName:'店'+shopId,
+      shopType:'TouTiaoFXG',enabled:true,supplierId:'88',sessionStatus:2}));
+    globalThis.fetch=async(address,options)=>{
+      const url=new URL(typeof address==='string'?address:address.url);
+      if(url.origin==='https://relay.test')return originalFetch(new URL(url.pathname+url.search,base),options);
+      if(url.origin==='https://gyl.scm121.com'&&/\/(queryUserAuthShops|selectStoresInfo)$/.test(url.pathname))return success(stores);
+      return mock(address,options);
+    };
+    workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
+      publishCoordinator:new PublishingCoordinator(),templatePath:template,buildPayload,carrierPending:()=>false,
+      vendorPacerFactory:()=>createVendorPacer({minGap:0}),
+      remoteAgentOptions:{isReady:async()=>true,clientFactory:()=>new RemoteClient(base,{allowLoopbackHttp:true}),
+        normalizeBase:address=>normalizeRemoteBase(address,{allowLoopbackHttp:true}),intervalMs:70,catalogMs:Number.MAX_SAFE_INTEGER}});
+    workspace.startRemote({isDestroyed:()=>false,send:()=>{}});
+    const response=await originalFetch(base+'/tasks/batch',{method:'POST',headers:{Authorization:'Bearer '+connection.ai,
+      'Content-Type':'application/json'},body:JSON.stringify({requestId:randomUUID(),saleType:1,
+      closure:{batchId:randomUUID(),libraryBase},targets:['101','102','103'].map((shopId,index)=>({shopId,groupId:group,
+        freightId:'77',products:[{productId:product,attemptId:randomUUID(),productVersion:(index===1?'b':'a').repeat(64)}]}))})});
+    assert.equal(response.status,202);
+    const end=Date.now()+38000;let rows=[];
+    while(Date.now()<end){
+      const feed=await originalFetch(base+'/closure/receipts?libraryBase=https%3A%2F%2Fexample.test',
+        {headers:{Authorization:'Bearer '+connection.reader}});
+      assert.equal(feed.status,200);
+      const {items}=await feed.json();
+      rows=[...new Map(items.map(row=>[row.jstShopId,row])).values()].sort((a,b)=>a.jstShopId.localeCompare(b.jstShopId));
+      if(rows.length===3&&rows.every(row=>row.outcome!=='pending'))break;
+      await delay(200);
+    }
+    assert.deepEqual(rows.map(row=>[row.jstShopId,row.outcome,row.reasonCode]),
+      [['101','draft_saved',null],['102','failed','product_version_changed'],['103','not_submitted','preparation_not_started']]);
+    assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
+    assert.ok(!calls.some(call=>call.path==='/api/v1/products'));
+  }finally{
+    workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();await exited;
+    const root=fs.realpathSync(os.tmpdir()),target=fs.realpathSync(dir);
+    if(path.dirname(target)===root&&path.basename(target).startsWith('listing-closure-workspace-'))
+      fs.rmSync(target,{recursive:true,force:true});
+  }
 });
 
 test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:120000,skip:process.platform!=='win32'},async t=>{

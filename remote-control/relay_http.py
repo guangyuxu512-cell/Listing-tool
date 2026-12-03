@@ -90,11 +90,22 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 raise ApiError(404,'接口不存在')
             if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
             if self.command=='POST' and path==API+'/worker/pair':return 200,store.pair(self.body()),None
-            if self.command=='POST' and path==API+'/worker/heartbeat':return 200,store.heartbeat(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/heartbeat':
+                heartbeat=store.heartbeat(self.auth('worker'),self.body())
+                if receipts is not None:
+                    heartbeat['closureVersion']=1
+                return 200,heartbeat,None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
-            if self.command=='POST' and path==API+'/worker/listing-history':return 200,store.listing_history(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/listing-history':
+                data=store.listing_history(self.auth('worker'),self.body(),policy=receipts.policy if receipts else None)
+                return 200,data,None
             if self.command=='POST' and path==API+'/worker/receipts' and receipts is not None:
                 return 200,receipts.ingest(self.auth('worker'),self.body(MAX_RECEIPT_BODY)),None
+            if self.command=='GET' and path==API+'/closure/receipts' and receipts is not None:
+                workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'read')
+                try:params=parse_qs(url.query,keep_blank_values=True,max_num_fields=6)
+                except ValueError:raise ApiError(400,'查询参数无效') from None
+                return 200,receipts.closure.read_events(workers,params),None
             if path.startswith(API+'/trace/') and receipts is not None:
                 if self.command=='GET' and path in (API+'/trace/receipts',API+'/trace/pending'):
                     workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'read')

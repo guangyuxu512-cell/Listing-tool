@@ -52,3 +52,17 @@ test('边检查边上架时不等待 50 家店的运费查询，保留每店选�
   assert.equal(plan.length,50);assert.equal(freightReads,0);
   for(const row of plan)assert.equal(row.freightId,manyTargets.find(x=>x.shopId===row.shop.id).freightId);
 });
+
+test('闭环任务按店使用明确商品和版本，并保留待核对的目标',async()=>{
+  const version='a'.repeat(64),libraryBase='https://example.test';
+  const products=ids.map(productId=>({productId,productVersion:version}));
+  const exact=[{...targets[0],products:[products[2],products[0]]},{...targets[1],products:[products[1]]}];
+  const cloud={base:libraryBase,groups:async()=>[{id:groupId}],products:async()=>{throw new Error('闭环不从分组抽样');}};
+  const input={targets:exact,closure:{libraryBase},shops,cloud,completed:[],relatedPending:[],readFreight:freight,
+    remoteHistory:async(shopId)=>shopId==='101'?[{productId:ids[0],state:'uncertain'}]:[]};
+  const plan=await selectListingPlan(input);
+  assert.deepEqual(plan.map(item=>item.productIds),[[ids[2],ids[0]],[ids[1]]]);
+  assert.deepEqual(plan[0].blockedProductIds,[ids[0]]);
+  assert.deepEqual(plan[0].expectedVersions,{[ids[2]]:version,[ids[0]]:version});
+  await assert.rejects(selectListingPlan({...input,cloud:{...cloud,base:'https://other.test'}}),/商品库地址不一致/);
+});

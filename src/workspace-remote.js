@@ -34,8 +34,16 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
   }
 
   async function execute(task,hooks){
-    const state=await store.read(),auth=await vendorAuth({refresh:true});
-    if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
+    const closure=!!task.payload?.closure;
+    let state,maySubmit=false;
+    try{
+      state=await store.read();
+      const auth=await vendorAuth({refresh:true});
+      if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
+    }catch(error){
+      if(closure)error.notSubmitted=true;
+      throw error;
+    }
     let finish,started=false,lastProgress={};
     const initialSender=getSender();
     executing++;
@@ -57,8 +65,8 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     try{
       let checked;
       for(;;){
-        if(hooks.signal?.aborted)return {status:'stopped',message:'已停止',tasks:[]};
-        const additional=await appendRemote?.(task,sender,hooks.signal);
+        if(hooks.signal?.aborted)return {status:'stopped',message:'已停止',tasks:[],notSubmitted:closure&&!maySubmit};
+        const additional=await appendRemote?.(task,sender,hooks.signal,()=>{maySubmit=true;});
         if(additional)return {...additional,requiresReview:additional.status==='error'};
         if(isBusy()){await delay(200);continue;}
         try{checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true});break;}
@@ -67,7 +75,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
           throw error;
         }
       }
-      if(hooks.signal?.aborted)return {status:'stopped',message:'已停止',tasks:[]};
+      if(hooks.signal?.aborted)return {status:'stopped',message:'已停止',tasks:[],notSubmitted:closure&&!maySubmit};
       if(checked.blocked)return {status:'error',error:'上次提交结果待确认',requiresReview:true};
       const rows=(checked.results||[]).flatMap(result=>result.reports.map(report=>({
         shopId:result.shopId,shopName:result.shopName,productId:report.id,title:report.title||'',
@@ -78,16 +86,18 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
       if(!prepared||prepared.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
       prepared.remoteTaskId=task.taskId;
       const currentIds=new Set(rows.map(row=>JSON.stringify([row.shopId,row.productId])));
+      maySubmit=true;
       const result=await handlers.get('start')({planId:checked.planId},{sender});
-      if(!result?.started)return {status:'error',error:'任务未启动'};
+      if(!result?.started)return {status:'error',error:'任务未启动',notSubmitted:closure};
       started=true;
       if(hooks.signal?.aborted)stopTask?.(task.taskId);
       const outcome=await finished;
       return {...outcome,requiresReview:outcome.status==='error',
         tasks:(outcome.tasks||[]).filter(row=>currentIds.has(JSON.stringify([row.shopId,row.productId])))};
     } catch(error) {
-      if(error?.code==='STOPPED'&&!started)return {status:'stopped',message:'已停止',tasks:[]};
+      if(error?.code==='STOPPED'&&!started)return {status:'stopped',message:'已停止',tasks:[],notSubmitted:closure&&!maySubmit};
       if(started)error.requiresReview=true;
+      if(closure&&!maySubmit&&!error.requiresReview)error.notSubmitted=true;
       throw error;
     } finally {
       executing--;

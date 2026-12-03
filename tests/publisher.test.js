@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
+import {randomUUID} from 'node:crypto';
 import {PublisherRunner,validatePayload} from '../src/publisher.js';
 import {carrierKey} from '../src/pending.js';
 import {recoverPrevious} from '../src/recovery.js';
@@ -17,11 +18,11 @@ import {RemoteClient} from '../src/remote-client.js';
 import {identity} from '../src/live-fetch.js';
 
 function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=false,progressResponses=null,missingSource=false,
-  missingSku=false,accountRoot,accountKey='a'.repeat(64)}={}){
+  missingSku=false,accountRoot,accountKey='a'.repeat(64),snapshotVersion='version1',productId='manual:123456789'}={}){
   const group='12345678-1234-1234-1234-123456789012',category=[{id:'11',name:'类目'}];
-  const snapshot={version:'version1',specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
+  const snapshot={version:snapshotVersion,specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
     skus:[{skuId:'catalog-sku-1',specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
-  const detail={product:{product_id:'manual:123456789',source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
+  const detail={product:{product_id:productId,source_platform:'jushuitan',source_product_id:'资料一',group_id:group,title:'测试商品'},
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'})),
     sourceAttributes:[{name:'品牌',values:['无品牌']}],targetAttributes:[]};
   const cloud={detail:async id=>{const value=structuredClone(detail);if(id)value.product.product_id=String(id);return value;},
@@ -53,8 +54,8 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
     fs.mkdtempSync(path.join(os.tmpdir(),'jst-publisher-test-'));
   const runner=new PublisherRunner({cloud,api,auth:{accountKey,token:'x',gwfp:'y'},template,engine,directory,fetcher,
     onProgress:p=>progress.push(p),sleep:async()=>{},now:()=>100000});
-  const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:['manual:123456789']});
-  const report={id:'manual:123456789',title:'测试商品',version:'version1',category,issues:[]};
+  const target=shopId=>({shop:{id:shopId,name:'店'+shopId},groupId:group,freightId:'77',productIds:[productId]});
+  const report={id:productId,title:'测试商品',version:snapshotVersion,category,issues:[]};
   const prepared={saleType:0,plan:[target('1'),target('2')],results:[{shopId:'1',reports:[report]},{shopId:'2',reports:[report]}]};
   return {runner,prepared,progress,stats:()=>({writes,submits,updated}),sentModes,directory};
 }
@@ -130,6 +131,9 @@ test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执'
       targets:[{shopId:'1',freightId:'77',groupId:f.prepared.plan[0].groupId}]})});
     assert.equal(response.status,202);
     const {taskId}=await response.json();
+    const legacyClient=new RemoteClient(base,{allowLoopbackHttp:true});
+    const {task:legacyTask}=await legacyClient.claim(connection.workerToken,connection.profileId,{parallel:true});
+    assert.equal(legacyTask.taskId,taskId);
     const next=fixture({accountRoot:root,accountKey:account});
     next.prepared={...next.prepared,remoteTaskId:taskId,receiptScope:scope('remote'),saleType:1,
       plan:next.prepared.plan.slice(0,1),results:next.prepared.results.slice(0,1)};
@@ -141,6 +145,41 @@ test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执'
     assert.equal(remote.source,'remote');
     assert.equal(remote.outcome,'draft_saved');
     assert.equal(next.stats().submits,1);
+    assert.equal(files().length,0);
+    await legacyClient.update(connection.workerToken,taskId,{profileId:connection.profileId,lease:legacyTask.lease,
+      sequence:1,status:'completed',results:[{shopId:'1',productId:'manual:123456789',status:'success'}]});
+
+    const requestBatch=async(target,expectedVersion)=>{
+      const response=await fetch(base+'/tasks/batch',{method:'POST',headers:{Authorization:'Bearer '+connection.ai,
+        'Content-Type':'application/json'},body:JSON.stringify({requestId:randomUUID(),saleType:1,
+        closure:{batchId:randomUUID(),libraryBase:'https://example.test'},
+        targets:[{shopId:target.shop.id,freightId:target.freightId,groupId:target.groupId,products:[
+          {productId:target.productIds[0],productVersion:expectedVersion,attemptId:randomUUID()}]}]})});
+      assert.equal(response.status,202);
+      const {tasks:[expected]}=await response.json();
+      const data=await new RemoteClient(base,{allowLoopbackHttp:true}).claim(connection.workerToken,connection.profileId,
+        {parallel:true,closureVersion:1});
+      assert.equal(data.task.taskId,expected.taskId);
+      return data.task;
+    };
+    const version='a'.repeat(64),changed='b'.repeat(64);
+    const closed=fixture({accountRoot:root,accountKey:account,snapshotVersion:version,productId:'manual:234567890'});
+    for(const [index,expected] of [[0,version],[1,changed]]){
+      const target=closed.prepared.plan[index],productId=target.productIds[0],task=await requestBatch(target,expected);
+      const prepared={...closed.prepared,remoteTaskId:task.taskId,receiptScope:scope('remote'),saleType:1,
+        plan:[{...target,expectedVersions:{[productId]:expected}}],results:[closed.prepared.results[index]]};
+      const result=await closed.runner.run(prepared);
+      assert.equal(result.tasks[0].status,index?'failed':'success');
+      await new ReceiptDelivery({store,directoryFor,clientFactory}).tick();
+    }
+    assert.equal(closed.stats().submits,1);
+    const responseFeed=await fetch(base+'/closure/receipts?libraryBase=https%3A%2F%2Fexample.test',
+      {headers:{Authorization:'Bearer '+connection.reader}});
+    assert.equal(responseFeed.status,200);
+    const {items}=await responseFeed.json();
+    assert.deepEqual(items.map(row=>[row.jstShopId,row.outcome,row.submissionState,row.reasonCode]),
+      [['1','draft_saved','submitted',null],['2','failed','not_submitted','product_version_changed']]);
+    assert.ok(items.every(row=>row.productVersion===version));
     assert.equal(files().length,0);
   }finally{
     relay.kill();await exited;
@@ -540,6 +579,34 @@ test('预读之后商品版本变化会阻止后续提交',async()=>{
   const job=await f.runner.run(f.prepared);
   assert.deepEqual(job.tasks.map(x=>x.status),['success','failed']);
   assert.match(job.tasks[1].message,/商品资料持续变化/);assert.equal(f.stats().submits,1);
+});
+
+test('闭环在转换期间的商品改版、移组和删除都拦在第一次写入前',async()=>{
+  const version='a'.repeat(64),updated='b'.repeat(64);
+  const cases=[['version','product_version_changed',updated],['group','product_group_changed',version],
+    ['missing','product_not_found','']];
+  for(const [change,code,observed] of cases){
+    const f=fixture({snapshotVersion:version});
+    const [target]=f.prepared.plan,[shop]=f.prepared.results,[report]=shop.reports;
+    f.prepared.plan=[{...target,expectedVersions:{[report.id]:version}}];
+    f.prepared.results=[shop];
+    let converted=false;
+    const {engine,cloud:{edit,detail}}=f.runner;
+    f.runner.engine=async input=>{const payload=await engine(input);converted=true;return payload;};
+    f.runner.cloud.edit=async id=>({...await edit(id),version:converted&&change==='version'?updated:version});
+    f.runner.cloud.detail=async id=>{
+      if(converted&&change==='missing')throw Object.assign(new Error('商品库请求失败（404）'),{status:404});
+      const value=await detail(id);
+      if(converted&&change==='group')value.product.group_id='22345678-1234-1234-1234-123456789012';
+      return value;
+    };
+    const {tasks}=await f.runner.run(f.prepared);
+    assert.equal(converted,true);
+    assert.equal(tasks[0].status,'failed');
+    assert.equal(tasks[0].receiptProblemCode,code);
+    assert.equal(tasks[0].productVersion,observed);
+    assert.deepEqual(f.stats(),{writes:0,submits:0,updated:false});
+  }
 });
 
 test('商品改变后重新检查最新资料，通过且版本稳定时才继续',async()=>{

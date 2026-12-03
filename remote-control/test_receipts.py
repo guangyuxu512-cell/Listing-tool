@@ -2,10 +2,12 @@ import json
 import tempfile
 import threading
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
@@ -151,6 +153,38 @@ class ReceiptTests(unittest.TestCase):
         worker = again.relay.authenticate(own["workerToken"], "worker")
         result = again.ingest(worker, {"profileId": own["profileId"], "receipts": [remote]})
         self.assertEqual(result["items"][0]["status"], "duplicate")
+
+    def test_receipt_batch_reuses_task_assignments_and_checks_each_row(self):
+        worker, other = self.workers[:2]
+        product_ids = [f"manual:{23100000+index}" for index in range(1000)]
+        first = self.make_task(worker, ["11"], 1, product_ids)
+        second = self.make_task(worker, ["12"], 2, product_ids[-1:])
+        open_task = self.make_task(worker, ["13"], 0)
+        foreign = self.make_task(other, ["11"], 1, product_ids[-1:])
+        same = entry(task_id=first, product=product_ids[-1], sale=1)
+        other_shop = entry(shop="12", task_id=second, product=product_ids[-1], sale=2)
+        wrong_group = "22345678-1234-1234-1234-123456789012"
+        with patch.object(self.receipts, "_load_task_assignment", wraps=self.receipts._load_task_assignment) as load:
+            self.assertEqual(self.put(
+                same,
+                other_shop,
+                entry(task_id=first, product=product_ids[0], sale=1),
+                {**other_shop, "groupId": wrong_group},
+                entry(shop="12", task_id=first, product=product_ids[-1], sale=1),
+                entry(task_id=first, product="manual:99999999", sale=1),
+                entry(task_id=first, product=product_ids[-1], sale=2),
+                entry(task_id=foreign, product=product_ids[-1], sale=1),
+                entry(task_id=foreign, product=product_ids[0], sale=1),
+                entry(shop="13", task_id=open_task, product="manual:99999999"),
+                same,
+            ), ["saved", "saved", "saved", "denied", "denied", "denied", "denied", "denied", "denied", "saved", "duplicate"])
+            self.assertEqual(Counter(call.args[1:] for call in load.call_args_list),
+                             {(worker["workerId"], task): 1 for task in (first, second, open_task, foreign)})
+            load.reset_mock()
+            self.assertEqual(self.put(same), ["duplicate"])
+            self.assertEqual([call.args[1:] for call in load.call_args_list], [(worker["workerId"], first)])
+        with self.relay.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM listing_receipts").fetchone()[0], 4)
 
     def test_confirm_product_and_only_unambiguous_skus_preserve_all_stores_and_versions(self):
         skus = [{"librarySkuId": "local-" + code.lower(), "specIds": [code], "merchantCodeDigest": digest(code)}

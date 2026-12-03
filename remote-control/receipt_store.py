@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from threading import Lock
 
 from receipt_contract import HASH, REFERENCE, SHOP_ID, clean_receipt, library_base, matches, timestamp
 from receipt_reporting import create_outbox, enqueue_reporting, outcome
+from listing_closure import ListingClosure
 from relay_contract import ApiError, HEX_ID, PRODUCT_ID, clean_string, digest, encoded
 
 MAX_RECEIPT_BODY = 2 * 1024 * 1024
@@ -19,6 +21,7 @@ SCOPE_SQL = """EXISTS (SELECT 1 FROM json_each(?) AS scope
 class ReceiptStore:
     def __init__(self, relay, policy):
         self.relay, self.policy = relay, policy
+        self._receipt_writer = Lock()
         with relay.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS listing_receipts (
@@ -49,23 +52,37 @@ class ReceiptStore:
                 );
             """)
             create_outbox(db)
+        self.closure = ListingClosure(relay, policy)
+        relay.closure = self.closure
 
     def _require_scope(self, worker, base, shop):
         if not self.policy.allows(worker, base, shop):
             raise ApiError(403, "该窗口无权回传这个商品库或店铺")
 
-    def _remote_task(self, db, worker, row):
+    @staticmethod
+    def _load_task_assignment(db, worker, task_id):
+        task = db.execute("SELECT payload FROM tasks WHERE id=? AND worker_id=?",
+                          (task_id, worker)).fetchone()
+        if task is None:
+            return None
+        payload = json.loads(task["payload"])
+        routes = {(target["shopId"], target["groupId"]) for target in payload["targets"]}
+        candidates = {group: frozenset(products) for group, products in payload.get("candidates", {}).items()
+                      if products is not None}
+        return payload["saleType"], routes, candidates
+
+    def _remote_task(self, db, worker, row, assignments):
         if row["source"] != "remote":
             return None
-        task = db.execute("SELECT payload FROM tasks WHERE id=? AND worker_id=?",
-                          (row["listingTaskId"], worker)).fetchone()
+        key = (worker, row["listingTaskId"])
+        if key not in assignments:
+            assignments[key] = self._load_task_assignment(db, *key)
+        task = assignments[key]
         if task is None:
             raise ApiError(403, "远程任务不属于该窗口")
-        payload = json.loads(task["payload"])
-        allowed = any(target["shopId"] == row["jstShopId"] and target["groupId"] == row["groupId"]
-                      for target in payload["targets"])
-        explicit = payload.get("candidates", {}).get(row["groupId"])
-        if (not allowed or payload["saleType"] != row["saleType"] or
+        sale_type, routes, candidates = task
+        explicit = candidates.get(row["groupId"])
+        if ((row["jstShopId"], row["groupId"]) not in routes or sale_type != row["saleType"] or
             (explicit is not None and row["productId"] not in explicit)):
             raise ApiError(403, "上架回执与远程任务分配不一致")
         return row["listingTaskId"]
@@ -75,9 +92,11 @@ class ReceiptStore:
             not matches(HEX_ID, body["profileId"]) or not isinstance(body["receipts"], list) or
             not 1 <= len(body["receipts"]) <= 100):
             raise ApiError(400, "上架回执批次格式无效")
-        items = []
+        items, assignments = [], {}
         error_status = {400: "invalid", 403: "denied", 409: "conflict"}
-        with self.relay.connection() as db:
+        # SQLite allows one writer. Queue receipt batches here so each handler
+        # does not back off and compete separately for the same database lock.
+        with self._receipt_writer, self.relay.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self.relay._check_worker(db, worker, body["profileId"])
             for item in body["receipts"]:
@@ -88,8 +107,11 @@ class ReceiptStore:
                 try:
                     row = clean_receipt(item)
                     self._require_scope(worker["id"], row["libraryBase"], row["jstShopId"])
-                    remote_id = self._remote_task(db, worker["id"], row)
+                    remote_id = self._remote_task(db, worker["id"], row, assignments)
+                    attempt = self.closure.for_receipt(db, worker["id"], row)
                     status = self._save(db, worker["id"], remote_id, row)
+                    if status == "saved":
+                        self.closure.record(db, attempt, row, outcome(row, None))
                 except ApiError as error:
                     status = error_status.get(error.status, "invalid")
                 items.append({**ack, "status": status})
@@ -220,6 +242,8 @@ class ReceiptStore:
                        (encoded(binding), encoded(sku_links), shop, product, outcome(row, binding), receipt_id))
             if row["saleType"] == 0:
                 enqueue_reporting(db, row, binding)
+            attempt = self.closure.for_receipt(db, saved["worker_id"], row)
+            self.closure.record(db, attempt, row, outcome(row, binding), binding)
             return self._view(db, self._scoped_row(db, workers, receipt_id))
 
     @staticmethod

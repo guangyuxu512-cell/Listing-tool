@@ -13,6 +13,32 @@ export async function readCloudProduct({cloud,report,signal,now=Date.now}) {
   return {detail,snapshot,loadedAt:now()};
 }
 
+function assertProductVersion(expected,actual,record){
+  if(!expected||actual===expected)return;
+  record.productVersion=actual||'';
+  record.issueDetails=[];
+  throw Object.assign(new Error('商品资料已改变，请按当前版本重新派发'),{code:'product_version_changed'});
+}
+
+// Media and shop preparation can outlive the checked snapshot. For an exact
+// dispatch, confirm the current version and group again before the first write.
+export async function confirmListingSource({cloud,target,record,signal}){
+  const id=record.productId,expected=target.expectedVersions?.[id];
+  if(!expected)return;
+  let snapshot,detail;
+  try{
+    [snapshot,detail]=await Promise.all([cloud.edit(id,{signal}),cloud.detail(id,{signal})]);
+  }catch(error){
+    if(error?.status!==404)throw error;
+    record.productVersion='';
+    throw Object.assign(new Error('商品已找不到，请核对商品库'),{code:'product_not_found'});
+  }
+  assertProductVersion(expected,snapshot?.version,record);
+  if(detail?.product?.product_id!==id)throw Object.assign(new Error('商品资料与任务商品不一致'),{code:'product_not_found'});
+  if(detail.product.group_id!==target.groupId)
+    throw Object.assign(new Error('商品已离开派单时的分组'),{code:'product_group_changed'});
+}
+
 export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Date.now,signal,onCheck,
   target,report,record,prefetch}) {
   const read=current=>readCloudProduct({cloud,report:current,signal,now});
@@ -23,6 +49,8 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   } else data=await read(report);
   if(!data)data=await read(report);
   let {detail,snapshot}=data;
+  const expectedVersion=target.expectedVersions?.[report.id];
+  assertProductVersion(expectedVersion,snapshot.version,record);
   if(!report.version || snapshot.version!==report.version){
     const latest=await inspect({cloud,auth,shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
       productId:report.id,vendor:api,fetcher,expectedVersion:snapshot.version});
@@ -32,8 +60,10 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
     await onCheck({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,reports:[latest]});
     if(latest.issues?.length)throw new Error(latest.issues.join('；'));
     data=await read(latest);
+    assertProductVersion(expectedVersion,data.snapshot?.version,record);
     if(data.snapshot?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
     const confirm=await cloud.edit(report.id,{signal});
+    assertProductVersion(expectedVersion,confirm?.version,record);
     if(confirm?.version!==latest.version)throw new Error('商品资料持续变化，请重新检查');
     detail=data.detail;snapshot=confirm;report=latest;
   }
