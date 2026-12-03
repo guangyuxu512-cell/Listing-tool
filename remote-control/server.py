@@ -1,13 +1,15 @@
 """Independent relay for listing jobs; the entry point wires its components."""
 from __future__ import annotations
 import os
-from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 from relay_contract import (API, ADMIN, HEX_ID, GUID, REQUEST_ID, PRODUCT_ID, MAX_BODY,
     MAX_RESULT_BODY, LEASE_SECONDS, PAIR_SECONDS, PUBLIC_DIR, ApiError, token, digest,
     encoded, clean_string, redact, clean_progress, validate_job)
 from relay_store import Store
-from relay_http import make_handler
+from relay_http import RelayHTTPServer, make_handler
+from receipt_contract import ReceiptPolicy
+from receipt_store import ReceiptStore
+from receipt_reporting import ReportingClient, ReportingDelivery
 
 
 def main():
@@ -21,7 +23,20 @@ def main():
     database=os.environ.get('LISTING_DB','./data/listing.sqlite3')
     try:store=Store(database,token_key=token_key)
     except ValueError as error:raise SystemExit(str(error)) from None
-    server=ThreadingHTTPServer(('127.0.0.1',port),make_handler(store,admin_key,origin))
+    policy_file=os.environ.get('LISTING_RECEIPT_POLICY_FILE','')
+    reporting_base=os.environ.get('LISTING_REPORTING_BASE','')
+    reporting_token_file=os.environ.get('LISTING_REPORTING_TOKEN_FILE','')
+    try:
+        if bool(reporting_base)!=bool(reporting_token_file):
+            raise ValueError()
+        policy=ReceiptPolicy.read(policy_file)
+        reporting=ReportingClient.from_file(reporting_base,reporting_token_file) if reporting_base else None
+    except (ValueError,OSError):
+        raise SystemExit('上架回执授权或经营汇总配置无效') from None
+    receipts=ReceiptStore(store,policy)
+    server=RelayHTTPServer(('127.0.0.1',port),make_handler(store,admin_key,origin,receipts))
+    if reporting:
+        ReportingDelivery(store.connection,reporting).start()
     print(f'上架任务服务仅监听 127.0.0.1:{port}',flush=True)
     server.serve_forever()
 

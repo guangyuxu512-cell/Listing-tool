@@ -9,6 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {PublisherProcess} from '../src/publisher-process.js';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {createVendorPacer} from '../src/vendor-pacer.js';
+import {receiptsDirectory} from '../src/listing-receipts.js';
 
 const require=createRequire(import.meta.url),esbuild=require('esbuild');
 const preload=fileURLToPath(new URL('./fixtures/production-worker-cloud-mock.cjs',import.meta.url));
@@ -91,13 +92,15 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
 
 test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
   {timeout:180000,skip:process.platform!=='win32'},async t=>{
-  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'production-worker-shared-'));
-  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
-  const script=path.join(directory,'publisher-child.cjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'production-worker-shared-')),accountKey='a'.repeat(64);
+  const directory=path.join(root,'account-jobs',accountKey);
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const script=path.join(root,'publisher-child.cjs');
   esbuild.buildSync({entryPoints:['src/publisher-child.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
     external:['electron','bufferutil','utf-8-validate'],outfile:script,logLevel:'silent'});
   const productId='manual:12345678',shops=Array.from({length:50},(_,i)=>String(i+1));
-  const plan=shops.map(id=>({shop:{id,name:'店'+id},groupId:'group',freightId:String(Number(id)+700),productIds:[productId]}));
+  const groupId='12345678-1234-1234-1234-123456789012';
+  const plan=shops.map(id=>({shop:{id,name:'店'+id},groupId,freightId:String(Number(id)+700),productIds:[productId]}));
   const results=plan.map(target=>({shopId:target.shop.id,reports:[{id:productId,issues:[],pendingCheck:true}]}));
   const candidates=Array.from({length:1000},(_,i)=>({spu:'carrier-'+i,co:'88'}));
   const coordinator=new PublishingCoordinator(),saved=new Map(),progress=new Map(),submitted=[];
@@ -134,21 +137,32 @@ test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
     acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
     tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),
     vendorFetch:createVendorPacer({minGap:0}).wrap(vendor),onProgress:value=>{if(value.historyRead)historyReads++;}});
-  const priorOptions=process.env.NODE_OPTIONS,priorShared=process.env.JST_TEST_SHARED_CHECK;
+  const priorOptions=process.env.NODE_OPTIONS,priorShared=process.env.JST_TEST_SHARED_CHECK,priorGroup=process.env.JST_TEST_GROUP;
   process.env.NODE_OPTIONS=(priorOptions?priorOptions+' ':'')+'--require='+preload;
   process.env.JST_TEST_SHARED_CHECK='1';
+  process.env.JST_TEST_GROUP=groupId;
   let job;
   try{
     job=await runner.run({directory,engineDirectory:path.resolve('runtime'),useParentVendor:true,
-      auth:{accountKey:'a'.repeat(64),token:'test',gwfp:'test'},cloud:{base:'https://example.test',token:'test'},
-      prepared:{saleType:1,plan,results,streamChecks:true,carrierCandidates:candidates},
+      auth:{accountKey,token:'test',gwfp:'test'},cloud:{base:'https://example.test',token:'test'},
+      prepared:{saleType:1,plan,results,streamChecks:true,carrierCandidates:candidates,
+        receiptScope:{profileId:'b'.repeat(32),workerId:'c'.repeat(32),libraryBase:'https://example.test',
+          relayBase:'https://relay.test/listing-api/v1',source:'desktop'}},
       template:JSON.parse(fs.readFileSync('engine/shelves_target.json','utf8'))});
   }finally{
     if(priorOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=priorOptions;
     if(priorShared===undefined)delete process.env.JST_TEST_SHARED_CHECK;else process.env.JST_TEST_SHARED_CHECK=priorShared;
+    if(priorGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=priorGroup;
   }
   assert.equal(job.status,'finished');assert.equal(historyReads,1);assert.equal(submitted.length,50);
   assert.equal(new Set(submitted).size,50);
   assert.deepEqual(job.tasks.filter(row=>row.status!=='success').map(row=>({shop:row.shopId,message:row.message})),[]);
   for(const row of job.tasks)assert.equal(row.result.productId,'posted-'+row.shopId);
+  const outbox=receiptsDirectory(directory);
+  const receipts=fs.readdirSync(outbox).map(name=>JSON.parse(fs.readFileSync(path.join(outbox,name),'utf8')).data);
+  assert.equal(receipts.length,50);
+  assert.equal(new Set(receipts.map(row=>row.receiptId)).size,50);
+  assert.deepEqual(receipts.map(row=>row.jstShopId).sort(),shops.sort());
+  assert.ok(receipts.every(row=>row.executionId===job.id&&row.productId===productId&&row.groupId===groupId&&
+    row.productVersion==='a'.repeat(64)&&row.status==='vendor_success'&&row.skuCount===1));
 });

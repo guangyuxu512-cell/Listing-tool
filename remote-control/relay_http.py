@@ -3,13 +3,20 @@ from __future__ import annotations
 import hmac
 import json
 import re
-from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 from carrier_registry import CarrierRegistry
 from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded
+from receipt_store import MAX_RECEIPT_BODY
 
 
-def make_handler(store,admin_key,public_origin):
+class RelayHTTPServer(ThreadingHTTPServer):
+    # Paired windows can reconnect together. Keep their requests in the
+    # listener queue while request threads are being started.
+    request_queue_size = 64
+
+
+def make_handler(store,admin_key,public_origin,receipts=None):
     carriers=CarrierRegistry(store,ApiError)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*_):
@@ -47,7 +54,8 @@ def make_handler(store,admin_key,public_origin):
             except (UnicodeDecodeError,ValueError): raise ApiError(400,'JSON 格式无效') from None
 
         def dispatch(self):
-            path=urlsplit(self.path).path
+            url=urlsplit(self.path)
+            path=url.path
             if path in ('/listing/','/listing/app.js','/listing/style.css') and self.command=='GET':
                 self.admin()
                 name={'/listing/':'index.html','/listing/app.js':'app.js','/listing/style.css':'style.css'}[path]
@@ -85,6 +93,22 @@ def make_handler(store,admin_key,public_origin):
             if self.command=='POST' and path==API+'/worker/heartbeat':return 200,store.heartbeat(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/listing-history':return 200,store.listing_history(self.auth('worker'),self.body()),None
+            if self.command=='POST' and path==API+'/worker/receipts' and receipts is not None:
+                return 200,receipts.ingest(self.auth('worker'),self.body(MAX_RECEIPT_BODY)),None
+            if path.startswith(API+'/trace/') and receipts is not None:
+                if self.command=='GET' and path in (API+'/trace/receipts',API+'/trace/pending'):
+                    workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'read')
+                    try:params=parse_qs(url.query,keep_blank_values=True,max_num_fields=10)
+                    except ValueError:raise ApiError(400,'查询参数无效') from None
+                    return 200,receipts.query(workers,params,pending=path.endswith('/pending')),None
+                if self.command=='POST' and path==API+'/trace/shop-bindings':
+                    workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'bind')
+                    return 200,receipts.bind_shop(workers,self.body()),None
+                match=re.fullmatch(re.escape(API)+r'/trace/receipts/([a-f0-9]{64})/verify',path)
+                if self.command=='POST' and match:
+                    workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'bind')
+                    return 200,receipts.verify(workers,match.group(1),self.body(MAX_RECEIPT_BODY)),None
+                raise ApiError(404,'接口不存在')
             if self.command=='POST' and path==API+'/worker/carriers/claim':return 200,carriers.claim(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/carriers/touch':return 200,carriers.touch(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/carriers/writing':return 200,carriers.mark_writing(self.auth('worker'),self.body()),None

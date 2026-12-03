@@ -12,6 +12,7 @@ import {publishReports} from './listing-feedback.js';
 import {restoreResumePlan} from './resume-plan.js';
 import {stopReason as describeStop,manualStopReason} from './job-stop-reason.js';
 import {writeJournal} from './journal-store.js';
+import {assertReceiptLibrary,receiptScope} from './listing-receipts.js';
 
 // Coordinates independently leased AI jobs using the same account worker.
 export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getPreflightRunning,getAutoResumePending,getRemoteClosed,
@@ -64,7 +65,9 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const results=plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
         reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));
       const chosen={plan,results,streamChecks:true,saleType:input.saleType,accountKey:auth.accountKey,
-        profileId:vendor.profileId,pendingTasks:allPending,completedTasks:completed,pendingLocks:locks,remoteTaskId:taskId};
+        profileId:vendor.profileId,pendingTasks:allPending,completedTasks:completed,pendingLocks:locks,remoteTaskId:taskId,
+        receiptScope:receiptScope({state:latest,accountKey:auth.accountKey,libraryBase:cloud.base,
+          source:task.local===true?'desktop':'remote'})};
       jobDirectory=path.join(directory,'remote-jobs',taskId);
       if(fs.existsSync(path.join(jobDirectory,'publisher-job.json')))
         throw Object.assign(new Error('此任务已有上架记录，结果待确认'),{requiresReview:true});
@@ -117,6 +120,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
     if(!current||typeof current.add!=='function')return null;
     const {auth,cloud,vendor,transport,template,sharedCarrierLock}=context;
     let saved=JSON.parse(fs.readFileSync(path.join(folder,'publisher-job.json'),'utf8'));
+    assertReceiptLibrary(saved,cloud);
     const route=restoreResumePlan(saved,vendor.profileId);
     if(!route)return {status:'error',requiresReview:true,tasks:saved.tasks||[],error:'原任务记录无法恢复'};
     const release=await publishCoordinator.waitForShops(route.plan.map(target=>target.shop.id),signal,vendor.profileId);

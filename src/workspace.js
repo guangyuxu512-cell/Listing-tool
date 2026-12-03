@@ -23,6 +23,8 @@ import {createWorkspaceRemoteJobs} from './workspace-remote-jobs.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {checkReports,publishReports} from './listing-feedback.js';
 import {FeedbackDelivery} from './feedback-delivery.js';
+import {ReceiptDelivery} from './receipt-delivery.js';
+import {assertReceiptLibrary,receiptScope} from './listing-receipts.js';
 import {safeMessage} from './safe-message.js';
 import {CarrierPreparation} from './carrier-preparation.js';
 import {RemoteCarrierLock} from './remote-carrier-lock.js';
@@ -95,6 +97,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
   const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient});
+  const receiptDelivery=new ReceiptDelivery({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port)});
   const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure});
@@ -330,6 +333,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       await carrierPreparation.stop();cancelled();
       const auth=await vendorAuth({refresh:true}),cloud=await cloudClient(),{vendor}=await store.read();
       if(auth.accountKey!==job.accountKey||vendor.profileId!==state.vendor.profileId)throw new Error('原任务账号已变化');
+      assertReceiptLibrary(job,cloud);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:chosen.plan.map(target=>target.shop.id)});
       if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
@@ -704,7 +708,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try {
       await carrierPreparation.stop();
       const auth=await vendorAuth({refresh:true}),cloud=await cloudClient();
-      const {vendor}=await store.read();
+      const connectedState=await store.read(),{vendor}=connectedState;
       if(auth.accountKey!==prepared.accountKey || vendor.profileId!==prepared.profileId){prepared=null;throw new Error('聚水潭账号已切换，请刷新店铺后重新选择');}
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
@@ -725,6 +729,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         await carrierPreparation.ensureFirstPage(auth.accountKey,new VendorApi(auth,transport.fetcher),startController.signal):null;
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const chosen=prepared;prepared=null;
+      chosen.receiptScope=receiptScope({state:connectedState,accountKey:auth.accountKey,libraryBase:cloud.base,
+        source:chosen.remoteTaskId&&!chosen.localTaskId?'remote':'desktop'});
       if(carrierPreparationEnabled){chosen.carrierCandidates=carrierCandidates;chosen.requirePreparedCarriers=true;}
       launchPrepared({chosen,sender:event.sender,auth,cloud,vendor,transport,release,template,sharedCarrierLock,directory});
       transport=null;release=null;
@@ -803,9 +809,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
+      receiptDelivery.start();
       void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender);});
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
-      remoteAgent.stopAllByUi();remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
+      receiptDelivery.close();remoteAgent.stopAllByUi();remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
 }

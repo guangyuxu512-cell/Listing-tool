@@ -28,6 +28,7 @@ export class RemoteClient {
   heartbeat(token,body){return this.request('/worker/heartbeat',{token,body});}
   claim(token,profileId,options={}){return this.request('/worker/claim',{token,body:{profileId,...options}});}
   listingHistory(token,body){return this.request('/worker/listing-history',{token,body});}
+  listingReceipts(token,body){return this.request('/worker/receipts',{token,body});}
   claimCarrier(token,body){return this.request('/worker/carriers/claim',{token,body});}
   touchCarrier(token,body){return this.request('/worker/carriers/touch',{token,body});}
   markCarrierWriting(token,body){return this.request('/worker/carriers/writing',{token,body});}

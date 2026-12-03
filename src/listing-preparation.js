@@ -11,6 +11,7 @@ import {productSkuPlan} from './sku-rule-client.js';
 import {platformRuleIssues,applyPlatformSkuPictureRule} from './platform-rules.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 import {fillMissingSkuCodes} from './sku-codes.js';
+import {captureSkuInputs} from './listing-receipts.js';
 
 const clone=value=>JSON.parse(JSON.stringify(value));
 const text=value=>String(value??'').trim();
@@ -101,5 +102,5 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   applySizeTemplate(payload,sizeTemplate);
   validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
     saleType,threeFourImages,afterSale:afterSale.value,sizeTemplate});
-  return {sourceBase,payload,category,brand};
+  return {sourceBase,payload,category,brand,receiptSku:captureSkuInputs(skuCodeSnapshot,snapshot,payload)};
 }
