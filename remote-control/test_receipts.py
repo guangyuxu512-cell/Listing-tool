@@ -4,7 +4,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,7 +14,7 @@ from receipt_contract import ReceiptPolicy
 from receipt_reporting import ReportingClient, ReportingDelivery
 from receipt_store import ReceiptStore
 from relay_contract import API, digest, token
-from relay_http import make_handler
+from relay_http import RelayHTTPServer, make_handler
 from relay_store import Store
 
 LIBRARY = "https://library.example"
@@ -60,7 +60,9 @@ class ReceiptTests(unittest.TestCase):
         self.port = self.start_server(make_handler(self.relay, "a" * 32, "https://relay.example", self.receipts))
 
     def start_server(self, handler):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server = RelayHTTPServer(("127.0.0.1", 0), handler)
+        # server_close must wait for request handlers to release SQLite first.
+        server.daemon_threads = False
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -73,7 +75,7 @@ class ReceiptTests(unittest.TestCase):
         return {**created, **paired}
 
     def http(self, method, path, credential="", body=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=15)
         headers = {"Authorization": "Bearer " + credential}
         if body is not None:
             headers["Content-Type"] = "application/json"

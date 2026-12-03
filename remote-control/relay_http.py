@@ -3,11 +3,17 @@ from __future__ import annotations
 import hmac
 import json
 import re
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from carrier_registry import CarrierRegistry
 from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded
 from receipt_store import MAX_RECEIPT_BODY
+
+
+class RelayHTTPServer(ThreadingHTTPServer):
+    # Paired windows can reconnect together. Keep their requests in the
+    # listener queue while request threads are being started.
+    request_queue_size = 64
 
 
 def make_handler(store,admin_key,public_origin,receipts=None):

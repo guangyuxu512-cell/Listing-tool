@@ -1,13 +1,12 @@
 """Independent relay for listing jobs; the entry point wires its components."""
 from __future__ import annotations
 import os
-from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 from relay_contract import (API, ADMIN, HEX_ID, GUID, REQUEST_ID, PRODUCT_ID, MAX_BODY,
     MAX_RESULT_BODY, LEASE_SECONDS, PAIR_SECONDS, PUBLIC_DIR, ApiError, token, digest,
     encoded, clean_string, redact, clean_progress, validate_job)
 from relay_store import Store
-from relay_http import make_handler
+from relay_http import RelayHTTPServer, make_handler
 from receipt_contract import ReceiptPolicy
 from receipt_store import ReceiptStore
 from receipt_reporting import ReportingClient, ReportingDelivery
@@ -35,7 +34,7 @@ def main():
     except (ValueError,OSError):
         raise SystemExit('上架回执授权或经营汇总配置无效') from None
     receipts=ReceiptStore(store,policy)
-    server=ThreadingHTTPServer(('127.0.0.1',port),make_handler(store,admin_key,origin,receipts))
+    server=RelayHTTPServer(('127.0.0.1',port),make_handler(store,admin_key,origin,receipts))
     if reporting:
         ReportingDelivery(store.connection,reporting).start()
     print(f'上架任务服务仅监听 127.0.0.1:{port}',flush=True)
