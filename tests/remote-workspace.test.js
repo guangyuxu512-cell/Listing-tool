@@ -178,10 +178,13 @@ function fakePlatform(originalFetch,calls){
     }
   };
 }
-function buildPayload(input){return {coId:input.carrier.co,categoryData:['11'],saleType:input.saleType,product:{id:'321'},
+function buildPayload(input){
+  const images=kind=>input.detail.images.filter(item=>item.image_type===kind).map(item=>item.source_url).join('|');
+  return {coId:input.carrier.co,categoryData:['11'],saleType:input.saleType,product:{id:'321',pic:images('main'),description:images('detail')},
   shopShelvesParams:[{shopId:input.store.shopId,costTemplateId:input.freight.id,itemParam:[{itemSpuId:input.carrier.spu}]}],
   shopReleaseInfo:{shopId:input.store.shopId,itemSpuId:input.carrier.spu},
-  upsertDouYinData:{id:'321',saleType:input.saleType,newProductFormat:{},shopShelvesFreights:[{shopId:input.store.shopId,data:{id:input.freight.id}}],
+  upsertDouYinData:{id:'321',saleType:input.saleType,itemMainImage:images('main'),newProductFormat:{},
+    shopShelvesFreights:[{shopId:input.store.shopId,data:{id:input.freight.id}}],
     skuInfo:{goodsSku:[{name:1001,label:'规格',value:[{value:1012,label:'一件',pic:null}]}],
       goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true},
         skus:[{kid:1001,k:'规格',vid:1012,v:'一件'}]}]}}};}
@@ -388,9 +391,11 @@ test('AI 任务通过真实工作区流程执行，并将模拟平台结果回�
   }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });
 
-test('闭环通过实际工作区领取，版本变化及未授权店铺各自回传，已选店继续', {timeout:45000},async()=>{
+for(const packaged of [false,true])test(packaged?'真实工作区按店使用已准备资料包，从首图到方图和 3:4 保持顺序':
+  '闭环通过实际工作区领取，版本变化及未授权店铺各自回传，已选店继续', {timeout:95000},async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-closure-workspace-'));
-  const child=spawn('python',['-B','tests/fixtures/receipt-relay.py',path.join(dir,'relay.sqlite3'),'101','102','103'],
+  const shopIds=packaged?['101','102','103','104','105','106']:['101','102','103'];
+  const child=spawn('python',['-B','tests/fixtures/receipt-relay.py',path.join(dir,'relay.sqlite3'),...shopIds],
     {windowsHide:true,stdio:['ignore','pipe','inherit']});
   const exited=once(child,'exit'),bit=await bitService();
   const originalFetch=globalThis.fetch,calls=[];let workspace;
@@ -406,8 +411,13 @@ test('闭环通过实际工作区领取，版本变化及未授权店铺各自�
     const base='http://127.0.0.1:'+connection.port+'/listing-api/v1',libraryBase='https://example.test';
     const savedRelay='https://relay.test/listing-api/v1';
     const bundle=path.join(dir,'workspace.cjs'),template=path.join(dir,'template.json');
-    dependencies('esbuild').buildSync({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
-      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle});
+    await dependencies('esbuild').build({entryPoints:['src/workspace.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+      nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],outfile:bundle,
+      plugins:packaged?[{name:'isolated-media-dns',setup(build){
+        build.onResolve({filter:/^node:dns\/promises$/},()=>({path:'lookup',namespace:'isolated-media'}));
+        build.onLoad({filter:/./,namespace:'isolated-media'},()=>({contents:
+          "export async function lookup(){return [{address:'93.184.216.34',family:4}];}"}));
+      }}]:[]});
     fs.writeFileSync(template,JSON.stringify({coId:'456',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}));
     const {createWorkspace}=require(bundle),jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:libraryBase,secret:'enc:cloud-token'},
@@ -417,12 +427,40 @@ test('闭环通过实际工作区领取，版本变化及未授权店铺各自�
       encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),async read(){return structuredClone(this.data);},
       async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
-    const mock=fakePlatform(originalFetch,calls),stores=['101','102'].map(shopId=>({shopId,shopName:'店'+shopId,
+    const mock=fakePlatform(originalFetch,calls),stores=(packaged?shopIds:['101','102']).map(shopId=>({shopId,shopName:'店'+shopId,
       shopType:'TouTiaoFXG',enabled:true,supplierId:'88',sessionStatus:2}));
+    const main=['https://images.sursung.com/0.jpg','https://images.sursung.com/1.jpg'];
+    const detailImage='https://images.sursung.com/detail.jpg',skuImage='https://images.sursung.com/sku.jpg';
+    const converted=url=>url.startsWith('https://images.sursung.com/')?url:'https://images.sursung.com/copy/'+encodeURIComponent(url);
+    const submissions=[],forecasts=new Map(),mediaReads=[],batchId=randomUUID(),aiHeaders={Authorization:'Bearer '+connection.ai};
     globalThis.fetch=async(address,options)=>{
       const url=new URL(typeof address==='string'?address:address.url);
       if(url.origin==='https://relay.test')return originalFetch(new URL(url.pathname+url.search,base),options);
       if(url.origin==='https://gyl.scm121.com'&&/\/(queryUserAuthShops|selectStoresInfo)$/.test(url.pathname))return success(stores);
+      if(packaged&&url.origin===libraryBase&&url.pathname==='/api/v1/products/'+encodeURIComponent(product)){
+        const detail=await (await mock(address,options)).json();
+        detail.images.splice(2,1,{image_type:'detail',sort_order:0,source_url:detailImage},
+          {image_type:'sku',sort_order:0,source_url:skuImage});
+        return dataResponse(detail);
+      }
+      if(packaged&&url.origin==='https://gyl.scm121.com'){
+        if(url.pathname.endsWith('/queryProductUpdateRule'))return success({...openSkuRule('规格'),mainImageThreeFourRule:{required:true}});
+        if(url.pathname.endsWith('/imageToOss')){
+          const uploaded=await Promise.all(JSON.parse(options.body).imageList.map(async sourceImage=>{
+            const source=new URL(sourceImage),status=source.hostname==='relay.test'?
+              (await originalFetch(new URL(source.pathname,base))).status:200;
+            mediaReads.push({sourceImage,status});
+            return status===200?{sourceImage,ossImage:converted(sourceImage)}:null;
+          }));
+          return success(uploaded.filter(Boolean).reverse());
+        }
+        if(url.pathname.endsWith('/imageResize'))return success(JSON.parse(options.body).reverse()
+          .map(item=>({oldUrl:item.url,newUrl:item.url+'?style='+encodeURIComponent(item.styleType)})));
+        if(url.pathname.endsWith('/categoryForecastDyWithNameAndMainImageV2')){
+          const {shopId,spuList}=JSON.parse(options.body);forecasts.set(shopId,spuList[0].firstMainImage);
+        }
+        if(url.pathname.endsWith('/singleShelvesDouDian'))submissions.push(JSON.parse(options.body));
+      }
       return mock(address,options);
     };
     workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
@@ -430,25 +468,66 @@ test('闭环通过实际工作区领取，版本变化及未授权店铺各自�
       vendorPacerFactory:()=>createVendorPacer({minGap:0}),
       remoteAgentOptions:{isReady:async()=>true,clientFactory:()=>new RemoteClient(base,{allowLoopbackHttp:true}),
         normalizeBase:address=>normalizeRemoteBase(address,{allowLoopbackHttp:true}),intervalMs:70,catalogMs:Number.MAX_SAFE_INTEGER}});
+    let packages;
+    if(packaged){
+      const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0JcAAAAASUVORK5CYII=','base64');
+      const upload=async body=>{
+        const response=await originalFetch(base+'/assets',{method:'POST',headers:{...aiHeaders,'Content-Type':'image/png','X-Library-Base':libraryBase},body});
+        assert.equal(response.status,201);
+        return response.json();
+      };
+      const live=await upload(png),expired=await upload(Buffer.concat([png,Buffer.from([1])]));
+      const orders=[[...main,live.url],[live.url,main[1],main[0]],[main[1],'https://generated.example/new.png',main[0]],
+        [expired.url,...main],[live.url,...main],[live.url,...main]];
+      const response=await originalFetch(base+'/packages',{method:'POST',headers:{...aiHeaders,'Content-Type':'application/json'},
+        body:JSON.stringify({batchId,libraryBase,packages:shopIds.map((shopId,index)=>({shopId,groupId:group,productId:product,
+          productVersion:(index===5?'b':'a').repeat(64),sourcePlatform:'jushuitan',sourceProductId:index===4?'wrong':'资料一',
+          mainImageUrls:orders[index]}))})});
+      assert.equal(response.status,200);
+      ({packages}=await response.json());
+      assert.match(expired.assetId,/^[a-f0-9]{32}\.png$/);
+      fs.unlinkSync(path.join(dir,'relay.assets',expired.assetId));
+    }
     workspace.startRemote({isDestroyed:()=>false,send:()=>{}});
     const response=await originalFetch(base+'/tasks/batch',{method:'POST',headers:{Authorization:'Bearer '+connection.ai,
       'Content-Type':'application/json'},body:JSON.stringify({requestId:randomUUID(),saleType:1,
-      closure:{batchId:randomUUID(),libraryBase},targets:['101','102','103'].map((shopId,index)=>({shopId,groupId:group,
-        freightId:'77',products:[{productId:product,attemptId:randomUUID(),productVersion:(index===1?'b':'a').repeat(64)}]}))})});
+      closure:{batchId,libraryBase},targets:shopIds.map((shopId,index)=>({shopId,groupId:group,
+        freightId:'77',products:[{attemptId:randomUUID(),...(packaged?{packageId:packages[index].packageId}:
+          {productId:product,productVersion:(index===1?'b':'a').repeat(64)})}]}))})});
     assert.equal(response.status,202);
-    const end=Date.now()+38000;let rows=[];
+    const end=Date.now()+(packaged?80000:38000);let rows=[];
     while(Date.now()<end){
       const feed=await originalFetch(base+'/closure/receipts?libraryBase=https%3A%2F%2Fexample.test',
         {headers:{Authorization:'Bearer '+connection.reader}});
       assert.equal(feed.status,200);
       const {items}=await feed.json();
       rows=[...new Map(items.map(row=>[row.jstShopId,row])).values()].sort((a,b)=>a.jstShopId.localeCompare(b.jstShopId));
-      if(rows.length===3&&rows.every(row=>row.outcome!=='pending'))break;
+      if(rows.length===shopIds.length&&rows.every(row=>row.outcome!=='pending'))break;
       await delay(200);
     }
-    assert.deepEqual(rows.map(row=>[row.jstShopId,row.outcome,row.reasonCode]),
-      [['101','draft_saved',null],['102','failed','product_version_changed'],['103','not_submitted','preparation_not_started']]);
-    assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
+    if(packaged){
+      assert.deepEqual(rows.map(row=>[row.jstShopId,row.outcome,row.reasonCode]),
+        [['101','draft_saved',null],['102','draft_saved',null],['103','draft_saved',null],['104','failed','main_image_unavailable'],
+          ['105','failed','package_source_changed'],['106','failed','product_version_changed']]);
+      assert.ok(rows.every(row=>row.productId===product));
+      assert.ok(mediaReads.some(read=>read.status===404));
+      assert.equal(submissions.length,3);
+      for(const payload of submissions){
+        const packet=packages.find(item=>item.shopId===payload.shopReleaseInfo.shopId);
+        const actual=payload.product.pic.split('|'),expected=packet.mainImageUrls.map(converted);
+        assert.deepEqual(actual.map(image=>image.split('?')[0]),expected);
+        assert.deepEqual(payload.mainImageThreeFour.map(image=>image.split('?')[0]),expected);
+        assert.ok(payload.mainImageThreeFour.every(url=>url.includes('w_1200%2Ch_1600')));
+        assert.equal(forecasts.get(packet.shopId),actual[0]);
+        assert.equal(payload.product.description,detailImage);
+        assert.equal(payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].itemNo,'货号一');
+        assert.equal(payload.upsertDouYinData.skuInfo.goodsSkuDetail[0].price,10);
+      }
+    }else{
+      assert.deepEqual(rows.map(row=>[row.jstShopId,row.outcome,row.reasonCode]),
+        [['101','draft_saved',null],['102','failed','product_version_changed'],['103','not_submitted','preparation_not_started']]);
+      assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
+    }
     assert.ok(!calls.some(call=>call.path==='/api/v1/products'));
   }finally{
     workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();await exited;

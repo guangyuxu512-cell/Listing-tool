@@ -1,7 +1,8 @@
 import {categoryProperties,listFreight} from './shops.js';
 import {safeId} from './identifiers.js';
 import {prepareProductMedia} from './product-media.js';
-import {clearWhiteGroundImage,applyThreeFourImages,selectMainImages} from './product-images.js';
+import {clearWhiteGroundImage,applyThreeFourImages,mainImageError,selectMainImages} from './product-images.js';
+import {checkPackageImageHosts} from './package-image-links.js';
 import {applySizeTemplate,resolveSizeTemplate} from './size-template.js';
 import {shelvesConfig,resolveAfterSale,applyAfterSale} from './listing-settings.js';
 import {validatePayload} from './listing-payload.js';
@@ -73,9 +74,11 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   if(ruleIssues.length)throw Object.assign(new Error(ruleIssues.map(issue=>issue.message).join('；')),{issueDetails:ruleIssues});
   detail=attrs.detail;
   snapshot=skuPlan.snapshot;
+  const mainImageUrls=target.listingPackages?.[report.id]?.mainImageUrls;
+  if(mainImageUrls)await checkPackageImageHosts(mainImageUrls,metadataCache);
   let threeFourImages;
   ({detail,snapshot,threeFourImages}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal,
-    requireThreeFour:rule?.mainImageThreeFourRule?.required===true}));
+    requireThreeFour:rule?.mainImageThreeFourRule?.required===true,mainImageUrls}));
   if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
   const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
     .sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
@@ -87,6 +90,11 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   ]);
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
     forecast,supplierSkus,requiresSupplier,saleType}));
+  if(mainImageUrls){
+    const square=selectMainImages(detail.images),ordered=square.map(image=>image.source_url).join('|');
+    if(square.length!==mainImageUrls.length||payload.product?.pic!==ordered||payload.upsertDouYinData?.itemMainImage!==ordered)
+      throw mainImageError('main_image_order_mismatch','转换后的主图数量或顺序与资料包不一致');
+  }
   applyThreeFourImages(payload,threeFourImages);
   applyAfterSale(payload,afterSale.value);
   applySkuRuleExtras(payload,skuPlan);

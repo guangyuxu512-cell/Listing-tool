@@ -49,6 +49,8 @@ export class ListingInspector {
   }
   async check(target,productId,{past,notify=true}={}){
     try{
+      if(target.listingPackages?.[productId])
+        return await this.checkFresh(target,productId,{past:past||await this.past(target,productId),notify:false});
       const report=await this.checkShared(target,productId,{past,notify});
       // A cached failure must not hide a product that was repaired while it
       // waited in the batch. Successful results are rechecked before use.
@@ -169,14 +171,17 @@ export class ListingInspector {
     if(this.cancelled())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
     let report;
     try{
+      const listingPackage=target.listingPackages?.[productId];
       report=await this.inspect({cloud:this.cachedCloud,auth:this.auth,shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
         productId,categoryCache:this.categoryCache,propertyCache:this.propertyCache,ruleCache:this.ruleCache,
-        sizeTemplateCache:this.sizeTemplateCache,vendor:this.vendor,sourceCache:this.sourceCache,fetcher:this.fetcher});
+        sizeTemplateCache:this.sizeTemplateCache,vendor:this.vendor,sourceCache:this.sourceCache,fetcher:this.fetcher,
+        ...(listingPackage?{listingPackage}:{})});
       if(String(report?.id||'')!==String(productId))throw new Error('商品检查结果与任务商品不一致');
     }catch(error){
       if(isVendorFatal(error)||error?.code==='STOPPED')throw error;
       report=await failedCheckReport({productId,groupId:target.groupId,message:this.formatError(error),
         detailCache:this.detailCache,editCache:this.editCache});
+      if(error?.code==='package_source_changed')report.issueDetails[0].code=error.code;
     }
     const leaf=report.category?.at(-1)?.id;
     if(applyHistory)applyPlatformHistory(report,past.rows,{shopId:target.shop.id,groupId:target.groupId,

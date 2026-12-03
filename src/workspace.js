@@ -321,7 +321,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       job=JSON.parse(fs.readFileSync(file,'utf8'));
       if(job.accountKey!==savedAuth.accountKey||!['running','waiting','stopped'].includes(job.status) ||
         job.stopReason?.kind==='manual'||!job.tasks?.some(task=>task.status==='queued'))return;
-      if(!job.autoResume||job.resumePlan?.version!==1||job.resumePlan?.profileId!==state.vendor.profileId)return;
+      if(!job.autoResume||![1,2].includes(job.resumePlan?.version)||job.resumePlan?.profileId!==state.vendor.profileId)return;
       eligible=true;autoResumePending=true;
       if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
       resumeContext={file,accountKey:savedAuth.accountKey,profileId:state.vendor.profileId};

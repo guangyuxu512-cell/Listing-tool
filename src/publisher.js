@@ -77,7 +77,7 @@ export class PublisherRunner {
     if(!stillWaiting&&waiting.length)this.pendingLocks.keys=this.pendingLocks.keys.filter(value=>value!==key);
   }
   async inspectChangedProduct(args){
-    if(!this.sharedChecks)return this.inspect(args);
+    if(!this.sharedChecks||args.listingPackage)return this.inspect(args);
     const key=JSON.stringify(['version',String(args.groupId),String(args.productId),String(args.expectedVersion||'')]);
     return this.sharedChecks.run(key,args.shopId,()=>this.inspect(args));
   }

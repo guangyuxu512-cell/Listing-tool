@@ -20,6 +20,7 @@ class Store:
     def __init__(self, filename, *, token_key, now=time.time):
         self.filename, self.now = str(filename), now
         self.closure = None
+        self.packages = None
         try:self.vault=Fernet(token_key.encode('ascii') if isinstance(token_key,str) else token_key)
         except (ValueError,TypeError,UnicodeError):raise ValueError('令牌加密密钥无效') from None
         Path(self.filename).parent.mkdir(parents=True, exist_ok=True)
@@ -195,8 +196,14 @@ class Store:
     def submit_batch(self,worker,body):
         closure=self.closure
         closed_loop = closure is not None and isinstance(body,dict) and 'closure' in body
-        validator = closure.validate_batch if closed_loop else validate_job
-        request_id,payload=validator(body); fingerprint=digest(encoded(payload)); now=int(self.now())
+        if closed_loop and self.packages is not None:
+            with self.connection() as db:
+                request_id,payload=closure.validate_batch(body,
+                    package_for=lambda *scope:self.packages.for_dispatch(db,worker['id'],*scope))
+        else:
+            validator=closure.validate_batch if closed_loop else validate_job
+            request_id,payload=validator(body)
+        fingerprint=digest(encoded(payload)); now=int(self.now())
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE');self._expire(db,now)
             if db.execute('SELECT 1 FROM tasks WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone():
@@ -216,6 +223,8 @@ class Store:
                 if closed_loop:
                     child['closure']=payload['closure']
                     child['candidates']={group:[item['productId'] for item in target['products']]}
+                    if any('packageId' in item for item in target['products']):
+                        child['listingPackageVersion']=1
                 serial=encoded(child);child_request='batch.'+digest(request_id+'\0'+target['shopId']);task_id=uuid.uuid4().hex
                 if db.execute('SELECT 1 FROM tasks WHERE worker_id=? AND request_id=?',(worker['id'],child_request)).fetchone():
                     raise ApiError(409,'批量任务编号已存在')
@@ -286,11 +295,14 @@ class Store:
         return {'ok':True}
 
     def claim(self,worker,body):
-        if not isinstance(body,dict) or set(body)-{'profileId','parallel','busyShops','closureVersion'} or 'profileId' not in body:
+        if not isinstance(body,dict) or set(body)-{'profileId','parallel','busyShops','closureVersion','listingPackageVersion'} or 'profileId' not in body:
             raise ApiError(400,'领取信息无效')
         closure_version=body.get('closureVersion',0)
         if type(closure_version) is not int or closure_version not in (0,1):
             raise ApiError(400,'闭环接收版本无效')
+        package_version=body.get('listingPackageVersion',0)
+        if type(package_version) is not int or package_version not in (0,1) or package_version>closure_version:
+            raise ApiError(400,'资料包接收版本无效')
         parallel=body.get('parallel',False)
         busy_shops=body.get('busyShops',[])
         if type(parallel) is not bool or not isinstance(busy_shops,list) or len(busy_shops)>100 or \
@@ -311,8 +323,9 @@ class Store:
                 for active in db.execute("SELECT payload FROM tasks WHERE worker_id<>? AND (status='running' OR hold=1)",(worker['id'],)):
                     global_occupied.update(str(target['shopId']) for target in json.loads(active['payload'])['targets'])
                 queued=db.execute("""SELECT * FROM tasks WHERE worker_id=? AND status='queued'
-                                     AND (?=1 OR json_type(payload,'$.closure') IS NULL) ORDER BY created_at,rowid""",
-                                  (worker['id'],closure_version))
+                                     AND (?=1 OR json_type(payload,'$.closure') IS NULL)
+                                     AND (?=1 OR json_type(payload,'$.listingPackageVersion') IS NULL) ORDER BY created_at,rowid""",
+                                  (worker['id'],closure_version,package_version if self.packages is not None else 0))
                 row=None
                 for candidate in queued:
                     shops={str(target['shopId']) for target in json.loads(candidate['payload'])['targets']}
@@ -326,9 +339,17 @@ class Store:
                                   AND json_type(payload,'$.closure') IS NULL ORDER BY created_at,rowid LIMIT 1""",
                                (worker['id'],)).fetchone()
             if not row: return {'task':None}
+            payload=json.loads(row['payload'])
+            if payload.get('listingPackageVersion')==1:
+                try:self.packages.hydrate(db,worker['id'],payload)
+                except ApiError as error:
+                    db.execute("UPDATE tasks SET status='attention',message=?,updated_at=? WHERE id=?",
+                               (error.message,now,row['id']))
+                    self.closure.finish_without_receipt(db,row['id'],now,not_submitted='package_unavailable')
+                    return {'task':None}
             db.execute("UPDATE tasks SET status='running',lease_hash=?,lease_until=?,updated_at=? WHERE id=?",
                        (digest(lease),now+LEASE_SECONDS,now,row['id']))
-            return {'task':{'taskId':row['id'],'payload':json.loads(row['payload']),'lease':lease,'sequence':0}}
+            return {'task':{'taskId':row['id'],'payload':payload,'lease':lease,'sequence':0}}
 
     _results = staticmethod(clean_results)
 

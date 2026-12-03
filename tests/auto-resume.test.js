@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {ParallelStoreRunner} from '../src/parallel-store-runner.js';
-import {restoreResumePlan,queuedRound,validateResumeRoute} from '../src/resume-plan.js';
+import {snapshotResumePlan,restoreResumePlan,queuedRound,validateResumeRoute} from '../src/resume-plan.js';
 import {stopReason,nextQuotaReset} from '../src/job-stop-reason.js';
 import {resumableWindows,startupWindows} from '../src/resume-windows.js';
 import {identity} from '../src/live-fetch.js';
@@ -127,6 +127,35 @@ test('进程重启后沿用原任务 ID 和全部历史，只运行原任务中�
   assert.equal(result.id,job.id);assert.deepEqual(ran,['item-2a']);
   assert.deepEqual(result.tasks.map(row=>row.status),['success','uncertain','success','failed']);
   assert.equal(result.tasks[0].result.productId,'existing');assert.equal(result.tasks[3].message,'规格不符');
+});
+
+test('资料包任务重启时只恢复原店的包编号、商品版本和图片顺序',async t=>{
+  const directory=dir(t),ran=[],prepared=makePlan(),productId='manual:23300000',productVersion='c'.repeat(64);
+  const images=['https://example.test/1.jpg','https://example.test/2.jpg','https://example.test/3.jpg'];
+  prepared.closure={libraryBase:'https://example.test',batchId:'12345678-1234-4123-8123-123456789012'};
+  prepared.plan=prepared.plan.map((target,index)=>({...target,productIds:[productId],expectedVersions:{[productId]:productVersion},
+    listingPackages:{[productId]:{...prepared.closure,schemaVersion:1,packageId:(index?'b':'a').repeat(64),
+      shopId:target.shop.id,groupId:target.groupId,productId,productVersion,sourcePlatform:'jushuitan',sourceProductId:'资料一',
+      mainImageUrls:index?[...images].reverse():images}}}));
+  const file=path.join(directory,'publisher-job.json');
+  fs.writeFileSync(file,JSON.stringify({id:'11111111-1111-4111-8111-111111111111',accountKey:'account',status:'stopped',
+    autoResume:true,saleType:2,resumePlan:snapshotResumePlan(prepared),tasks:prepared.plan.map((target,index)=>({
+      shopId:target.shop.id,groupId:target.groupId,productId,status:index?'queued':'success'}))}));
+  const job=JSON.parse(fs.readFileSync(file,'utf8')),restored=restoreResumePlan(job,prepared.profileId);
+  assert.equal(job.resumePlan.version,2);
+  const changed=structuredClone(restored);
+  changed.plan[1].listingPackages[productId].mainImageUrls.reverse();
+  assert.throws(()=>validateResumeRoute(job,changed),/资料包不一致/);
+  restored.resumeJob=job;
+  const manager=new ParallelStoreRunner({directory,workerFactory:({directory:folder,onJournal})=>({stop:()=>{},run:async input=>{
+    const target=input.prepared.plan[0];
+    ran.push(target.listingPackages[productId]);
+    const tasks=[{shopId:target.shop.id,productId,status:'success'}];
+    save(folder,input.prepared,input.auth,tasks);onJournal();return {status:'finished',tasks};
+  }})});
+  const result=await manager.run({auth:{accountKey:'account'},prepared:restored});
+  assert.deepEqual(ran,[prepared.plan[1].listingPackages[productId]]);
+  assert.deepEqual(result.tasks.map(row=>row.status),['success','success']);
 });
 
 test('停止原因包含类型和平台编号，但不保存敏感信息',()=>{

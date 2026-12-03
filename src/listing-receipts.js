@@ -28,7 +28,8 @@ export function receiptScope({state,accountKey,libraryBase,source}){
 }
 
 export function assertReceiptLibrary(job,cloud){
-  if(job.receiptScope && job.receiptScope.libraryBase!==cloud.base)
+  if((job.receiptScope&&job.receiptScope.libraryBase!==cloud.base)||
+    (job.resumePlan?.version===2&&job.resumePlan.libraryBase!==cloud.base))
     throw new Error('商品库地址已变化，请连接原商品库后恢复任务');
 }
 

@@ -121,7 +121,8 @@ export class StoreRemoteAgent extends RemoteAgent {
       if(!await this.isReady()){this.status='比特窗口未打开';return;}
       if(this.quiescing||this.closed)return;
       const claimed=await state.client.claim(state.token,state.remote.profileId,
-        {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{})});
+        {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{}),
+          ...(capabilities?.closureVersion===1&&capabilities.listingPackageVersion===1?{listingPackageVersion:1}:{})});
       const task=claimed?.task;
       if(task){
         if(!idPattern.test(String(task.taskId||''))||!leasePattern.test(String(task.lease||''))||

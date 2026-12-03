@@ -1,16 +1,21 @@
 import {carrierKey,pendingTasks,sameAccount} from './pending.js';
 import {streamListingResults} from './listing-selection.js';
+import {validListingPackage} from './listing-package.js';
 
 const key=(shopId,productId)=>JSON.stringify([String(shopId),String(productId)]);
 const pendingState=new Set(['uncertain','watching','submitting','upserting']);
-const exactSelection=target=>target.expectedVersions?{
-  expectedVersions:target.expectedVersions,blockedProductIds:target.blockedProductIds||[]
-}:{};
+const exactSelection=target=>({
+  ...(target.expectedVersions?{expectedVersions:target.expectedVersions,blockedProductIds:target.blockedProductIds||[]}:{}),
+  ...(Object.hasOwn(target,'listingPackages')?{listingPackages:structuredClone(target.listingPackages)}:{})
+});
+const sourceLibrary=prepared=>prepared.closure?.libraryBase||prepared.receiptScope?.libraryBase;
 
-// Store only the original routing and product IDs: no session, token or
-// mutable product package belongs in the recovery journal.
+// Pin only the dispatch route, package references and ordered image URLs.
 export function snapshotResumePlan(prepared){
-  return {version:1,profileId:String(prepared.profileId||''),targets:prepared.plan.map(target=>({
+  const packaged=prepared.plan.some(target=>Object.hasOwn(target,'listingPackages'));
+  const libraryBase=sourceLibrary(prepared);
+  if(packaged&&!libraryBase)throw new Error('资料包任务的原商品库地址缺失');
+  return {version:packaged?2:1,...(packaged?{libraryBase}:{}),profileId:String(prepared.profileId||''),targets:prepared.plan.map(target=>({
     shopId:String(target.shop.id),shopName:String(target.shop.name||''),groupId:String(target.groupId||''),
     freightId:String(target.freightId||''),productIds:target.productIds.map(String),...exactSelection(target)
   }))};
@@ -49,17 +54,28 @@ export function queuedRound(prepared,job,{excludeShops=[]}={}){
 // Old journals without a captured route cannot be safely auto-replayed.
 export function restoreResumePlan(job,profileId){
   const snapshot=job?.resumePlan;
-  if(!job?.autoResume || snapshot?.version!==1 || !snapshot.profileId || snapshot.profileId!==profileId ||
+  if(!job?.autoResume || ![1,2].includes(snapshot?.version) || !snapshot.profileId || snapshot.profileId!==profileId ||
     !Array.isArray(snapshot.targets) || !snapshot.targets.length || !Array.isArray(job.tasks))return null;
   const plan=snapshot.targets.map(target=>({shop:{id:String(target.shopId),name:String(target.shopName||''),enabled:true},
     groupId:String(target.groupId||''),freightId:String(target.freightId||''),productIds:(target.productIds||[]).map(String),
     ...exactSelection(target)}));
+  const packaged=plan.some(target=>Object.hasOwn(target,'listingPackages'));
+  if(packaged!==(snapshot.version===2)||(packaged&&typeof snapshot.libraryBase!=='string'))
+    throw new Error('原资料包任务的恢复记录无效');
   const expected=new Map();
   for(const target of plan){
     if(target.expectedVersions&&(Object.keys(target.expectedVersions).length!==target.productIds.length||
       target.productIds.some(id=>!Object.hasOwn(target.expectedVersions,id)||!/^[a-f0-9]{64}$/.test(target.expectedVersions[id]))||
       !Array.isArray(target.blockedProductIds)||target.blockedProductIds.some(id=>!target.productIds.includes(id))))
       throw new Error('原闭环任务的商品版本无效');
+    if(Object.hasOwn(target,'listingPackages')){
+      const packets=target.listingPackages;
+      if(!target.expectedVersions||!packets||typeof packets!=='object'||Array.isArray(packets)||!Object.keys(packets).length||
+        Object.entries(packets).some(([id,packet])=>!Object.hasOwn(target.expectedVersions,id)||!validListingPackage(packet)||
+          packet.productId!==id||packet.productVersion!==target.expectedVersions[id]||packet.shopId!==target.shop.id||
+          packet.groupId!==target.groupId||packet.libraryBase!==snapshot.libraryBase))
+        throw new Error('原资料包任务的商品、店铺或图片清单无效');
+    }
     for(const id of target.productIds){
       const item=key(target.shop.id,id);
       if(expected.has(item))throw new Error('原任务包含重复商品');
@@ -76,6 +92,7 @@ export function restoreResumePlan(job,profileId){
   if(actual.size!==expected.size)throw new Error('原任务的商品记录不完整');
   const results=streamListingResults(plan);
   const prepared={plan,results,saleType:job.saleType,accountKey:job.accountKey,profileId,streamChecks:true,
+    ...(packaged?{closure:{libraryBase:snapshot.libraryBase}}:{}),
     pendingTasks:job.pendingTasks||[],completedTasks:job.completedTasks||[],pendingLocks:{unknown:false,keys:[]}};
   // Validate membership before any platform request can be made.
   queuedRound(prepared,job);
@@ -88,9 +105,11 @@ export function validateResumeRoute(job,prepared){
   const original=restoreResumePlan(job,String(prepared?.profileId||''));
   if(!original||prepared?.accountKey!==job.accountKey||prepared?.saleType!==job.saleType)
     throw new Error('原任务的账号、窗口或上架方式不一致');
+  if(original.closure&&sourceLibrary(prepared)!==original.closure.libraryBase)
+    throw new Error('原资料包所属的商品库地址不一致');
   const route=plan=>plan.map(target=>({shopId:String(target.shop.id),groupId:String(target.groupId),
     freightId:String(target.freightId),productIds:target.productIds.map(String),...exactSelection(target)}));
   if(JSON.stringify(route(original.plan))!==JSON.stringify(route(prepared.plan)))
-    throw new Error('原任务的店铺、分组、运费模板或商品不一致');
+    throw new Error('原任务的店铺、分组、运费模板、商品或资料包不一致');
   return original;
 }

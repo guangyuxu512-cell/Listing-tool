@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from listing_packages import MAX_SHOP_PACKAGE_BYTES
 from receipt_contract import HASH, SHOP_ID, UUID, library_base, matches
 from relay_contract import ApiError, PRODUCT_ID, digest, encoded, validate_job
 
@@ -13,7 +14,7 @@ ATTRIBUTE_REASONS = frozenset({"missing_attribute", "attribute_unmatched"})
 RETRY_OUTCOMES = frozenset({"attribute_failed", "failed", "not_submitted"})
 
 
-def validate_batch(body):
+def validate_batch(body, *, package_for=None):
     """Extend the usual shop routing with the exact products selected for each shop."""
     if not isinstance(body, dict) or set(body) != {"requestId", "saleType", "targets", "closure"}:
         raise ApiError(400, "闭环任务需要批次和各店确切商品")
@@ -31,9 +32,17 @@ def validate_batch(body):
         products = target["products"]
         if not matches(SHOP_ID, target["shopId"]) or not isinstance(products, list) or not 1 <= len(products) <= 1000:
             raise ApiError(400, "每家店铺需要 1 至 1000 件确切商品")
-        ids, items = set(), []
+        ids, items, package_bytes = set(), [], 0
         for item in products:
-            if (not isinstance(item, dict) or set(item) - {"productId", "productVersion", "attemptId", "retryOfAttemptId"} or
+            if isinstance(item, dict) and "packageId" in item:
+                if package_for is None or set(item) - {"packageId","attemptId","retryOfAttemptId"}:
+                    raise ApiError(400, "指定资料包时只需提供包编号和尝试编号")
+                packet = package_for(item["packageId"],base,scope["batchId"].lower(),target["shopId"],target["groupId"])
+                package_bytes += len(encoded(packet).encode("utf-8"))
+                if package_bytes > MAX_SHOP_PACKAGE_BYTES:
+                    raise ApiError(413, "单店资料包内容过大，请拆成多个任务")
+                item = {**item,"productId":packet["productId"],"productVersion":packet["productVersion"]}
+            if (not isinstance(item, dict) or set(item) - {"productId", "productVersion", "attemptId", "retryOfAttemptId", "packageId"} or
                 not matches(PRODUCT_ID, item.get("productId")) or not item["productId"].isascii() or
                 len(item["productId"]) > 128 or not matches(HASH, item.get("productVersion")) or
                 not matches(UUID, item.get("attemptId")) or
