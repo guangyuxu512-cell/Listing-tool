@@ -576,8 +576,9 @@ test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:12
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
       async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
+    const carrierIds=Array.from({length:20},(_,i)=>'carrier-'+i);
     fs.writeFileSync(path.join(directoryFor(accountKey),'carrier-catalog.json'),JSON.stringify({version:1,accountKey,
-      items:Array.from({length:20},(_,i)=>({spu:'carrier-'+i,co:'88',listedAt:Date.now()}))}));
+      items:carrierIds.map(spu=>({spu,co:'88',listedAt:Date.now()}))}));
     const baseFake=fakePlatform(originalFetch,calls),saved=new Map(),progress=new Map();let firstStarted,thirdStarted,counter=0;
     const reached=new Promise(resolve=>{firstStarted=resolve;}),hold=new Promise(resolve=>{releaseFirst=resolve;});
     const thirdReached=new Promise(resolve=>{thirdStarted=resolve;}),thirdHold=new Promise(resolve=>{releaseThird=resolve;});
@@ -592,6 +593,9 @@ test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:12
       switch(endpoint){
         case 'queryUserAuthShops':return success(['10000001','10000002','10000003','10000004'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'TouTiaoFXG',enabled:true})));
         case 'selectStoresInfo':return success(['10000001','10000002','10000003','10000004'].map(shopId=>({shopId,shopName:'店'+shopId,shopType:'头条放心购',enabled:true,supplierId:'88',sessionStatus:2})));
+        case 'queryChannelPartnerSpuList':
+          if(body.styleCodes)return baseFake(address,options);
+          return success(body.pageNum===1?carrierIds.map(spu=>({itemSpuId:spu,itemCoId:'88',partnerCanSee:true})):[]);
         case 'queryPlatformData':return success(saved.get(JSON.stringify([body.itemSpuId,body.itemCoId]))||
           {id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});
         case 'upsertPlatformData':saved.set(JSON.stringify([body.itemSpuId,body.itemCoId]),{...body,id:'321'});return success({});
