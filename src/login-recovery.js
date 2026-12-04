@@ -23,9 +23,9 @@ async function browserJson(port,path){
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},notify=()=>{},
-    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,runSliderAttempt,
+    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,now=Date.now,runSliderAttempt,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,notify,openSession,fetchDirect,wait,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,notify,openSession,fetchDirect,wait,now,runSliderAttempt,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -268,7 +268,7 @@ export class LoginRecovery {
       if(currentState.vendor?.profileId!==profileId||currentState.vendor.secret!==state.vendor.secret)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       let candidate=null;
-      if(!readSlot&&Date.now()>=nextReadAt){
+      if(!readSlot&&this.now()>=nextReadAt){
         const slot={done:false};
         slot.promise=this.readCandidate(port,auth).then(value=>{slot.value=value;slot.done=true;},error=>{slot.error=error;slot.done=true;});
         readSlot=slot;
@@ -287,21 +287,27 @@ export class LoginRecovery {
           waitingReason=candidate;candidate=null;
           // Keep inspecting the page during a risk prompt, but don't call the
           // shop API every second while the provider is rejecting requests.
-          nextReadAt=Date.now()+5000;
+          nextReadAt=this.now()+5000;
         }else{waitingReason=null;nextReadAt=0;}
       }
       check();
-      if(waitingReason&&!submitted){
+      if(waitingReason&&!submitted&&!waitingReason.security){
         this.setStatus(waitingReason.waitReason);
         await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
         try{await this.wait(15000,undefined,{signal});}catch{check();throw stopped();}
         nextReadAt=0;
         continue;
       }
+      if(waitingReason?.security&&!submitted)this.setStatus(waitingReason.waitReason);
       let pages=await this.pages(port),page=pages.find(item=>item.id===tabId);
       if(!page){
         page=pages.find(item=>{try{return new URL(item.url).origin==='https://account.scm121.com';}catch{return false;}});
         if(!page&&candidate)return finish(candidate);
+        if(!page&&!submitted&&waitingReason?.security){
+          if(++loops>=12&&!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+          try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
+          continue;
+        }
         if(!page&&!submitted&&readSlot){
           try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
           continue;
@@ -395,6 +401,9 @@ export class LoginRecovery {
           if(challenge&&!this.runSliderAttempt&&!notified){
             notified=true;this.setStatus('等待聚水潭登录验证');
             await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+          }
+          if(waitingReason?.security&&!submitted&&++loops>=12&&!notified){
+            notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
           }
           if(submitted&&++loops>=(challengePassed?60:12)&&!notified){
             notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');

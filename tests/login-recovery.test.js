@@ -118,12 +118,26 @@ test('取消一间店的等待不会取消共享的登录恢复',async()=>{
 
 test('平台要求安全验证时不当成登录失败，不重新填写，也不关闭页面',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
-  f.setReady();let reads=0;
+  f.setReady();let reads=0,clock=1;
+  f.service.now=()=>clock;
+  f.service.wait=async()=>{f.entered.resolve();await f.gate.promise;clock+=5000;await tick();};
   f.service.fetchDirect=async()=>++reads===1?Response.json({success:false,code:10209998}):Response.json({success:true,data:[]});
   const task=f.service.recover({accountKey:identity(f.oldToken).key});await f.entered.promise;
   assert.equal(f.service.status,'聚水潭要求安全验证，等待确认');
   assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
   f.gate.resolve();assert.equal((await task).token,f.newToken);assert.equal(reads,2);
+});
+
+test('用户刚点登录且店铺接口返回风控时，立即识别当前滑块',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'login-image'});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'login-image'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:
+    {waitReason:'聚水潭要求安全验证，等待确认',security:true};
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,1);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
 });
 
 test('同一道已通过的滑块不反复拖动，出现新一道后继续，确认店铺可读才恢复',async()=>{
