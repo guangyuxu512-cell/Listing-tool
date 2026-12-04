@@ -19,6 +19,10 @@ function modal(id,show){const node=$(id);node.classList.toggle('hidden',!show);n
 function applyConfig(config){
   state.config=config;
   $('vendor-status').textContent=config.hasVendor?(config.profileName||'已连接'):'未连接';
+  $('auto-login-status').textContent=config.autoLogin?.status||(config.autoLogin?.enabled?'已启用':'未启用');
+  $('auto-login-user').value='';$('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'聚水潭账号';
+  $('auto-login-password').value='';$('auto-login-password').placeholder=config.autoLogin?.configured?'密码已保存':'聚水潭密码';
+  $('auto-login-agreed').checked=false;
   $('cloud-status').textContent=config.hasCloudToken?'已保存':'未连接';
   $('cloud-base').value=config.cloudBase||'';$('cloud-token').value='';$('cloud-token').placeholder=config.hasCloudToken?'已保存':'商品库 Token';
   $('bit-port').value=config.bitPort||'';$('bit-key').value='';$('bit-key').placeholder=config.hasBitKey?'已保存':'API 密钥（可选）';
@@ -47,7 +51,20 @@ function mergeShops(items,config=state.config){
       settings:prior?.settings||{groupId:'',freightId:config.freightByShop?.[id]||'',count:'',saleType:'',...saved},
       freight:prior?.freight,task:prior?.task,progress:prior?.progress});
   }
+  for(const [id,prior] of old)if(!next.has(id)&&active(prior))next.set(id,{...prior,enabled:false});
   state.shops=next;renderAll();
+}
+let refreshingShops=false;
+async function refreshShopsInBackground(){
+  if(refreshingShops||!state.config.hasVendor)return;
+  refreshingShops=true;
+  try{
+    const rows=await call(publisher.shops,{force:true}),ids=new Set(rows.map(row=>String(row.id)));
+    const changed=rows.some(row=>{const prior=state.shops.get(String(row.id));
+      return !prior||prior.name!==String(row.name||row.id)||prior.enabled!==!!row.enabled;})||
+      [...state.shops].some(([id,shop])=>!ids.has(id)&&!active(shop));
+    if(changed)mergeShops(rows);
+  }catch{}finally{refreshingShops=false;}
 }
 async function loadShops(force=false){
   const [shops,config]=await Promise.all([call(publisher.shops,{force}),call(publisher.config)]);
@@ -245,6 +262,9 @@ $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settin
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
 $('bit-save').onclick=()=>void call(publisher.bit,{port:$('bit-port').value,key:$('bit-key').value}).then(applyConfig).then(()=>profiles($('bit-profile'))).then(()=>toast('比特设置已保存')).catch(handleError);
 $('vendor-connect').onclick=()=>void connectVendor($('bit-profile').value).then(()=>toast('聚水潭已连接')).catch(handleError);
+$('save-auto-login').onclick=()=>void call(publisher.autoLogin,{username:$('auto-login-user').value,password:$('auto-login-password').value,
+  agreed:$('auto-login-agreed').checked}).then(applyConfig).then(()=>toast('自动登录已启用')).catch(handleError);
+$('disable-auto-login').onclick=()=>void call(publisher.autoLogin,{disable:true}).then(applyConfig).then(()=>toast('自动登录已停用')).catch(handleError);
 $('cloud-connect').onclick=()=>void call(publisher.cloudConnect,{base:$('cloud-base').value,token:$('cloud-token').value}).then(result=>{applyConfig(result.config);state.groups=result.groups;renderAll();toast('商品库已连接');}).catch(handleError);
 $('save-concurrency').onclick=()=>void call(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(applyConfig).then(()=>toast('并发设置已保存')).catch(handleError);
 $('save-feishu').onclick=()=>void call(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(applyConfig).then(()=>toast('飞书通知已保存')).catch(handleError);
@@ -272,8 +292,10 @@ publisher.onStoreFinished(event=>{
   if(state.drawerShop===shop.id)void refreshDrawer(shop).catch(handleError);
 });
 publisher.onVerification(event=>{if(event.state==='resolved')toast('验证完成，继续处理');else if(event.state==='cooldown')toast('聚水潭限频，等待后继续');else if(['waiting','automatic'].includes(event.state))toast('聚水潭安全验证处理中');});
+publisher.onLoginState(event=>{if(event?.status)$('auto-login-status').textContent=event.status;});
 publisher.onFeedback(event=>{if(event.attention)toast(event.message||'结果回写需处理','error');});
 publisher.onRemoteState(event=>{if(event?.error)toast(event.error,'error');});
+setInterval(()=>{void refreshShopsInBackground();},60000);
 
 (async()=>{
   try{

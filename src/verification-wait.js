@@ -1,4 +1,5 @@
 import {autoVerificationFlow,refreshSlider,sliderVisible} from './verification-auto.js';
+import {trackCaptchaVerdict} from './captcha-verdict.js';
 
 export const DETAIL_PATH = '/api/goods/goods/queryGoodsDetail';
 const ORIGIN = 'https://gyl.scm121.com';
@@ -30,10 +31,11 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
     checkStopped(session);
     page = existingPage || await session.openVerificationPage();
     checkStopped(session);
-    const requests = new Map(), providerRequests=new Set();
-    let settle,done=false,riskCount=0,latestVerdict={version:0,passed:null};
+    const requests = new Map(), captcha=trackCaptchaVerdict(page.cdp);
+    let settle,done=false,riskCount=0;
     const completed = new Promise(resolve => { settle = value=>{if(!done){done=true;resolve(value);}}; });
     unsubscribe = page.cdp.onEvent(({method, params = {}}) => {
+      captcha.observe({method,params});
       if (method === 'CDP.disconnected') settle({error:'验证页已关闭，任务已暂停'});
       if (method === 'Network.requestWillBeSent') {
         // Redirects reuse request IDs. Remove any match from the earlier hop.
@@ -47,20 +49,8 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
         const {url, status} = params.response;
         if (url?.split('?')[0] === ORIGIN + DETAIL_PATH) requests.set(params.requestId, status);
       }
-      if(method==='Network.responseReceived'){
-        try {
-          const url=new URL(params.response.url);
-          if(url.protocol==='https:' && url.hostname.includes('-verify.') && /captcha/i.test(url.hostname))
-            providerRequests.add(params.requestId);
-        } catch {}
-      }
-      if (method === 'Network.loadingFailed') { requests.delete(params.requestId); providerRequests.delete(params.requestId); }
+      if (method === 'Network.loadingFailed') requests.delete(params.requestId);
       if (method === 'Network.loadingFinished') {
-        if(providerRequests.delete(params.requestId))page.cdp.send('Network.getResponseBody',{requestId:params.requestId}).then(raw=>{
-          const text=raw.base64Encoded?Buffer.from(raw.body,'base64').toString('utf8'):raw.body;
-          const value=JSON.parse(text)?.Result?.VerifyResult;
-          if(typeof value==='boolean')latestVerdict={version:latestVerdict.version+1,passed:value};
-        }).catch(()=>{});
         const status = requests.get(params.requestId);
         requests.delete(params.requestId);
         if (!(status >= 200 && status < 300)) return;
@@ -97,7 +87,7 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
           return visible;
         },
         refresh:()=>refreshSlider(page.cdp,{isDone:()=>done,isStopped}),
-        runAttempt:()=>session.runSliderAttempt(page),verdict:()=>latestVerdict,risks:()=>riskCount,
+        runAttempt:()=>session.runSliderAttempt(page),verdict:captcha.verdict,risks:()=>riskCount,
         reload:()=>page.cdp.send('Page.reload',{},8000),
         recheckOriginal:async()=>{
           if(done||isStopped()||typeof retryOriginal!=='function')return;

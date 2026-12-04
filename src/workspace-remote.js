@@ -5,21 +5,23 @@ import {isVendorFatal} from './vendor-fatal.js';
 import {StoreRemoteAgent} from './store-remote-agent.js';
 import {verificationProgress} from './remote-progress.js';
 import {setTimeout as delay} from 'node:timers/promises';
+import {BatchCache} from './batch-cache.js';
 
 // Remote tasks enter through the same preflight/start handlers as the UI.
 // This module translates remote messages and recovery records only.
-export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
+export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,listAvailableShops=listShops,
   directoryFor,handlers,getPrepared,getSender,isBusy,appendRemote,recoverRemote,stopTask,canClaim,busyShops,
   onLocalTask,onLocalProgress,options={}}) {
   let executing=0;
+  const freightCache=new BatchCache({ttl:600000});
   async function catalog(){
     const state=await store.read(),auth=await vendorAuth({requireUsable:true});
     if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化');
     const cloud=await cloudClient();
     const [groups,data]=await Promise.all([cloud.groups(),withVendorFetcher(auth,async fetcher=>{
-      const shops=await listShops(auth,fetcher),freights={};
+      const shops=await listAvailableShops(auth,fetcher),freights={};
       for(const shop of shops.filter(item=>item.enabled)){
-        try{const value=await listFreight(auth,shop.id,fetcher);
+        try{const value=await freightCache.get([auth.accountKey,shop.id],()=>listFreight(auth,shop.id,fetcher));
           freights[shop.id]=value.items.map(({id,name})=>({id,name}));}
         catch(error){if(isVendorFatal(error))throw error;}
       }
@@ -38,7 +40,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     let state,maySubmit=false;
     try{
       state=await store.read();
-      const auth=await vendorAuth({requireUsable:true});
+      const auth=await vendorAuth({requireUsable:true,signal:hooks.signal});
       if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
     }catch(error){
       if(closure)error.notSubmitted=true;
@@ -126,7 +128,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
 
   return new StoreRemoteAgent({store,execute,recover,catalog,busy:isBusy,canClaim,busyShops,stopTask,onLocalTask,onLocalProgress,
     isReady:async()=>{
-      try{await vendorAuth({requireUsable:true});return true;}
+      try{await vendorAuth({requireUsable:true,background:true});return true;}
       catch{return false;}
     },...options});
 }

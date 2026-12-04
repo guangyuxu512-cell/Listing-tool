@@ -1,14 +1,16 @@
 import {randomUUID} from 'node:crypto';
 import {identity} from './live-fetch.js';
 import {refreshVendorSession} from './vendor-refresh.js';
+import {withSignal} from './vendor-pacer.js';
 
 // A workspace can request several shops' freight templates concurrently. Share
 // the live-session refresh for that workspace so its own encrypted save is
 // not mistaken for a different account being selected by the user.
-export function createVendorAuth({store,boundProfile,bitService,openSession}) {
+export function createVendorAuth({store,boundProfile,bitService,openSession,recoverLogin,activeRecovery}) {
   let refreshing=null;
 
-  async function readAuth(refresh,requireUsable=false) {
+  async function readAuth(refresh,requireUsable=false,background=false,signal) {
+    if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED',beforeRequest:true});
     const state=await store.read();
     if(!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id))
       throw new Error('请先读取聚水潭登录');
@@ -20,8 +22,19 @@ export function createVendorAuth({store,boundProfile,bitService,openSession}) {
       saved={...saved,accountKey:who.key,companyKey:who.companyKey};
     } catch { throw new Error('聚水潭登录信息无法读取，请重新获取'); }
     if(!refresh){
-      if(requireUsable&&(!saved.gwfp||(Number.isFinite(expires)&&expires<=Date.now()/1000)))
+      const pending=requireUsable?activeRecovery?.(saved):null;
+      if(pending){
+        if(!background)return withSignal(pending,signal);
+        throw Object.assign(new Error('聚水潭登录恢复中'),{code:'AUTH'});
+      }
+      if(requireUsable&&(!saved.gwfp||(Number.isFinite(expires)&&expires<=Date.now()/1000))){
+        if(recoverLogin){
+          const recovery=recoverLogin(saved);
+          if(!background)return withSignal(recovery,signal);
+          void recovery.catch(()=>{});
+        }
         throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
+      }
       return saved;
     }
     const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
@@ -40,8 +53,8 @@ export function createVendorAuth({store,boundProfile,bitService,openSession}) {
     return synced.auth;
   }
 
-  return function vendorAuth({refresh=false,requireUsable=false}={}) {
-    if(!refresh)return readAuth(false,requireUsable);
+  return function vendorAuth({refresh=false,requireUsable=false,background=false,signal}={}) {
+    if(!refresh)return readAuth(false,requireUsable,background,signal);
     if(!refreshing){
       const current=readAuth(true);
       refreshing=current;

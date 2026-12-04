@@ -1,0 +1,346 @@
+import {setTimeout as delay} from 'node:timers/promises';
+import {CdpConnection} from './cdp.js';
+import {VendorSession} from './vendor.js';
+import {listShops} from './shops.js';
+import {identity} from './live-fetch.js';
+import {loginPageState,submitLoginForm} from './login-page.js';
+import {sliderVisible} from './verification-auto.js';
+import {verifyLoginChallenge} from './login-verification.js';
+
+const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
+const profilePattern=/^[a-f0-9]{32}$/i;
+
+function stopped(){
+  return Object.assign(new Error('自动登录已停止'),{code:'STOPPED',beforeRequest:true});
+}
+
+async function browserJson(port,path){
+  const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
+  if(!response.ok)throw new Error('无法连接比特窗口');
+  return response.json();
+}
+
+// One recovery is shared by all shops in a workspace. It never treats a form
+// submission or a disappearing challenge as proof that the account is usable.
+export class LoginRecovery {
+  constructor({store,credentialsStore,bitService,onStatus=()=>{},notify=()=>{},
+    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,runSliderAttempt}){
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,notify,openSession,fetchDirect,wait,runSliderAttempt});
+    this.pending=null;this.controller=null;this.timer=null;this.closed=false;
+    this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
+    this.lastInvalidToken='';this.lastInvalidUntil=0;
+  }
+
+  setStatus(status){
+    if(this.status===status)return;
+    this.status=status;
+    try{this.onStatus(status);}catch{}
+  }
+
+  async notifyOnce(name,status){
+    if(this.lastNotice===status)return;
+    this.lastNotice=status;try{await this.notify(name,status);}catch{}
+  }
+
+  async settings(profileId){
+    const shared=await this.credentialsStore.read();
+    return shared.autoLogin?.[profileId]||null;
+  }
+
+  async configure({username,password,agreed,disable=false}){
+    const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
+    if(!profilePattern.test(profileId)||!state.vendor?.secret)throw new Error('请先连接当前比特窗口的聚水潭账号');
+    if(disable){
+      this.controller?.abort();
+      await this.credentialsStore.update(shared=>{if(shared.autoLogin?.[profileId])shared.autoLogin[profileId].enabled=false;});
+      this.setStatus('已停用');return;
+    }
+    if(typeof username!=='string'||!username.trim()||username.length>200||
+      typeof password!=='string'||!password||password.length>500)throw new Error('请输入聚水潭账号和密码');
+    if(agreed!==true)throw new Error('请先确认聚水潭登录协议');
+    let accountKey;
+    try{accountKey=identity(JSON.parse(this.store.decrypt(state.vendor.secret)).token).key;}
+    catch{throw new Error('聚水潭账号信息无法读取，请先重新读取登录');}
+    const secret=this.credentialsStore.encrypt(JSON.stringify({username:username.trim(),password,agreed:true}));
+    await this.credentialsStore.update(shared=>{
+      shared.autoLogin ||= {};
+      shared.autoLogin[profileId]={secret,accountKey,enabled:true};
+    });
+    this.failedSecret='';this.controller?.abort();this.setStatus('已启用');
+  }
+
+  start(){
+    if(this.timer)return;
+    this.closed=false;
+    this.timer=setInterval(()=>{void this.checkExpired();},30000);
+    this.timer.unref?.();
+    void this.checkExpired();
+  }
+
+  close(){
+    this.closed=true;clearInterval(this.timer);this.timer=null;this.controller?.abort();
+  }
+
+  reset(auth=null){
+    this.controller?.abort();this.failedSecret='';this.failedUntil=0;this.current=auth;this.lastNotice='';
+    this.setStatus('');
+  }
+
+  async checkExpired(){
+    try{
+      const state=await this.store.read(),id=String(state.vendor?.profileId||'');
+      const setting=await this.settings(id);
+      if(!setting?.enabled||!setting.secret||!state.vendor?.secret||this.pending)return;
+      const saved=JSON.parse(this.store.decrypt(state.vendor.secret));
+      const account=identity(saved.token);
+      if(Number.isFinite(account.expires)&&account.expires<=Date.now()/1000)
+        void this.recover({...saved,accountKey:account.key,companyKey:account.companyKey}).catch(()=>{});
+    }catch{}
+  }
+
+  async recover(auth){
+    const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
+    if(!profilePattern.test(profileId)||!auth?.accountKey)throw Object.assign(new Error('聚水潭登录不可用'),{code:'AUTH'});
+    if(this.pending){
+      if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
+        throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+      return this.pending;
+    }
+    const setting=await this.settings(profileId);
+    if(this.pending){
+      if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
+        throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+      return this.pending;
+    }
+    if(!setting?.enabled||!setting.secret)throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
+    if(setting.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请重新设置自动登录'),{code:'AUTH'});
+    if(setting.secret===this.failedSecret&&Date.now()<this.failedUntil)
+      throw Object.assign(new Error(this.status||'自动登录需要处理'),{code:'AUTH'});
+    if(this.closed)throw stopped();
+    const controller=new AbortController();this.controller=controller;this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
+    const work=this.run({state,auth,profileId,setting,signal:controller.signal});
+    this.pending=work;
+    try{return await work;}
+    catch(error){
+      if(error?.code!=='STOPPED'){
+        this.failedSecret=setting.secret;
+        this.failedUntil=Date.now()+30000;
+        this.setStatus(error?.message||'自动登录未完成');
+        await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+      }
+      throw error;
+    }finally{
+      if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
+      if(this.controller===controller)this.controller=null;
+    }
+  }
+
+  async remember(profileId,secret,change){
+    await this.credentialsStore.update(shared=>{
+      const setting=shared.autoLogin?.[profileId];
+      if(!setting||setting.secret!==secret||!setting.enabled)throw stopped();
+      Object.assign(setting,change);
+    });
+  }
+
+  async readCandidate(port,expected){
+    let session;
+    try{session=await this.openSession(port);}
+    catch(error){
+      if(/请在该比特窗口打开聚水潭分销商品页|未找到聚水潭登录状态|聚水潭页面尚未准备好/.test(error?.message||''))return null;
+      throw error;
+    }
+    try{
+      if(session.account.key!==expected.accountKey)
+        throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
+      if(Number.isFinite(session.account.expires)&&session.account.expires<=Date.now()/1000)return null;
+      const auth={token:session.token,gwfp:session.env.gwfp,version:session.env.version||'',
+        accountKey:session.account.key,companyKey:session.account.companyKey};
+      if(auth.token===this.lastInvalidToken&&Date.now()<this.lastInvalidUntil)return null;
+      try{await listShops(auth,this.fetchDirect);}
+      catch(error){
+        if(['1006','401'].includes(String(error?.code||''))){
+          this.lastInvalidToken=auth.token;this.lastInvalidUntil=Date.now()+15000;return null;
+        }
+        if(['10209998','RISK'].includes(String(error?.code||'')))return {waitReason:'聚水潭要求安全验证，等待确认'};
+        if(String(error?.code||'')==='403')return {waitReason:'聚水潭账号权限或登录状态无法确认'};
+        return {waitReason:'聚水潭登录状态暂时无法确认'};
+      }
+      this.lastInvalidToken='';this.lastInvalidUntil=0;
+      return auth;
+    }finally{session.close();}
+  }
+
+  async pages(port){
+    const pages=await browserJson(port,'/json/list');
+    if(!Array.isArray(pages))throw new Error('无法读取比特窗口');
+    return pages.filter(page=>page.type==='page'&&typeof page.id==='string');
+  }
+
+  async connectPage(port,page){
+    return CdpConnection.connect(page.webSocketDebuggerUrl,port);
+  }
+
+  async createPage(port,profileId,secret){
+    const info=await browserJson(port,'/json/version');
+    const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
+    let createdId='';let registered=false;
+    try{
+      const created=await browser.send('Target.createTarget',{url:'about:blank',background:true});
+      if(!created?.targetId)throw new Error('无法打开聚水潭登录页');
+      createdId=created.targetId;
+      // Save ownership before navigation so a restart can reuse the same tab.
+      await this.remember(profileId,secret,{tabId:created.targetId,owned:true,submitted:false,challengeAttempted:false,challengePassed:false});
+      registered=true;
+      for(let attempt=0;attempt<20;attempt++){
+        const page=(await this.pages(port)).find(item=>item.id===created.targetId);
+        if(page){
+          const cdp=await this.connectPage(port,page);
+          try{
+            const navigation=await cdp.send('Page.navigate',{url:CHANNEL_URL},8000);
+            if(navigation?.errorText)throw new Error('聚水潭登录页打开失败');
+          }finally{cdp.close();}
+          return created.targetId;
+        }
+        await this.wait(250);
+      }
+      throw new Error('无法连接聚水潭登录页');
+    }finally{
+      if(createdId&&!registered)try{await browser.send('Target.closeTarget',{targetId:createdId},3000);}catch{}
+      browser.close();
+    }
+  }
+
+  async closeOwned(port,profileId,secret,setting){
+    if(!setting?.owned||!setting.tabId)return;
+    let closed=false;
+    try{
+      const info=await browserJson(port,'/json/version');
+      const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
+      try{const result=await browser.send('Target.closeTarget',{targetId:setting.tabId},3000);closed=result?.success!==false;}
+      finally{browser.close();}
+    }catch{}
+    if(closed)await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,challengeAttempted:false,challengePassed:false});
+  }
+
+  async run({state,auth,profileId,setting,signal}){
+    const check=()=>{if(signal.aborted||this.closed)throw stopped();};
+    let credentials;
+    try{credentials=JSON.parse(this.credentialsStore.decrypt(setting.secret));}
+    catch{throw Object.assign(new Error('自动登录账号无法读取，请重新保存'),{code:'AUTH'});}
+    if(!credentials?.username||!credentials?.password||credentials.agreed!==true)
+      throw Object.assign(new Error('自动登录账号信息不完整'),{code:'AUTH'});
+    this.setStatus('正在恢复聚水潭登录');
+    const bit=await this.bitService();
+    let port=(await bit.ports())[profileId],opened=false;
+    if(!port){port=await bit.open(profileId,CHANNEL_URL);opened=true;}
+    check();
+    let tabId=setting.tabId||'',submitted=!!setting.submitted,challengeAttempted=!!setting.challengeAttempted,
+      challengePassed=!!setting.challengePassed,notified=false,loops=0,pageWait=0;
+    for(;;){
+      check();
+      const currentState=await this.store.read();
+      if(currentState.vendor?.profileId!==profileId||currentState.vendor.secret!==state.vendor.secret)
+        throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+      const candidate=await this.readCandidate(port,auth);
+      check();
+      if(candidate?.waitReason){
+        this.setStatus(candidate.waitReason);
+        await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+        try{await this.wait(15000,undefined,{signal});}catch{check();throw stopped();}
+        continue;
+      }
+      if(candidate){
+        const encrypted=this.store.encrypt(JSON.stringify(candidate));
+        await this.store.update(next=>{
+          if(next.vendor.profileId!==profileId||next.vendor.secret!==state.vendor.secret)
+            throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+          next.vendor.secret=encrypted;
+        });
+        this.current=candidate;this.failedSecret='';this.lastNotice='';
+        try{
+          const latest=await this.settings(profileId);
+          await this.closeOwned(port,profileId,setting.secret,latest);
+          if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,challengeAttempted:false,challengePassed:false});
+        }catch{}
+        this.setStatus('登录已恢复');
+        return candidate;
+      }
+      let pages=await this.pages(port),page=pages.find(item=>item.id===tabId);
+      if(!page){
+        page=pages.find(item=>{try{return new URL(item.url).origin==='https://account.scm121.com';}catch{return false;}});
+        if(!page&&opened&&!submitted){
+          page=pages.find(item=>{try{return new URL(item.url).origin==='https://gyl.scm121.com';}catch{return false;}});
+          if(!page&&pageWait++<4){await this.wait(1000,undefined,{signal});continue;}
+        }
+        // A submitted login may navigate or open a verification tab. Observe
+        // it without submitting a second time or creating additional tabs.
+        if(submitted){
+          if(page)tabId=page.id;
+          else{
+            if(++loops>=(challengePassed?20:4)&&!notified){
+              notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
+              await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+            try{await this.wait(3000,undefined,{signal});}catch{check();throw stopped();}
+            continue;
+          }
+        }
+        if(page){
+          tabId=page.id;
+          await this.remember(profileId,setting.secret,{tabId,owned:false,submitted,challengeAttempted,challengePassed});
+        }else{
+          tabId=await this.createPage(port,profileId,setting.secret);
+          submitted=false;page=(await this.pages(port)).find(item=>item.id===tabId);
+        }
+      }
+      if(page){
+        const cdp=await this.connectPage(port,page);
+        try{
+          const view=await cdp.evaluate('('+loginPageState.toString()+')()');
+          const challenge=await sliderVisible(cdp,{origin:'https://account.scm121.com'});
+          if(view?.kind==='rejected'){
+            this.setStatus('聚水潭登录失败，请检查账号密码');
+            if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+          }
+          if(view?.kind==='form'&&!submitted&&!challenge){
+            // Mark before clicking. Restarting cannot submit the same form twice.
+            await this.remember(profileId,setting.secret,{submitted:true});
+            submitted=true;
+            const result=await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')');
+            if(result==='page_changed'){
+              submitted=false;await this.remember(profileId,setting.secret,{submitted:false});
+            }else if(result!=='submitted'){
+              this.setStatus('聚水潭登录页需要处理');
+              if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+            }
+          }
+          if(this.runSliderAttempt&&!challengeAttempted&&challenge){
+            await this.remember(profileId,setting.secret,{challengeAttempted:true});challengeAttempted=true;
+            this.setStatus('正在验证聚水潭登录');
+            const result=await verifyLoginChallenge({cdp,runAttempt:()=>this.runSliderAttempt({port,targetId:page.id}),
+              isStopped:()=>signal.aborted||this.closed});
+            if(result==='passed'){
+              challengePassed=true;loops=0;await this.remember(profileId,setting.secret,{challengePassed:true});
+              this.setStatus('验证已通过，正在确认登录');
+            }
+            if(result==='blocked'||result==='unconfirmed'){
+              this.setStatus('聚水潭登录验证未确认');
+              if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+            }
+          }
+          if(challenge&&!this.runSliderAttempt&&!notified){
+            notified=true;this.setStatus('等待聚水潭登录验证');
+            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+          }
+          if(submitted&&++loops>=(challengePassed?20:4)&&!notified){
+            notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
+            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+            try{await cdp.send('Page.bringToFront',{},3000);}catch{}
+          }
+        }finally{cdp.close();}
+      }
+      try{await this.wait(3000,undefined,{signal});}
+      catch{check();throw new Error('等待聚水潭登录失败');}
+    }
+  }
+}

@@ -1,0 +1,38 @@
+// These functions run inside the platform's own page through DevTools.
+export function loginPageState() {
+  if (location.origin !== 'https://account.scm121.com') return {kind:'other'};
+  const username = document.querySelector('#username');
+  const password = document.querySelector('#password');
+  const form = username?.closest('form');
+  const submit = form?.querySelector('button[type="submit"]');
+  if (!username || !password || !form || !submit || !form.contains(password)) return {kind:'loading'};
+  const notices=[...document.querySelectorAll('.ant-message-notice-content,.ant-form-item-explain,.ant-alert-message')]
+    .map(node=>node.innerText||node.textContent||'').join(' ');
+  const text = ((form.innerText || '')+' '+notices).replace(/\s+/g,' ');
+  if (/密码错误|账号不存在|账号或密码错误|账户已锁定|登录失败/.test(text)) return {kind:'rejected'};
+  return {kind:'form'};
+}
+
+export function submitLoginForm(input) {
+  if (location.origin !== 'https://account.scm121.com') return 'page_changed';
+  const username = document.querySelector('#username');
+  const password = document.querySelector('#password');
+  const form = username?.closest('form');
+  const submit = form?.querySelector('button[type="submit"]');
+  if (!username || !password || !form || !submit || !form.contains(password)) return 'page_changed';
+  const checks = [...form.querySelectorAll('input[type="checkbox"]')];
+  if (checks.length > 1) return 'agreement_unknown';
+  if (checks.length === 1 && !checks[0].checked) {
+    if (!input.agreed) return 'agreement_required';
+    checks[0].click();
+    if (!checks[0].checked) return 'agreement_required';
+  }
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+  for (const [element,value] of [[username,input.username],[password,input.password]]) {
+    setter.call(element,value);
+    element.dispatchEvent(new Event('input',{bubbles:true}));
+    element.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  submit.click();
+  return 'submitted';
+}

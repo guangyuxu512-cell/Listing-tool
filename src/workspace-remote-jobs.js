@@ -54,13 +54,13 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const {auth,cloud,vendor,transport,template,accountDirectory:directory}=context;
       const closure=input.closure;
       assertClosureSource(closure,cloud);
-      const refreshed=await vendorAuth({requireUsable:true}),latest=await store.read();
+      const refreshed=await vendorAuth({requireUsable:true,signal}),latest=await store.read();
       if(refreshed.accountKey!==auth.accountKey||latest.vendor.profileId!==vendor.profileId)
         throw new Error('聚水潭账号已切换，请重新读取登录');
       const {allPending,completed}=accountHistory(context,closure);
       const locks=allPending.length?await pendingLocks({tasks:allPending,cloud,template}):{unknown:false,keys:[]};
       if(locks.unknown)throw Object.assign(new Error('存在无法确认货源的待确认商品'),{requiresReview:true});
-      const availableShops=await listAvailableShops(auth,transport.fetcher);
+      const availableShops=await listAvailableShops(auth,transport.fetcher,targets.map(target=>target.shopId));
       const remoteHistory=await sharedListingHistory(auth,vendor.profileId,closure?.libraryBase);
       const sameLibraryPending=allPending.filter(task=>!closure||!task.receipt?.scope||task.receipt.scope.libraryBase===closure.libraryBase);
       const plan=await selectListingPlan({targets,candidates:input.candidates||{},closure,shops:availableShops,cloud:context.selectionCloud||cloud,completed,
@@ -131,7 +131,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
     let extra;
     try{
       if(getContext()?.current!==current||current.stopRequested)return null;
-      const refreshed=await vendorAuth({requireUsable:true});
+      const refreshed=await vendorAuth({requireUsable:true,signal});
       if(refreshed.accountKey!==auth.accountKey)throw new Error('聚水潭账号已切换，请重新读取登录');
       saved=await recoverPrevious({directory:folder,api:new VendorApi(auth,transport.fetcher),accountKey:auth.accountKey});
       await releaseResolvedCarrierLeases({directory:folder,job:saved,accountKey:auth.accountKey,
@@ -205,7 +205,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const needsCheck=!reconciled&&(job.tasks||[]).some(row=>row.status==='uncertain');
       if(!active&&!getStarting()&&!getPreflightRunning()&&(needsMerge||needsCheck)){
         try{
-          const refreshed=await vendorAuth({requireUsable:true});
+          const refreshed=await vendorAuth({requireUsable:true,signal});
           if(refreshed.accountKey!==auth.accountKey)throw new Error('聚水潭账号已切换，请重新读取登录');
           await withVendorFetcher(refreshed,fetcher=>recoverPrevious({directory:folder,api:new VendorApi(refreshed,fetcher),accountKey:auth.accountKey}));
         }catch(error){if(await waitForRecovery(error))continue;throw error;}

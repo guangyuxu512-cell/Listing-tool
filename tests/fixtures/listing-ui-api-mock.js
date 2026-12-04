@@ -26,8 +26,9 @@
     shopSettings:input=>{calls.push(['shopSettings',input]);return ok(true);},
     select:input=>{calls.push(['select',input]);return ok(true);},windowControl:input=>{calls.push(['windowControl',input]);return ok(true);},
     openProfile:input=>{calls.push(['openProfile',input]);return ok(true);},
+    autoLogin:input=>{calls.push(['autoLogin',input]);config.autoLogin={configured:!input.disable,enabled:!input.disable};return ok(config);},
     openProduct:input=>{calls.push(['openProduct',input]);return ok(true);}};
-  for(const name of ['onTabs','onStoreTask','onStoreProgress','onStoreFinished','onVerification','onFeedback','onRemoteState'])
+  for(const name of ['onTabs','onStoreTask','onStoreProgress','onStoreFinished','onVerification','onLoginState','onFeedback','onRemoteState'])
     api[name]=cb=>{listeners[name]=cb;};
-  window.publisher=api;window.mockUI={calls,emit:(name,value)=>listeners[name]?.(value)};
+  window.publisher=api;window.mockUI={calls,emit:(name,value)=>listeners[name]?.(value),addShop:shop=>shops.push(shop)};
 })();

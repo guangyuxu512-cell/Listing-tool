@@ -21,6 +21,11 @@ export function verificationFailureText(profileName, reason='blocked') {
       '刷新后仍需要安全验证，上架任务已暂停。'].join('\n');
 }
 
+export function loginFailureText(profileName){
+  return ['聚水潭抖音上架 · 登录待处理',shortName(profileName)||'比特窗口',
+    '登录或验证状态暂未确认，请在上架工具中查看。'].join('\n');
+}
+
 function countTasks(tasks) {
   const counts = {success:0, failed:0, pending:0, deferred:0, queued:0};
   for (const task of tasks) {
