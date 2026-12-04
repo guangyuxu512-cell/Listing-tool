@@ -126,6 +126,128 @@ test('平台要求安全验证时不当成登录失败，不重新填写，也�
   f.gate.resolve();assert.equal((await task).token,f.newToken);assert.equal(reads,2);
 });
 
+test('同一道已通过的滑块不反复拖动，出现新一道后继续，确认店铺可读才恢复',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0,probes=0,reads=0;
+  f.service.wait=async()=>tick();
+  f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>{
+    probes++;
+    return {observed:true,visible:true,key:attempts===0?'first-original':attempts===1&&probes<5?'first-refreshed':attempts===1?'second':'second-refreshed'};
+  };
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:attempts===1?'first-refreshed':'second-refreshed'};};
+  f.service.readCandidate=async()=>{reads++;return attempts>=2?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;};
+  const result=await f.service.recover({accountKey:identity(f.oldToken).key});
+  assert.equal(result.token,f.newToken);assert.equal(attempts,2);assert.ok(probes>=6);assert.ok(reads>=6);
+  assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].challengeRounds,0);
+  assert.equal(f.service.status,'登录已恢复');
+});
+
+test('店铺接口已响应但登录页出现第二道新验证时，仍先处理第二道',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:attempts===0?'first':attempts===1?'second':'second-refreshed'});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:attempts===1?'first-refreshed':'second-refreshed'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,2);assert.equal(f.service.status,'登录已恢复');
+});
+
+test('登录后进入聚水潭页面又要求验证时，继续处理新弹窗',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0,origins=[];
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.pages=async()=>[{id:'tab',type:'page',url:attempts?'https://gyl.scm121.com/channel/my':'https://account.scm121.com/user/login'}];
+  f.service.probeChallenge=async(_cdp,{origin})=>({observed:true,visible:true,key:attempts===0?'first':attempts===1?'second':'second-refreshed'});
+  f.service.verifyChallenge=async({runAttempt,origin})=>{origins.push(origin);await runAttempt();return {status:'passed',key:attempts===1?'first-refreshed':'second-refreshed'};};
+  f.service.readCandidate=async()=>attempts===1?{waitReason:'聚水潭要求安全验证，等待确认',security:true}:
+    attempts>=2?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.deepEqual(origins,['https://account.scm121.com','https://gyl.scm121.com']);assert.equal(attempts,2);
+});
+
+test('用户已点击登录并出现滑块时，接管当前页面，不再提交表单',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:attempts===1?'first':'second'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  // The second image appears before the next successful account check.
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:attempts===0?'first':attempts===1?'second':'second'});
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,2);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
+});
+
+test('店铺查询卡住时仍能发现滑块，不等网络超时再识别',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  const slow=deferred();let reads=0,attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'first'});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'first'};};
+  f.service.readCandidate=async()=>++reads===1?slow.promise:{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'};
+  const task=f.service.recover({accountKey:identity(f.oldToken).key});
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.equal(attempts,1);
+  assert.equal((await task).token,f.newToken);slow.resolve(null);
+});
+
+test('已通过的弹窗确实消失后再出现，即使图片相同也按新验证处理',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0,probes=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>{probes++;return {observed:true,visible:probes!==2,key:'same-image'};};
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'same-image'};};
+  f.service.readCandidate=async()=>attempts>=2?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,2);assert.ok(probes>=4);
+});
+
+test('未知验证结果不会重复拖动，也不会在弹窗仍存在时关闭页面',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0,visible=true,probes=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>{probes++;return {observed:true,visible,key:visible?'first':''};};
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'unconfirmed',key:'first'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  const task=f.service.recover({accountKey:identity(f.oldToken).key});
+  await until(()=>probes>=5);assert.equal(attempts,1);assert.equal(f.service.status,'聚水潭登录验证未确认');
+  visible=false;assert.equal((await task).token,f.newToken);assert.equal(f.counts().opens,0);
+});
+
+test('连续出现多道验证达到上限后等待处理，不提前宣称登录成功',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'challenge-'+(attempts+1)});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'challenge-'+attempts};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  const task=f.service.recover({accountKey:identity(f.oldToken).key});
+  await until(()=>f.service.status==='聚水潭出现多次登录验证，需要处理');
+  assert.equal(attempts,3);assert.notEqual(f.service.status,'登录已恢复');
+  f.service.close();await assert.rejects(task,error=>error.code==='STOPPED');
+});
+
+test('第三道验证刷新图片后成功，不把同一次刷新误判为第四道',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:attempts<3?'original-'+(attempts+1):'refreshed-3'});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'refreshed-'+attempts};};
+  f.service.readCandidate=async()=>attempts>=3?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,3);assert.equal(f.events.includes('聚水潭出现多次登录验证，需要处理'),false);
+});
+
 test('失效后的只读请求等待一次恢复；写入请求不自动重放',async()=>{
   const auth={accountKey:'a',token:'old',gwfp:'g'},updated={accountKey:'a',token:'new',gwfp:'g'};
   let reads=0,writes=0,recoveries=0;

@@ -1,30 +1,64 @@
 import {setTimeout as delay} from 'node:timers/promises';
+import {createHash} from 'node:crypto';
 import {sliderVisible,refreshSlider,AUTO_ATTEMPTS,RETRY_DELAY_MS} from './verification-auto.js';
 import {trackCaptchaVerdict} from './captcha-verdict.js';
+
+const origins=new Set(['https://account.scm121.com','https://gyl.scm121.com']);
+export const MAX_LOGIN_CHALLENGES=3;
+
+// Retain only a hash. The image address itself may contain a one-time value.
+// An unobservable page is not evidence that a previous challenge disappeared.
+export async function loginChallengeSnapshot(cdp,{origin}={}){
+  if(!origins.has(origin))return {observed:false,visible:false,key:''};
+  const snapshot=await cdp.evaluate(`(()=>{
+    if(location.origin!==${JSON.stringify(origin)})return null;
+    const p=document.querySelector('#aliyunCaptcha-window-popup'),a=document.querySelector('#aliyunCaptcha-img'),
+      h=document.querySelector('#aliyunCaptcha-sliding-slider'),b=document.querySelector('#aliyunCaptcha-puzzle');
+    if(!p||!a||!h)return {visible:false};
+    const r=p.getBoundingClientRect(),s=getComputedStyle(p);
+    if(r.width<=1||r.height<=1||s.display==='none'||s.visibility==='hidden')return {visible:false};
+    return {visible:true,image:a.currentSrc||a.src||'',piece:b?.currentSrc||b?.src||''};
+  })()`);
+  if(!snapshot||typeof snapshot!=='object')return {observed:false,visible:false,key:''};
+  const image=typeof snapshot.image==='string'?snapshot.image:'',piece=typeof snapshot.piece==='string'?snapshot.piece:'';
+  const key=image?createHash('sha256').update(origin+'\n'+image+'\n'+piece).digest('hex'):'';
+  return {observed:true,visible:!!snapshot.visible,key};
+}
+
+export function shouldAttemptLoginChallenge({visible,key,attempted,passed,hidden,lastKey,rounds=0}){
+  if(!visible||rounds>=MAX_LOGIN_CHALLENGES)return false;
+  if(!attempted)return true;
+  return !!passed&&(!!hidden||!!(key&&lastKey&&key!==lastKey));
+}
 
 // The existing slider component is used only for the matching platform page.
 // A missing verdict is not a failure: never drag again on an unknown result.
 export async function verifyLoginChallenge({cdp,runAttempt,isStopped=()=>false,sleep=delay,
-  track=trackCaptchaVerdict,visible=sliderVisible,refresh=refreshSlider}){
-  const origin='https://account.scm121.com',tracker=track(cdp);
+  track=trackCaptchaVerdict,visible=sliderVisible,refresh=refreshSlider,
+  snapshot=loginChallengeSnapshot,origin='https://account.scm121.com'}){
+  const tracker=track(cdp);let key='';
   const unsubscribe=cdp.onEvent(event=>tracker.observe(event));
   try{
     await cdp.send('Network.enable',{maxPostDataSize:8192});
     for(let attempt=0;attempt<AUTO_ATTEMPTS;attempt++){
-      if(isStopped())return 'stopped';
-      if(!await visible(cdp,{origin}))return 'unconfirmed';
-      if(!await refresh(cdp,{origin,isStopped,sleep}))return 'unconfirmed';
+      if(isStopped())return {status:'stopped',key};
+      if(!await visible(cdp,{origin}))return {status:'unconfirmed',key};
+      if(!await refresh(cdp,{origin,isStopped,sleep}))return {status:'unconfirmed',key};
+      // Refresh changes the image. Record the image actually used in this drag.
+      const image=await snapshot(cdp,{origin});
+      if(!image.observed||!image.visible)return {status:'unconfirmed',key};
+      key=image.key||'';
       const version=tracker.verdict().version;
-      try{await runAttempt();}catch{return 'unconfirmed';}
+      try{await runAttempt();}catch{return {status:'unconfirmed',key};}
       for(let elapsed=0;elapsed<5000&&tracker.verdict().version===version;elapsed+=250){
-        if(isStopped())return 'stopped';
+        if(isStopped())return {status:'stopped',key};
         await sleep(250);
       }
       const current=tracker.verdict();
-      if(current.version===version)return 'unconfirmed';
-      if(current.passed===true)return 'passed';
+      if(current.version===version)return {status:'unconfirmed',key};
+      if(current.passed===true)return {status:'passed',key};
       if(attempt+1<AUTO_ATTEMPTS)await sleep(RETRY_DELAY_MS);
     }
-    return 'blocked';
+    return {status:'blocked',key};
   }finally{unsubscribe();}
 }

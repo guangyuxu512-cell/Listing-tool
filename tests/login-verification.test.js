@@ -1,33 +1,62 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {verifyLoginChallenge} from '../src/login-verification.js';
+import {JSDOM} from 'jsdom';
+import {loginChallengeSnapshot,shouldAttemptLoginChallenge,verifyLoginChallenge} from '../src/login-verification.js';
 
 function fixture(verdicts){
   let attempts=0,version=0,passed=null,refreshed=0,removed=0;
   const tracker={observe(){},verdict:()=>({version,passed})};
   const options={cdp:{onEvent:()=>()=>removed++,send:async()=>{}},track:()=>tracker,
     visible:async()=>true,refresh:async()=>{refreshed++;return true;},sleep:async()=>{},
+    snapshot:async()=>({observed:true,visible:true,key:'image-after-'+refreshed}),
     runAttempt:async()=>{const next=verdicts[attempts++];if(next!==null){version++;passed=next;}}};
   return {options,stats:()=>({attempts,refreshed,removed})};
 }
 
 test('明确通过后不重复拖动或刷新',async()=>{
-  const f=fixture([true]);assert.equal(await verifyLoginChallenge(f.options),'passed');
+  const f=fixture([true]);assert.deepEqual(await verifyLoginChallenge(f.options),{status:'passed',key:'image-after-1'});
   assert.deepEqual(f.stats(),{attempts:1,refreshed:1,removed:1});
 });
 
 test('没有拿到验证结果时不误判失败或再次拖动',async()=>{
-  const f=fixture([null]);assert.equal(await verifyLoginChallenge(f.options),'unconfirmed');
+  const f=fixture([null]);assert.deepEqual(await verifyLoginChallenge(f.options),{status:'unconfirmed',key:'image-after-1'});
   assert.deepEqual(f.stats(),{attempts:1,refreshed:1,removed:1});
 });
 
 test('只有平台明确返回失败才重试，最多三次',async()=>{
-  const f=fixture([false,false,false]);assert.equal(await verifyLoginChallenge(f.options),'blocked');
+  const f=fixture([false,false,false]);assert.deepEqual(await verifyLoginChallenge(f.options),{status:'blocked',key:'image-after-3'});
   assert.deepEqual(f.stats(),{attempts:3,refreshed:3,removed:1});
 });
 
 test('取消时不触发滑块操作',async()=>{
   const f=fixture([]);f.options.isStopped=()=>true;
-  assert.equal(await verifyLoginChallenge(f.options),'stopped');
+  assert.deepEqual(await verifyLoginChallenge(f.options),{status:'stopped',key:''});
   assert.deepEqual(f.stats(),{attempts:0,refreshed:0,removed:1});
+});
+
+test('只保存滑块指纹，区分新图片，页面无法观察时不误认弹窗消失',async()=>{
+  const dom=new JSDOM('<div id="aliyunCaptcha-window-popup"><img id="aliyunCaptcha-img" src="https://example.test/secret-1"><img id="aliyunCaptcha-puzzle" src="https://example.test/piece"><div id="aliyunCaptcha-sliding-slider"></div></div>',
+    {url:'https://account.scm121.com/user/login',runScripts:'outside-only'});
+  const p=dom.window.document.querySelector('#aliyunCaptcha-window-popup');
+  p.getBoundingClientRect=()=>({width:100,height:100});
+  const cdp={evaluate:async expression=>dom.window.eval(expression)};
+  const first=await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'});
+  assert.equal(first.observed,true);assert.equal(first.visible,true);assert.match(first.key,/^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(first).includes('secret-1'),false);
+  dom.window.document.querySelector('#aliyunCaptcha-img').src='https://example.test/secret-2';
+  assert.notEqual((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).key,first.key);
+  assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://gyl.scm121.com'}),{observed:false,visible:false,key:''});
+  p.style.display='none';
+  assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'}),{observed:true,visible:false,key:''});
+  dom.window.close();
+});
+
+test('同一道已通过或结果未知不重复拖动，确认为新一道才继续',()=>{
+  const base={visible:true,key:'one',lastKey:'one',attempted:true,passed:true,hidden:false,rounds:1};
+  assert.equal(shouldAttemptLoginChallenge(base),false);
+  assert.equal(shouldAttemptLoginChallenge({...base,key:'two'}),true);
+  assert.equal(shouldAttemptLoginChallenge({...base,hidden:true}),true);
+  assert.equal(shouldAttemptLoginChallenge({...base,passed:false,key:'two'}),false);
+  assert.equal(shouldAttemptLoginChallenge({...base,key:'two',rounds:3}),false);
+  assert.equal(shouldAttemptLoginChallenge({...base,visible:false,key:'two'}),false);
 });
