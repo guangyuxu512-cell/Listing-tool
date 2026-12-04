@@ -13,6 +13,7 @@ from relay_store import Store
 from receipt_contract import ReceiptPolicy
 from receipt_store import ReceiptStore
 from scoped_access import ScopedAccess
+from installation_access import InstallationAccess
 
 
 GROUP = '12345678-1234-1234-1234-123456789012'
@@ -67,6 +68,69 @@ class ScopedAccessTests(unittest.TestCase):
             self.assertNotIn(worker['aiToken'], json.dumps(legacy))
             self.assertEqual(self.access.legacy_reveal(worker['workerId'])['token'], worker['aiToken'])
         with self.assertRaises(ApiError): self.access.legacy_reveal('f' * 32)
+
+    def test_revoke_legacy_keeps_worker_tasks_scoped_access_and_installation(self):
+        old, paired = self.windows[0]
+        worker_id = old['workerId']
+        worker = self.store.authenticate(paired['workerToken'], 'worker')
+        installation = InstallationAccess(self.store)
+        installed = installation.bootstrap(worker, paired['workerToken'], {
+            'installationId': 'e' * 32, 'profileId': '1' * 32, 'accountKey': 'a' * 64,
+        })
+        token = self.create([worker_id], ['window.read', 'task.read'])['token']
+        task, _ = self.store.submit(self.store.authenticate(old['aiToken'], 'ai'), {
+            'requestId': 'legacy-revoke-preserve-01', 'saleType': 1,
+            'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77', 'count': 1}],
+        })
+        pending, _ = self.store.submit(self.store.authenticate(old['aiToken'], 'ai'), {
+            'requestId': 'legacy-revoke-preserve-02', 'saleType': 1,
+            'targets': [{'shopId': '456', 'groupId': GROUP, 'freightId': '77', 'count': 1}],
+        })
+        with self.store.connection() as db:
+            db.execute("UPDATE tasks SET status='attention',hold=1 WHERE id=?", (pending['taskId'],))
+            before = [tuple(row) for row in db.execute('SELECT * FROM tasks ORDER BY id')]
+
+        self.access.revoke(worker_id)
+        self.access.revoke(worker_id)  # A repeated request is harmless.
+
+        with self.assertRaises(ApiError) as revoked:
+            self.store.authenticate(old['aiToken'], 'ai')
+        self.assertEqual(revoked.exception.status, 401)
+        with self.assertRaises(ApiError): self.access.legacy_reveal(worker_id)
+        self.assertNotIn(worker_id, [item['id'] for item in self.access.legacy_list()])
+        self.assertEqual(self.store.authenticate(paired['workerToken'], 'worker')['id'], worker_id)
+        self.assertEqual(self.access.authorize(token, 'task.read', worker_id)['id'], worker_id)
+        self.assertEqual(self.store.get_task(worker_id, task['taskId'])['status'], 'queued')
+        self.assertEqual(self.store.get_task(worker_id, pending['taskId'])['status'], 'attention')
+        self.assertEqual(self.store.authenticate(self.windows[1][0]['aiToken'], 'ai')['id'], self.windows[1][0]['workerId'])
+        extra = installation.register(installed['installationToken'], {
+            'installationId': 'e' * 32, 'profileId': 'f' * 32,
+            'accountKey': 'b' * 64, 'name': '稍后加入的窗口',
+        })
+        self.assertEqual(self.store.authenticate(extra['workerToken'], 'worker')['id'], extra['workerId'])
+        with self.store.connection() as db:
+            self.assertEqual(before, [tuple(row) for row in db.execute('SELECT * FROM tasks ORDER BY id')])
+            events = db.execute("SELECT action FROM listing_access_events WHERE token_id=? AND action='legacy_revoke'", (worker_id,)).fetchall()
+        self.assertEqual(len(events), 1)
+
+    def test_revoke_unpaired_legacy_invalidates_old_pair_code(self):
+        old = self.store.create_worker({'name': '未接入旧窗口'})
+        self.access.revoke(old['workerId'])
+        with self.assertRaises(ApiError) as denied:
+            self.store.pair({'pairCode': old['pairCode'], 'profileId': 'd' * 32})
+        self.assertEqual(denied.exception.status, 401)
+        self.assertNotIn(old['workerId'], [item['id'] for item in self.access.legacy_list()])
+
+    def test_revoke_rejects_ambiguous_token_id(self):
+        worker_id = self.windows[0][0]['workerId']
+        scoped = self.create([worker_id])
+        with self.store.connection() as db:
+            db.execute('UPDATE listing_access_tokens SET id=? WHERE id=?', (worker_id, scoped['record']['id']))
+        with self.assertRaises(ApiError) as collision:
+            self.access.revoke(worker_id)
+        self.assertEqual(collision.exception.status, 409)
+        self.assertEqual(self.store.authenticate(self.windows[0][0]['aiToken'], 'ai')['id'], worker_id)
+        self.assertEqual(self.access.authorize(scoped['token'], 'task.read', worker_id)['id'], worker_id)
 
     def test_scope_permissions_expiry_disable_and_revoke(self):
         first = self.windows[0][0]['workerId']
@@ -151,6 +215,16 @@ class ScopedHttpTests(ScopedAccessTests):
         self.assertEqual(self.call('DELETE', f'/listing/admin/ai-tokens/{identifier}', admin=True, origin=self.origin)[0], 204)
         self.assertEqual(self.call('GET', '/listing-api/v1/windows', bearer=secret)[0], 401)
         self.assertEqual(self.store.get_task(second, task['taskId'])['status'], 'queued')
+
+    def test_legacy_revoke_requires_admin_and_keeps_worker_connected(self):
+        old, paired = self.windows[0]
+        route = f'/listing/admin/ai-tokens/{old["workerId"]}'
+        self.assertEqual(self.call('DELETE', route)[0], 401)
+        self.assertEqual(self.call('DELETE', route, admin=True, origin='https://other.test')[0], 403)
+        self.assertEqual(self.call('DELETE', route, admin=True, origin=self.origin)[0], 204)
+        self.assertEqual(self.call('GET', '/listing-api/v1/catalog', bearer=old['aiToken'])[0], 401)
+        self.assertEqual(self.call('POST', '/listing-api/v1/worker/heartbeat',
+                                   {'profileId': '1' * 32}, bearer=paired['workerToken'])[0], 200)
 
     def test_many_windows_keep_tasks_and_idempotency_isolated(self):
         ids = [item[0]['workerId'] for item in self.windows]
