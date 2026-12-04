@@ -32,3 +32,34 @@ test('读取店铺期间商品库切换，不上报过期的窗口资料',async(
   state.cloud.base='https://new-library.example';release();
   await assert.rejects(request,/商品库已变化/);
 });
+
+test('等待账号认证时商品库切换，不追加或预检任务',async()=>{
+  let release,entered;const waiting=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+  let base='https://original-library.example',appended=0,preflight=0;
+  const store={async read(){return {remote:{accountKey:'a'.repeat(64)},vendor:{profileId:'b'.repeat(32)}};}};
+  const agent=createWorkspaceRemoteAgent({store,cloudClient:async()=>({base}),
+    vendorAuth:async()=>{entered();await waiting;return {accountKey:'a'.repeat(64)};},
+    withVendorFetcher:async()=>{},directoryFor:()=>'',handlers:new Map([['preflight',async()=>{preflight++;}]]),
+    getPrepared:()=>null,getSender:()=>null,isBusy:()=>false,appendRemote:async()=>{appended++;},
+    recoverRemote:async()=>null,stopTask:()=>{},canClaim:()=>true,busyShops:()=>[],onLocalTask:()=>{},onLocalProgress:()=>{}});
+  const task={taskId:'c'.repeat(32),payload:{expectedLibraryBase:base,targets:[]}};
+  const request=agent.execute(task,{signal:new AbortController().signal,onProgress:()=>{}});
+  await started;base='https://new-library.example';release();
+  await assert.rejects(request,/商品库已变更，任务未提交/);
+  assert.equal(appended,0);assert.equal(preflight,0);
+});
+
+test('切换商品库期间领取的任务等待切换结束并核对原库',async()=>{
+  let base='https://original-library.example',connecting=true,appended=0;
+  const store={async read(){return {remote:{accountKey:'a'.repeat(64)},vendor:{profileId:'b'.repeat(32)}};}};
+  const agent=createWorkspaceRemoteAgent({store,cloudClient:async()=>({base}),
+    vendorAuth:async()=>({accountKey:'a'.repeat(64)}),withVendorFetcher:async()=>{},directoryFor:()=>'',
+    handlers:new Map(),getPrepared:()=>null,getSender:()=>null,isBusy:()=>connecting,isConnecting:()=>connecting,
+    appendRemote:async()=>{appended++;},recoverRemote:async()=>null,stopTask:()=>{},canClaim:()=>true,
+    busyShops:()=>[],onLocalTask:()=>{},onLocalProgress:()=>{}});
+  const task={taskId:'c'.repeat(32),payload:{expectedLibraryBase:base,targets:[]}};
+  const request=agent.execute(task,{signal:new AbortController().signal,onProgress:()=>{}});
+  await new Promise(resolve=>setTimeout(resolve,30));assert.equal(appended,0);
+  base='https://new-library.example';connecting=false;
+  await assert.rejects(request,/商品库已变更，任务未提交/);assert.equal(appended,0);
+});

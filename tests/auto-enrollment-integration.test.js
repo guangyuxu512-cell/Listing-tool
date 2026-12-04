@@ -41,6 +41,23 @@ test('自动接入真实本地中转：多窗口令牌、任务隔离和重启',
     clientFactory:value=>new RemoteClient(value,{allowLoopbackHttp:true}),
     normalizeBase:value=>normalizeRemoteBase(value,{allowLoopbackHttp:true})};
   const manager=new AutoEnrollment(options);
+  const originalRemote=structuredClone(root.data.remote);
+  // The already paired anchor must initialize even if no new window exists.
+  assert.equal(await manager.ensureBound(root),true);
+  assert.deepEqual(root.data.remote,originalRemote);
+  assert.ok(root.data.remoteInstallation?.secret);
+  const legacySecond=await (await fetch(origin+'/listing/admin/workers',{method:'POST',headers:adminHeaders,
+    body:JSON.stringify({name:'已有绑定窗口'})})).json();
+  const existingPair=await client.pair(legacySecond.pairCode,'d'.repeat(32));
+  const old=makeStore('d'.repeat(32),{base,workerId:existingPair.workerId,profileId:'d'.repeat(32),
+    accountKey:owner,workerToken:'enc:'+existingPair.workerToken,enabled:true});
+  const prior=structuredClone(old.data.remote);
+  const queued=await fetch(base+'/tasks',{method:'POST',headers:{Authorization:'Bearer '+legacySecond.aiToken,'Content-Type':'application/json'},
+    body:JSON.stringify({requestId:'old-window-task-01',saleType:1,
+      targets:[{shopId:'123',groupId:'12345678-1234-1234-1234-123456789012',freightId:'77',count:1}]})});
+  assert.equal(queued.status,202);const oldTask=await queued.json();
+  assert.equal(await manager.ensureBound(old),true);assert.deepEqual(old.data.remote,prior);
+  assert.equal((await (await fetch(base+'/tasks/'+oldTask.taskId,{headers:{Authorization:'Bearer '+legacySecond.aiToken}})).json()).status,'queued');
   assert.deepEqual(await Promise.all([manager.enroll(second),manager.enroll(third)]),[true,true]);
   assert.equal(root.data.remote.workerToken,'enc:'+paired.workerToken);
   const ids=[root.data.remote.workerId,second.data.remote.workerId,third.data.remote.workerId];

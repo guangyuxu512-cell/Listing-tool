@@ -72,6 +72,21 @@ class AutomaticReceiptScopesTests(unittest.TestCase):
         self.assertEqual(self.receipts.query(narrow, {'receiptId': [observed['receiptId']]})['items'], [])
         self.assertFalse(self.policy.allows_principal(binder, self.anchor['workerId'], LIBRARY, '99'))
 
+    def test_adopted_existing_window_receipts_use_original_worker(self):
+        existing = self.store.create_worker({'name': '旧窗口'})
+        paired = self.store.pair({'pairCode': existing['pairCode'], 'profileId': 'd' * 32})
+        old_worker = self.store.authenticate(paired['workerToken'], 'worker')
+        InstallationAccess(self.store).adopt(old_worker, paired['workerToken'],
+            {'installationId': 'b' * 32, 'installationToken': self.install['installationToken'],
+             'profileId': 'd' * 32, 'accountKey': '1' * 64})
+        self.store.heartbeat(old_worker, {'profileId': 'd' * 32, 'catalog': {'libraryBase': LIBRARY,
+            'shops': [{'id': '98', 'name': '新店', 'enabled': True}]}})
+        self.assertTrue(self.policy.allows_new(existing['workerId'], LIBRARY, '98'))
+        observed = entry(shop='98')
+        self.assertEqual(self.receipts.ingest(old_worker, {'profileId': 'd' * 32, 'receipts': [observed]})['items'][0]['status'], 'saved')
+        full = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        self.assertEqual(len(self.receipts.query(full, {'receiptId': [observed['receiptId']]})['items']), 1)
+
     def test_removed_shop_cannot_receive_new_tasks_but_pending_receipts_and_history_survive(self):
         self.sync(['12', '13'])
         self.sync(['13'])

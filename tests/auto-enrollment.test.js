@@ -76,3 +76,18 @@ test('相同窗口的新账号不能沿用先前账号的自动接入结果',asy
   await assert.rejects(()=>f.manager.enroll(f.other),error=>error.status===409);
   assert.equal(f.other.data.remote,undefined);
 });
+
+test('已绑定窗口自动接入设备，不更改原令牌和未完成任务',async()=>{
+  const f=setup(),oldToken='lst_worker_'+'x'.repeat(43),oldWorker='e'.repeat(32),
+    remote={base,enabled:true,profileId:profileB,accountKey:owner,workerId:oldWorker,workerToken:'enc:'+oldToken,
+      activeTasks:{['1'.repeat(32)]:{taskId:'1'.repeat(32)}}};
+  f.other.data.remote=structuredClone(remote);
+  const seen=[];f.client.adoptInstallationWindow=async(secret,body)=>{
+    seen.push({secret,body});return {workerId:oldWorker,profileId:profileB};};
+  assert.equal(await f.manager.ensureBound(f.other),true);
+  assert.equal(await f.manager.ensureBound(f.other),true);
+  assert.deepEqual(f.other.data.remote,remote);assert.equal(seen.length,2);
+  assert.equal(seen[0].secret,oldToken);assert.equal(seen[0].body.installationToken,deviceToken);
+  f.other.data.remote.accountKey='changed';assert.equal(await f.manager.ensureBound(f.other),false);
+  assert.equal(seen.length,2);
+});

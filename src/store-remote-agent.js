@@ -13,6 +13,7 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.stopTask=options.stopTask||(()=>{});
     this.onLocalTask=options.onLocalTask||(()=>{});this.onLocalProgress=options.onLocalProgress||(()=>{});
     this.enroll=options.enroll||null;this.nextEnrollment=0;
+    this.ensureInstallation=options.ensureInstallation||null;this.nextInstallation=0;this.installationInFlight=null;
     if(this.enroll)this.status='等待自动接入';
     this.quiescing=false;
   }
@@ -115,6 +116,12 @@ export class StoreRemoteAgent extends RemoteAgent {
       }
       const active=this.activeMap(state.remote);
       const capabilities=await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
+      if(capabilities?.installationAdoptionVersion===1&&this.ensureInstallation&&!this.installationInFlight&&this.now()>=this.nextInstallation){
+        this.nextInstallation=this.now()+60000;
+        this.installationInFlight=Promise.resolve().then(()=>this.ensureInstallation(this.store))
+          .then(ready=>{if(ready)this.lastCatalog=0;}).catch(()=>{})
+          .finally(()=>{this.installationInFlight=null;});
+      }
       const syncing=await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{
         if(this.executions.has(taskId)&&this.now()-(this.heartbeats.get(taskId)||0)<10000)return;
         const lease=this.store.decrypt(item.lease);

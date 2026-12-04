@@ -72,6 +72,18 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(sum(bool(x['task']) for x in claims),1)
         self.assertEqual(sum(bool(x.get('blocked')) for x in claims),1)
 
+    def test_unpaired_legacy_token_cannot_create_new_stranded_tasks(self):
+        existing,_=self.store.submit(self.ai,payload())
+        with self.store.connection() as db:
+            db.execute('UPDATE workers SET worker_hash=NULL,profile_id=NULL WHERE id=?',(self.ai['id'],))
+        old_ai=self.store.authenticate(self.created['aiToken'],'ai')
+        repeated,created=self.store.submit(old_ai,payload())
+        self.assertFalse(created);self.assertEqual(repeated['taskId'],existing['taskId'])
+        for submit in (self.store.submit,self.store.submit_batch):
+            with self.assertRaises(ApiError) as error:submit(old_ai,payload('new-unpaired-task'))
+            self.assertEqual(error.exception.status,409)
+        self.assertEqual(self.store.get_task(old_ai['id'],existing['taskId'])['status'],'queued')
+
     def test_parallel_claims_different_stores_while_same_store_waits(self):
         def for_shop(request,shop):
             body=payload(request);body['targets'][0]['shopId']=shop;return body
@@ -281,6 +293,10 @@ class HttpTests(unittest.TestCase):
     def test_http_batch_returns_one_task_per_shop_with_same_ai_token(self):
         _,created=self.call('POST','/listing/admin/workers',{'name':'窗口'},admin=True,origin=self.origin)
         body=payload('http-batch01');body['targets'].append({'shopId':'456','groupId':GROUP,'freightId':'88','count':2})
+        status,_=self.call('POST','/listing-api/v1/tasks/batch',body,auth=created['aiToken'])
+        self.assertEqual(status,409)
+        status,_=self.call('POST','/listing-api/v1/worker/pair',{'pairCode':created['pairCode'],'profileId':PROFILE})
+        self.assertEqual(status,200)
         status,first=self.call('POST','/listing-api/v1/tasks/batch',body,auth=created['aiToken'])
         self.assertEqual(status,202);self.assertEqual(len(first['tasks']),2)
         self.assertNotEqual(first['tasks'][0]['taskId'],first['tasks'][1]['taskId'])

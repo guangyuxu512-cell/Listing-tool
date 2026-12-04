@@ -9,7 +9,7 @@ import {CloudClient} from './cloud.js';
 import {listShops,listFreight} from './shops.js';
 import {inspectListingSet} from './listing-checks.js';
 import {ListingInspector} from './listing-inspector.js';
-import {assertClosureSource,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
+import {assertClosureSource,assertExpectedLibrary,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
 import {PublisherProcess} from './publisher-process.js';
@@ -549,19 +549,24 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('cloud-connect', async input => {
     requireConnectionIdle();
-    const current = await store.read();
-    const base = String(input.base || '').trim();
-    const token = String(input.token || '').trim() || store.decrypt(current.cloud.secret);
-    const cloud = new CloudClient(base, token);
-    const groups = await cloud.groups();
-    const secret = store.encrypt(token);
-    await store.update(state => {
-      if (state.cloud.base !== cloud.base || !groups.some(g=>g.id===state.selected.groupId)) state.selected.groupId='';
-      state.cloud={base:cloud.base,secret};
-    });
-    prepared=null;
-    retryResumeNow();
-    return {groups,config:await config()};
+    // A remote claim may already be awaiting a heartbeat or network response.
+    // Do not switch libraries until that operation has settled.
+    if(remoteAgent?.ticking)throw new Error('远程任务连接处理中，请稍后');
+    connecting=true;
+    try {
+      const current = await store.read();
+      const base = String(input.base || '').trim();
+      const token = String(input.token || '').trim() || store.decrypt(current.cloud.secret);
+      const cloud = new CloudClient(base, token);
+      const groups = await cloud.groups();
+      const secret = store.encrypt(token);
+      await store.update(state => {
+        if (state.cloud.base !== cloud.base || !groups.some(g=>g.id===state.selected.groupId)) state.selected.groupId='';
+        state.cloud={base:cloud.base,secret};
+      });
+      prepared=null;
+      return {groups,config:await config()};
+    } finally { connecting=false;retryResumeNow(); }
   });
   register('groups', async () => (await cloudClient()).groups());
   register('products', async input => (await cloudClient()).products(input));
@@ -664,7 +669,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const flush=()=>{if(cloud&&auth&&unsent.length){queueFeedback(cloud,auth.accountKey,checkReports(unsent,undefined,{accountKey:auth.accountKey}),event.sender);unsent=[];}};
     try {
       await carrierPreparation.stop();
-      cloud=await cloudClient();assertClosureSource(closure,cloud);auth=await vendorAuth({requireUsable:true,signal:preflightController.signal});
+      cloud=await cloudClient();assertClosureSource(closure,cloud);
+      if(event.remoteTask)assertExpectedLibrary(input.expectedLibraryBase,cloud);
+      auth=await vendorAuth({requireUsable:true,signal:preflightController.signal});
       const {vendor}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
@@ -821,10 +828,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
     canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&(!runner||typeof runner.add==='function'),
+    isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
     onLocalTask:value=>remoteTaskView.record(value),onLocalProgress:(id,value)=>remoteTaskView.progress(id,value),
-    options:{...remoteAgentOptions,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target)}:{})}});
+    options:{...remoteAgentOptions,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
+      ensureInstallation:target=>autoEnrollment.ensureBound(target)}:{})}});
   register('remote-pair',async input=>{
     requireConnectionIdle();
     await vendorAuth({refresh:true});

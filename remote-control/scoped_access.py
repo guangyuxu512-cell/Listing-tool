@@ -90,9 +90,10 @@ class ScopedAccess:
 
     def legacy_list(self):
         with self.store.connection() as db:
-            rows = db.execute('SELECT id,name FROM workers WHERE enabled=1 AND ai_cipher IS NOT NULL ORDER BY created_at,id').fetchall()
+            rows = db.execute('SELECT id,name,worker_hash,profile_id FROM workers WHERE enabled=1 AND ai_cipher IS NOT NULL ORDER BY created_at,id').fetchall()
         return [{'id': row['id'], 'name': row['name'], 'permissions': ['旧接口权限'],
-                 'windowIds': [row['id']], 'enabled': True, 'expiresAt': None, 'legacy': True}
+                 'windowIds': [row['id']], 'enabled': True, 'expiresAt': None, 'legacy': True,
+                 'paired': bool(row['worker_hash'] and row['profile_id'])}
                 for row in rows]
 
     def legacy_reveal(self, identifier):

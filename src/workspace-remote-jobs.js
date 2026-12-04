@@ -4,7 +4,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {pendingTasks,sameAccount,pendingLocks,completedHistory} from './pending.js';
 import {retryBackupJobs,readAccountJobs} from './account-journal.js';
 import {validSaleType} from './sale-mode.js';
-import {assertClosureSource,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
+import {assertClosureSource,assertExpectedLibrary,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {listShops,listFreight} from './shops.js';
 import {VendorApi} from './vendor-api.js';
 import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
@@ -54,6 +54,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const {auth,cloud,vendor,transport,template,accountDirectory:directory}=context;
       const closure=input.closure;
       assertClosureSource(closure,cloud);
+      assertExpectedLibrary(input.expectedLibraryBase,cloud);
       const refreshed=await vendorAuth({requireUsable:true,signal}),latest=await store.read();
       if(refreshed.accountKey!==auth.accountKey||latest.vendor.profileId!==vendor.profileId)
         throw new Error('聚水潭账号已切换，请重新读取登录');

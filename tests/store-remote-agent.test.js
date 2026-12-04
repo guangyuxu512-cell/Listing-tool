@@ -143,3 +143,17 @@ test('仅在中转声明支持时同步商品库地址，兼容旧中转',async(
   await f.agent.tick();await f.agent.catalogInFlight;
   assert.equal(reported[1].libraryBase,'https://library.example');
 });
+
+test('已有绑定在后台初始化设备，不阻塞已有店铺任务',async()=>{
+  const f=fixture(),client=f.agent.clientFactory();let entered,release,calls=0;
+  const started=new Promise(resolve=>{entered=resolve;}),waiting=new Promise(resolve=>{release=resolve;});
+  const original=client.heartbeat;
+  client.heartbeat=async(...args)=>({...await original(...args),installationAdoptionVersion:1});
+  f.agent.ensureInstallation=async()=>{calls++;entered();await waiting;return true;};
+  f.agent.busy=()=>false;await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await started;await settle();
+  assert.equal(f.agent.executions.size,1);assert.ok(f.agent.installationInFlight);
+  release();await f.agent.installationInFlight;assert.equal(calls,1);
+  f.releases.get(ids[0])({status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'success'}]});
+  await f.agent.executions.get(ids[0]);assert.equal(f.states.get(ids[0]).status,'completed');
+});

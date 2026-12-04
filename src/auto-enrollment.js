@@ -80,4 +80,20 @@ export class AutoEnrollment {
     });
     return saved;
   }
+  async ensureBound(store){
+    const before=await store.read(),remote=before.remote,profileId=String(before.vendor?.profileId||'').toLowerCase();
+    const owner=account(store,before);
+    if(!remote?.enabled||!remote.workerToken||!owner||remote.accountKey!==owner||remote.profileId!==profileId||!id.test(profileId))return false;
+    const install=await this.installation();
+    if(!install||this.normalizeBase(remote.base)!==install.base)return false;
+    const current=await store.read();
+    if(current.remote?.workerId!==remote.workerId||current.remote?.workerToken!==remote.workerToken||
+       current.remote?.profileId!==profileId||current.remote?.accountKey!==owner||account(store,current)!==owner)return false;
+    const secret=store.decrypt(remote.workerToken);
+    if(!workerToken.test(secret))throw new Error('原窗口凭据不可用');
+    const result=await this.clientFactory(install.base).adoptInstallationWindow(secret,
+      {installationId:install.id,installationToken:install.secret,profileId,accountKey:owner});
+    if(result?.workerId!==remote.workerId||result?.profileId!==profileId)throw new Error('原窗口接入结果无效');
+    return true;
+  }
 }

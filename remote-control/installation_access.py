@@ -37,6 +37,25 @@ class InstallationAccess:
             raise ApiError(500, '设备凭据校验失败')
         return value
 
+    def _installation(self, db, installation_id, raw):
+        if not clean_string(raw, 128) or not raw.startswith('lst_installation_'):
+            raise ApiError(401, '设备未授权')
+        install = db.execute('SELECT * FROM listing_installations WHERE id=? AND token_hash=?',
+                             (installation_id, digest(raw))).fetchone()
+        if not install:
+            raise ApiError(401, '设备未授权')
+        anchor = db.execute('''SELECT w.enabled,w.worker_hash,w.profile_id,i.profile_id AS expected_profile,i.worker_cipher
+                               FROM listing_installation_windows i JOIN workers w ON w.id=i.worker_id
+                               WHERE i.installation_id=? AND i.worker_id=?''',
+                            (installation_id, install['anchor_worker_id'])).fetchone()
+        if not anchor or not anchor['enabled'] or not anchor['worker_hash'] or anchor['profile_id'] != anchor['expected_profile']:
+            raise ApiError(409, '设备原窗口绑定不可用')
+        try:
+            self._decrypt(anchor['worker_cipher'], anchor['worker_hash'])
+        except ApiError:
+            raise ApiError(409, '设备原窗口绑定已变化') from None
+        return install
+
     def bootstrap(self, worker, raw_worker_token, body):
         if not isinstance(body, dict) or set(body) != {'installationId', 'profileId', 'accountKey'}:
             raise ApiError(400, '设备信息无效')
@@ -86,21 +105,7 @@ class InstallationAccess:
         now = int(self.store.now())
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            install = db.execute('SELECT * FROM listing_installations WHERE id=? AND token_hash=?',
-                                 (installation_id, digest(raw))).fetchone()
-            if not install:
-                raise ApiError(401, '设备未授权')
-            anchor = db.execute('''SELECT w.enabled,w.worker_hash,i.worker_cipher
-                                   FROM listing_installation_windows i
-                                   JOIN workers w ON w.id=i.worker_id
-                                   WHERE i.installation_id=? AND i.worker_id=?''',
-                                (installation_id, install['anchor_worker_id'])).fetchone()
-            if not anchor or not anchor['enabled'] or not anchor['worker_hash']:
-                raise ApiError(409, '设备原窗口绑定不可用')
-            try:
-                self._decrypt(anchor['worker_cipher'], anchor['worker_hash'])
-            except ApiError:
-                raise ApiError(409, '设备原窗口绑定已变化') from None
+            self._installation(db, installation_id, raw)
             existing = db.execute('''SELECT w.*,i.worker_cipher,i.account_key FROM listing_installation_windows i
                                      JOIN workers w ON w.id=i.worker_id
                                      WHERE i.installation_id=? AND i.profile_id=?''',
@@ -121,3 +126,32 @@ class InstallationAccess:
                            (installation_id, profile_id, worker_id, account_key,
                             self.store.vault.encrypt(worker_token.encode('ascii')).decode('ascii'), now))
         return {'workerId': worker_id, 'profileId': profile_id, 'workerToken': worker_token}
+
+    def adopt(self, worker, raw_worker_token, body):
+        """Add an already paired window without rotating its existing credentials."""
+        if not isinstance(body, dict) or set(body) != {'installationId', 'installationToken', 'profileId', 'accountKey'}:
+            raise ApiError(400, '窗口信息无效')
+        installation_id, profile_id, account_key = body['installationId'], body['profileId'], body['accountKey']
+        if not isinstance(installation_id, str) or not HEX_ID.fullmatch(installation_id):
+            raise ApiError(400, '设备标识无效')
+        if not isinstance(account_key, str) or not re.fullmatch(r'[a-f0-9]{64}', account_key):
+            raise ApiError(400, '账号标识无效')
+        with self.store.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._installation(db, installation_id, body['installationToken'])
+            current = self.store._check_worker(db, worker, profile_id)
+            old = db.execute('''SELECT * FROM listing_installation_windows
+                                WHERE worker_id=? OR (installation_id=? AND profile_id=?)''',
+                             (current['id'], installation_id, profile_id)).fetchone()
+            if old:
+                if (old['installation_id'] != installation_id or old['worker_id'] != current['id'] or
+                    old['profile_id'] != profile_id or old['account_key'] != account_key):
+                    raise ApiError(409, '原窗口绑定不一致')
+                self._decrypt(old['worker_cipher'], current['worker_hash'])
+            else:
+                db.execute('''INSERT INTO listing_installation_windows
+                              (installation_id,profile_id,worker_id,account_key,worker_cipher,created_at)
+                              VALUES(?,?,?,?,?,?)''',
+                           (installation_id, profile_id, current['id'], account_key,
+                            self.store.vault.encrypt(raw_worker_token.encode('ascii')).decode('ascii'), int(self.store.now())))
+        return {'workerId': current['id'], 'profileId': profile_id}

@@ -193,6 +193,9 @@ class Store:
             if row:
                 if row['payload_hash']!=fingerprint: raise ApiError(409,'requestId 已用于不同任务')
                 return self.task_view(row),False
+            current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
+            if not current or not current['worker_hash'] or not current['profile_id']:
+                raise ApiError(409,'窗口尚未接入，无法派发新任务')
             task_id=uuid.uuid4().hex
             db.execute("INSERT INTO tasks(id,worker_id,request_id,payload_hash,payload,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
                        (task_id,worker['id'],request_id,fingerprint,serial,now,now))
@@ -222,6 +225,9 @@ class Store:
                       for task_id in json.loads(existing['task_ids'])]
                 if any(row is None for row in rows):raise ApiError(500,'批量任务记录不完整')
                 return {'tasks':[self.task_view(row) for row in rows]},False
+            current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
+            if not current or not current['worker_hash'] or not current['profile_id']:
+                raise ApiError(409,'窗口尚未接入，无法派发新任务')
             rows=[];task_ids=[]
             for target in payload['targets']:
                 group=target['groupId'];candidates=payload['candidates']

@@ -60,6 +60,9 @@ class ScopedAccessTests(unittest.TestCase):
     def test_legacy_tokens_remain_viewable_without_exposing_them_in_lists(self):
         legacy = self.access.legacy_list()
         self.assertEqual(len(legacy), 3)
+        self.assertTrue(all(item['paired'] for item in legacy))
+        orphan = self.store.create_worker({'name': '未接入旧窗口'})
+        self.assertFalse(next(item for item in self.access.legacy_list() if item['id'] == orphan['workerId'])['paired'])
         for worker, _ in self.windows:
             self.assertNotIn(worker['aiToken'], json.dumps(legacy))
             self.assertEqual(self.access.legacy_reveal(worker['workerId'])['token'], worker['aiToken'])

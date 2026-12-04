@@ -165,6 +165,8 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 raw=self.bearer();return 200,installations.bootstrap(store.authenticate(raw,'worker'),raw,self.body()),None
             if self.command=='POST' and path==API+'/worker/installation/register':
                 return 200,installations.register(self.bearer(),self.body()),None
+            if self.command=='POST' and path==API+'/worker/installation/adopt':
+                raw=self.bearer();return 200,installations.adopt(store.authenticate(raw,'worker'),raw,self.body()),None
             if self.command=='POST' and path==API+'/worker/heartbeat':
                 heartbeat=store.heartbeat(self.auth('worker'),self.body())
                 if receipts is not None:
@@ -172,6 +174,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 if packages is not None:
                     heartbeat['listingPackageVersion']=1
                 heartbeat['scopedCatalogVersion']=1
+                heartbeat['installationAdoptionVersion']=1
                 return 200,heartbeat,None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/listing-history':

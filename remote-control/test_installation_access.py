@@ -75,6 +75,28 @@ class InstallationAccessTests(unittest.TestCase):
         self.assertEqual(conflict.exception.status, 409)
         self.assertEqual(self.store.authenticate(child['workerToken'], 'worker')['id'], child['workerId'])
 
+    def test_adopts_existing_window_without_changing_tokens_or_queued_task(self):
+        second = self.store.create_worker({'name': '旧窗口'})
+        paired = self.store.pair({'pairCode': second['pairCode'], 'profileId': 'c' * 32})
+        old_worker = self.store.authenticate(paired['workerToken'], 'worker')
+        old_ai = self.store.authenticate(second['aiToken'], 'ai')
+        body = {'requestId': 'existing-window-task-01', 'saleType': 1,
+                'targets': [{'shopId': '123', 'groupId': '12345678-1234-1234-1234-123456789012', 'freightId': '77'}]}
+        task, _ = self.store.submit(old_ai, body)
+        install = self.access.bootstrap(self.worker, self.paired['workerToken'], self.body)
+        adoption = {'installationId': self.body['installationId'], 'installationToken': install['installationToken'],
+                    'profileId': 'c' * 32, 'accountKey': 'f' * 64}
+        first = self.access.adopt(old_worker, paired['workerToken'], adoption)
+        self.assertEqual(self.access.adopt(old_worker, paired['workerToken'], adoption), first)
+        self.assertEqual(first['workerId'], second['workerId'])
+        self.assertEqual(self.store.authenticate(second['aiToken'], 'ai')['id'], second['workerId'])
+        self.assertEqual(self.store.authenticate(paired['workerToken'], 'worker')['id'], second['workerId'])
+        self.assertEqual(self.store.get_task(second['workerId'], task['taskId'])['status'], 'queued')
+        for change in ({'installationToken': 'invalid'}, {'profileId': 'd' * 32}, {'accountKey': 'a' * 64}):
+            with self.assertRaises(ApiError):
+                self.access.adopt(old_worker, paired['workerToken'], {**adoption, **change})
+        self.assertEqual(self.store.get_task(second['workerId'], task['taskId'])['status'], 'queued')
+
 
 class InstallationHttpTests(unittest.TestCase):
     def setUp(self):
@@ -106,3 +128,15 @@ class InstallationHttpTests(unittest.TestCase):
         self.assertEqual(self.call('register', install['installationToken'], window)[1], first)
         self.assertEqual(self.store.authenticate(self.paired['workerToken'], 'worker')['id'], self.anchor['workerId'])
         self.assertEqual(self.store.authenticate(first['workerToken'], 'worker')['id'], first['workerId'])
+
+    def test_http_adoption_requires_both_device_and_existing_window_credentials(self):
+        body = {'installationId': 'b' * 32, 'profileId': 'a' * 32, 'accountKey': 'e' * 64}
+        _, install = self.call('bootstrap', self.paired['workerToken'], body)
+        second = self.store.create_worker({'name': '旧窗口'})
+        paired = self.store.pair({'pairCode': second['pairCode'], 'profileId': 'c' * 32})
+        adoption = {'installationId': body['installationId'], 'installationToken': install['installationToken'],
+                    'profileId': 'c' * 32, 'accountKey': 'f' * 64}
+        self.assertEqual(self.call('adopt', second['aiToken'], adoption)[0], 401)
+        self.assertEqual(self.call('adopt', paired['workerToken'], {**adoption, 'installationToken': 'invalid'})[0], 401)
+        self.assertEqual(self.call('adopt', paired['workerToken'], adoption)[0], 200)
+        self.assertEqual(self.store.authenticate(second['aiToken'], 'ai')['id'], second['workerId'])
