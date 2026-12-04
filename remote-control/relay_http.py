@@ -10,6 +10,8 @@ from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, Ap
 from receipt_store import MAX_RECEIPT_BODY
 from listing_assets import MAX_IMAGE_BODY
 from listing_packages import ListingPackages
+from scoped_access import PERMISSIONS, ScopedAccess
+from installation_access import InstallationAccess
 
 
 class RelayHTTPServer(ThreadingHTTPServer):
@@ -20,6 +22,8 @@ class RelayHTTPServer(ThreadingHTTPServer):
 
 def make_handler(store,admin_key,public_origin,receipts=None):
     carriers=CarrierRegistry(store,ApiError)
+    scoped=ScopedAccess(store)
+    installations=InstallationAccess(store)
     packages=ListingPackages(store,receipts.policy,public_origin) if receipts is not None else None
     store.packages=packages
     class Handler(BaseHTTPRequestHandler):
@@ -44,10 +48,15 @@ def make_handler(store,admin_key,public_origin,receipts=None):
             if write and self.headers.get('Origin','')!=public_origin:
                 raise ApiError(403,'请求来源无效')
 
-        def auth(self,role):
+        def bearer(self):
             value=self.headers.get('Authorization','')
             if not value.startswith('Bearer '): raise ApiError(401,'未授权')
-            return store.authenticate(value[7:],role)
+            return value[7:]
+
+        def auth(self,role):
+            if role=='ai' and getattr(self,'scoped_worker',None) is not None:
+                return self.scoped_worker
+            return store.authenticate(self.bearer(),role)
 
         def request_bytes(self,limit):
             try: length=int(self.headers.get('Content-Length','0'))
@@ -65,6 +74,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
         def dispatch(self):
             url=urlsplit(self.path)
             path=url.path
+            self.scoped_worker=None
             if path in ('/listing/','/listing/app.js','/listing/style.css') and self.command=='GET':
                 self.admin()
                 name={'/listing/':'index.html','/listing/app.js':'app.js','/listing/style.css':'style.css'}[path]
@@ -73,6 +83,24 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 return 200,(PUBLIC_DIR/name).read_bytes(),typ
             if path.startswith(ADMIN+'/'):
                 self.admin(write=self.command!='GET')
+                if self.command=='GET' and path==ADMIN+'/ai-tokens/permissions':
+                    return 200,{'items':[{'id':key,'description':value} for key,value in PERMISSIONS.items()]},None
+                if self.command=='GET' and path==ADMIN+'/ai-tokens':return 200,{'items':scoped.list()},None
+                if self.command=='POST' and path==ADMIN+'/ai-tokens':return 201,scoped.create(self.body()),None
+                if self.command=='GET' and path==ADMIN+'/windows':
+                    now=int(store.now())
+                    with store.connection() as db:
+                        rows=db.execute('SELECT id,name,last_seen FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
+                    return 200,{'windows':[{'windowId':row['id'],'name':row['name'],
+                        'online':bool(row['last_seen'] and now-row['last_seen']<90),
+                        'receiptConfigured':bool(receipts.policy.workers.get(row['id'])) if receipts else None} for row in rows]},None
+                match=re.fullmatch(re.escape(ADMIN)+r'/ai-tokens/([a-f0-9]{32})(/reveal)?',path)
+                if match:
+                    if self.command=='POST' and match.group(2)=='/reveal':
+                        if self.body()!={}:raise ApiError(400,'请求格式无效')
+                        return 200,scoped.reveal(match.group(1)),None
+                    if self.command=='PATCH' and not match.group(2):return 200,scoped.update(match.group(1),self.body()),None
+                    if self.command=='DELETE' and not match.group(2):scoped.revoke(match.group(1));return 204,b'',None
                 if self.command=='GET' and path==ADMIN+'/config':
                     return 200,{'base':public_origin+API,'page':public_origin+'/listing/'},None
                 if self.command=='GET' and path==ADMIN+'/workers':return 200,{'workers':store.workers()},None
@@ -97,6 +125,21 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     if self.body()!={}:raise ApiError(400,'请求格式无效')
                     return 200,store.request_stop(match.group(1)),None
                 raise ApiError(404,'接口不存在')
+            if self.command=='GET' and path==API+'/windows':
+                return 200,{'windows':scoped.windows(self.bearer())},None
+            window_path=re.fullmatch(re.escape(API)+r'/windows/([a-f0-9]{32})(/.*)',path)
+            if window_path:
+                suffix=window_path.group(2);method=self.command
+                permission=None
+                if method=='GET' and suffix=='/catalog':permission='window.read'
+                elif method=='GET' and (suffix=='/tasks' or re.fullmatch(r'/tasks/[a-f0-9]{32}',suffix)):permission='task.read'
+                elif method=='POST' and suffix in ('/tasks','/tasks/batch'):permission='task.create'
+                elif method=='POST' and re.fullmatch(r'/tasks/[a-f0-9]{32}/(stop|cancel)',suffix):permission='task.stop'
+                elif method=='GET' and re.fullmatch(r'/packages/[a-f0-9]{64}',suffix):permission='package.read'
+                elif method=='POST' and suffix in ('/packages','/assets'):permission='package.write'
+                if not permission:raise ApiError(404,'接口不存在')
+                self.scoped_worker=scoped.authorize(self.bearer(),permission,window_path.group(1))
+                path=API+suffix
             if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
             if packages is not None:
                 if self.command=='POST' and path==API+'/packages':
@@ -113,6 +156,10 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     content,media_type=packages.assets.read(path[len(API+'/assets/'):])
                     return 200,content,media_type
             if self.command=='POST' and path==API+'/worker/pair':return 200,store.pair(self.body()),None
+            if self.command=='POST' and path==API+'/worker/installation/bootstrap':
+                raw=self.bearer();return 200,installations.bootstrap(store.authenticate(raw,'worker'),raw,self.body()),None
+            if self.command=='POST' and path==API+'/worker/installation/register':
+                return 200,installations.register(self.bearer(),self.body()),None
             if self.command=='POST' and path==API+'/worker/heartbeat':
                 heartbeat=store.heartbeat(self.auth('worker'),self.body())
                 if receipts is not None:
@@ -152,10 +199,14 @@ def make_handler(store,admin_key,public_origin,receipts=None):
             match=re.fullmatch(re.escape(API)+r'/worker/tasks/([a-f0-9]{32})',path)
             if self.command=='POST' and match:return 200,store.update(self.auth('worker'),match.group(1),self.body(MAX_RESULT_BODY)),None
             if self.command=='POST' and path==API+'/tasks':
-                task,created=store.submit(self.auth('ai'),self.body())
+                worker=self.auth('ai');body=self.body()
+                self.require_scoped_receipt_scope(worker,body)
+                task,created=store.submit(worker,body)
                 return (202 if created else 200),task,None
             if self.command=='POST' and path==API+'/tasks/batch':
-                batch,created=store.submit_batch(self.auth('ai'),self.body())
+                worker=self.auth('ai');body=self.body()
+                self.require_scoped_receipt_scope(worker,body)
+                batch,created=store.submit_batch(worker,body)
                 return (202 if created else 200),batch,None
             if self.command=='GET' and path==API+'/tasks':
                 worker=self.auth('ai');return 200,{'tasks':store.recent_tasks(worker['id'])},None
@@ -179,6 +230,18 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                             'lastSeen':worker['last_seen'],'catalog':json.loads(worker['catalog'])},None
             raise ApiError(404,'接口不存在')
 
+        def require_scoped_receipt_scope(self,worker,body):
+            # A new scoped AI token must not start a store whose receipts cannot be accepted.
+            # Keep legacy-token behavior unchanged, including installations without receipt support.
+            if not getattr(self,'scoped_worker',None) or receipts is None or not isinstance(body,dict):return
+            targets=body.get('targets')
+            if not isinstance(targets,list):return  # The existing validator reports malformed jobs.
+            scopes=receipts.policy.workers.get(worker['id'],{})
+            for target in targets:
+                if not isinstance(target,dict) or not isinstance(target.get('shopId'),str):return
+                if not any(target['shopId'] in shops for shops in scopes.values()):
+                    raise ApiError(403,'该窗口店铺尚未配置商品库回执范围')
+
         def run_api(self):
             try:
                 code,body,content_type=self.dispatch()
@@ -190,4 +253,6 @@ def make_handler(store,admin_key,public_origin,receipts=None):
 
         do_GET=run_api
         do_POST=run_api
+        do_PATCH=run_api
+        do_DELETE=run_api
     return Handler

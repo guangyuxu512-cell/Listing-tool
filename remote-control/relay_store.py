@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from carrier_registry import create_tables
+from scoped_access import create_tables as create_scoped_access_tables
+from installation_access import create_tables as create_installation_access_tables
 from relay_contract import (ApiError, HEX_ID, GUID, PRODUCT_ID, LEASE_SECONDS, PAIR_SECONDS,
     token, digest, encoded, clean_string, redact, clean_progress, validate_job, clean_catalog, clean_results)
 
@@ -65,6 +67,8 @@ class Store:
                 except (InvalidToken,UnicodeError,TypeError):valid=False
                 if not valid:raise ValueError('令牌加密密钥与数据库不匹配')
             create_tables(db)
+            create_scoped_access_tables(db)
+            create_installation_access_tables(db)
             if not had_outcomes:
                 for row in db.execute("SELECT id,results,updated_at FROM tasks WHERE status IN ('completed','attention') ORDER BY updated_at,rowid"):
                     self._record_outcomes(db,row['id'],json.loads(row['results']),row['updated_at'])

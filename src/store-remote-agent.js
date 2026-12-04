@@ -12,6 +12,8 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.canClaim=options.canClaim||(()=>true);this.busyShops=options.busyShops||(()=>[]);
     this.stopTask=options.stopTask||(()=>{});
     this.onLocalTask=options.onLocalTask||(()=>{});this.onLocalProgress=options.onLocalProgress||(()=>{});
+    this.enroll=options.enroll||null;this.nextEnrollment=0;
+    if(this.enroll)this.status='等待自动接入';
     this.quiescing=false;
   }
   requestStop(taskId,task){
@@ -99,7 +101,18 @@ export class StoreRemoteAgent extends RemoteAgent {
     if(this.closed||this.ticking)return;
     this.ticking=true;
     try{
-      const state=await this.state();if(!state)return;
+      let state=await this.state();
+      if(!state&&this.enroll&&this.now()>=this.nextEnrollment){
+        this.nextEnrollment=this.now()+30000;
+        await this.enroll(this.store);
+        state=await this.state();
+      }
+      if(!state){
+        if(this.enroll){const saved=await this.store.read();
+          if(saved.remote?.enabled===false)this.status='已停用';
+          else if(!saved.remote?.workerToken)this.status='等待自动接入';}
+        return;
+      }
       const active=this.activeMap(state.remote);
       const capabilities=await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
       const syncing=await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{

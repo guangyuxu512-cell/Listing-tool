@@ -1,0 +1,198 @@
+import http.client
+import concurrent.futures
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from relay_contract import ApiError
+from relay_http import RelayHTTPServer, make_handler
+from relay_store import Store
+from receipt_contract import ReceiptPolicy
+from receipt_store import ReceiptStore
+from scoped_access import ScopedAccess
+
+
+GROUP = '12345678-1234-1234-1234-123456789012'
+
+
+class ScopedAccessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.key = Fernet.generate_key()
+        self.now = 10000
+        self.path = Path(self.tmp.name) / 'listing.sqlite3'
+        self.store = Store(self.path, token_key=self.key, now=lambda: self.now)
+        self.access = ScopedAccess(self.store)
+        self.windows = []
+        for n in range(3):
+            entry = self.store.create_worker({'name': f'窗口 {n}'})
+            paired = self.store.pair({'pairCode': entry['pairCode'], 'profileId': str(n + 1) * 32})
+            self.windows.append((entry, paired))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def create(self, ids=None, permissions=None):
+        return self.access.create({'name': 'AI 一', 'permissions': permissions or ['window.read', 'task.read', 'task.create'],
+                                   'windowIds': ids, 'expiresAt': None})
+
+    def test_multiple_windows_reveal_and_edit_without_replacing_existing_tokens(self):
+        first, second, third = [item[0]['workerId'] for item in self.windows]
+        issued = self.create([first, second])
+        secret, identifier = issued['token'], issued['record']['id']
+        self.assertCountEqual([row['windowId'] for row in self.access.windows(secret)], [first, second])
+        self.assertEqual(self.access.authorize(secret, 'task.create', second)['id'], second)
+        with self.assertRaises(ApiError) as denied:
+            self.access.authorize(secret, 'task.create', third)
+        self.assertEqual(denied.exception.status, 403)
+        self.access.update(identifier, {'windowIds': [second, third]})
+        self.assertEqual(self.access.reveal(identifier)['token'], secret)
+        self.assertEqual(self.access.authorize(secret, 'task.create', third)['id'], third)
+        self.assertEqual(self.store.authenticate(self.windows[0][0]['aiToken'], 'ai')['id'], first)
+        self.assertEqual(self.store.authenticate(self.windows[0][1]['workerToken'], 'worker')['id'], first)
+        reopened = ScopedAccess(Store(self.path, token_key=self.key, now=lambda: self.now))
+        self.assertEqual(reopened.reveal(identifier)['token'], secret)
+        self.assertNotIn(secret, json.dumps(reopened.list()))
+
+    def test_scope_permissions_expiry_disable_and_revoke(self):
+        first = self.windows[0][0]['workerId']
+        issued = self.create([first], ['window.read'])
+        identifier, secret = issued['record']['id'], issued['token']
+        with self.assertRaises(ApiError) as denied:
+            self.access.authorize(secret, 'task.create', first)
+        self.assertEqual(denied.exception.status, 403)
+        self.access.update(identifier, {'enabled': False})
+        with self.assertRaises(ApiError): self.access.windows(secret)
+        self.access.update(identifier, {'enabled': True, 'expiresAt': self.now + 10})
+        self.assertEqual(len(self.access.windows(secret)), 1)
+        self.now += 10
+        with self.assertRaises(ApiError): self.access.windows(secret)
+        self.assertEqual(self.access.reveal(identifier)['token'], secret)
+        self.access.revoke(identifier)
+        with self.assertRaises(ApiError): self.access.reveal(identifier)
+
+    def test_explicit_all_windows_and_invalid_scopes(self):
+        with self.assertRaises(ApiError): self.access.create({'name': 'AI', 'permissions': ['task.read']})
+        with self.assertRaises(ApiError): self.create([])
+        with self.assertRaises(ApiError): self.create(['f' * 32])
+        with self.assertRaises(ApiError): self.create(None, ['unknown'])
+        issued = self.create(None)
+        self.assertEqual(len(self.access.windows(issued['token'])), 3)
+        restricted = self.create([self.windows[0][0]['workerId']])
+        added = self.store.create_worker({'name': '稍后接入的窗口'})
+        self.store.pair({'pairCode': added['pairCode'], 'profileId': 'e' * 32})
+        self.assertEqual(len(self.access.windows(issued['token'])), 4)
+        self.assertEqual(len(self.access.windows(restricted['token'])), 1)
+        with self.assertRaises(ApiError): self.access.authorize(restricted['token'], 'task.create', added['workerId'])
+
+
+class ScopedHttpTests(ScopedAccessTests):
+    def setUp(self):
+        super().setUp()
+        self.admin = 'synthetic-listing-admin-key-' + 'x' * 32
+        self.origin = 'https://example.test'
+        self.server = RelayHTTPServer(('127.0.0.1', 0), make_handler(self.store, self.admin, self.origin))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown(); self.server.server_close(); self.thread.join()
+        super().tearDown()
+
+    def call(self, method, path, body=None, bearer=None, admin=False, origin=None):
+        headers = {}
+        if body is not None: headers['Content-Type'] = 'application/json'; body = json.dumps(body).encode()
+        if bearer: headers['Authorization'] = 'Bearer ' + bearer
+        if admin: headers['X-Listing-Admin-Key'] = self.admin
+        if origin: headers['Origin'] = origin
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)
+        connection.request(method, path, body, headers)
+        response = connection.getresponse(); data = response.read(); connection.close()
+        return response.status, json.loads(data) if data else None
+
+    def test_scoped_api_routes_tasks_to_the_selected_window_and_keeps_legacy_working(self):
+        first, second, third = [item[0]['workerId'] for item in self.windows]
+        body = {'name': 'AI', 'permissions': ['window.read', 'task.read', 'task.create'], 'windowIds': [first, second]}
+        self.assertEqual(self.call('POST', '/listing/admin/ai-tokens', body, admin=True, origin='https://other.test')[0], 403)
+        status, issued = self.call('POST', '/listing/admin/ai-tokens', body, admin=True, origin=self.origin)
+        self.assertEqual(status, 201)
+        secret = issued['token']
+        status, listed = self.call('GET', '/listing-api/v1/windows', bearer=secret)
+        self.assertEqual(status, 200)
+        self.assertCountEqual([row['windowId'] for row in listed['windows']], [first, second])
+        payload = {'requestId': 'scope-test-001', 'saleType': 1,
+                   'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77', 'count': 1}]}
+        status, task = self.call('POST', f'/listing-api/v1/windows/{second}/tasks', payload, bearer=secret)
+        self.assertEqual((status, task['status']), (202, 'queued'))
+        self.assertEqual(self.call('GET', f'/listing-api/v1/windows/{first}/tasks/{task["taskId"]}', bearer=secret)[0], 404)
+        self.assertEqual(self.call('GET', f'/listing-api/v1/windows/{second}/tasks/{task["taskId"]}', bearer=secret)[0], 200)
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{third}/tasks', payload, bearer=secret)[0], 403)
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{second}/tasks/{task["taskId"]}/stop', {}, bearer=secret)[0], 403)
+        self.assertEqual(self.call('GET', '/listing-api/v1/catalog', bearer=self.windows[0][0]['aiToken'])[0], 200)
+        identifier = issued['record']['id']
+        self.assertEqual(self.call('POST', f'/listing/admin/ai-tokens/{identifier}/reveal', {}, admin=True, origin=self.origin)[1]['token'], secret)
+        self.assertEqual(self.call('DELETE', f'/listing/admin/ai-tokens/{identifier}', admin=True, origin=self.origin)[0], 204)
+        self.assertEqual(self.call('GET', '/listing-api/v1/windows', bearer=secret)[0], 401)
+        self.assertEqual(self.store.get_task(second, task['taskId'])['status'], 'queued')
+
+    def test_many_windows_keep_tasks_and_idempotency_isolated(self):
+        ids = [item[0]['workerId'] for item in self.windows]
+        for n in range(22):
+            worker = self.store.create_worker({'name': f'模拟窗口 {n}'})
+            self.store.pair({'pairCode': worker['pairCode'], 'profileId': f'{n + 100:032x}'})
+            ids.append(worker['workerId'])
+        secret = self.create(ids, ['window.read', 'task.create', 'task.read', 'task.stop'])['token']
+        payload = {'requestId': 'scope-many-windows-01', 'saleType': 1,
+                   'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77', 'count': 1}]}
+
+        def submit(window_id):
+            return self.call('POST', f'/listing-api/v1/windows/{window_id}/tasks', payload, bearer=secret)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            first = list(pool.map(submit, ids))
+            repeated = list(pool.map(submit, ids))
+        self.assertTrue(all(status == 202 for status, _ in first))
+        self.assertTrue(all(status == 200 for status, _ in repeated))
+        task_ids = [task['taskId'] for _, task in first]
+        self.assertEqual(len(set(task_ids)), len(ids))
+        self.assertEqual(task_ids, [task['taskId'] for _, task in repeated])
+        self.assertEqual(self.call('GET', f'/listing-api/v1/windows/{ids[1]}/tasks/{task_ids[0]}', bearer=secret)[0], 404)
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{ids[0]}/tasks/{task_ids[0]}/cancel', {}, bearer=secret)[0], 200)
+        self.assertEqual(self.call('GET', f'/listing-api/v1/windows/{ids[1]}/tasks/{task_ids[1]}', bearer=secret)[1]['status'], 'queued')
+
+    def test_existing_database_migrates_without_changing_legacy_credential_or_task(self):
+        first = self.windows[0][0]
+        worker = self.store.authenticate(first['aiToken'], 'ai')
+        payload = {'requestId': 'legacy-migration-01', 'saleType': 1,
+                   'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77', 'count': 1}]}
+        task, _ = self.store.submit(worker, payload)
+        # This isolated database simulates a pre-upgrade installation.
+        with self.store.connection() as db:
+            for name in ('listing_access_events', 'listing_access_tokens', 'listing_installation_windows', 'listing_installations'):
+                db.execute('DROP TABLE ' + name)
+        upgraded = Store(self.path, token_key=self.key, now=lambda: self.now)
+        self.assertEqual(upgraded.authenticate(first['aiToken'], 'ai')['id'], first['workerId'])
+        self.assertEqual(upgraded.get_task(first['workerId'], task['taskId'])['status'], 'queued')
+        self.assertEqual(ScopedAccess(upgraded).list(), [])
+
+    def test_unconfigured_window_cannot_silently_accept_scoped_tasks(self):
+        first, second = [item[0]['workerId'] for item in self.windows[:2]]
+        policy = ReceiptPolicy({'workers': {first: {'https://library.example': ['123']}}})
+        receipts = ReceiptStore(self.store, policy)
+        self.server.shutdown(); self.server.server_close(); self.thread.join()
+        self.server = RelayHTTPServer(('127.0.0.1', 0), make_handler(self.store, self.admin, self.origin, receipts))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start()
+        secret = self.create([first, second])['token']
+        status, data = self.call('GET', '/listing-api/v1/windows', bearer=secret)
+        self.assertEqual(status, 200)
+        self.assertEqual({row['windowId']: row['receiptConfigured'] for row in data['windows']}, {first: True, second: False})
+        payload = {'requestId': 'receipt-scope-001', 'saleType': 1,
+                   'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77', 'count': 1}]}
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{second}/tasks', payload, bearer=secret)[0], 403)
+        self.assertEqual(self.store.recent_tasks(second), [])
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{first}/tasks', payload, bearer=secret)[0], 202)
+        denied = {**payload, 'requestId': 'receipt-scope-002', 'targets': [{**payload['targets'][0], 'shopId': '456'}]}
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{first}/tasks', denied, bearer=secret)[0], 403)

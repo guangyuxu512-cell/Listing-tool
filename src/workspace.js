@@ -49,7 +49,7 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
-  remoteAgentOptions={},carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer}) {
+  remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer}) {
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -512,7 +512,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       prepared=null;
       connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();} }
+    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();
+      if(autoEnrollment&&remoteAgent){remoteAgent.nextEnrollment=0;void remoteAgent.tick();}} }
   });
   register('auto-login',async input=>{
     await loginRecovery.configure(input||{});
@@ -822,7 +823,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&(!runner||typeof runner.add==='function'),
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
-    onLocalTask:value=>remoteTaskView.record(value),onLocalProgress:(id,value)=>remoteTaskView.progress(id,value),options:remoteAgentOptions});
+    onLocalTask:value=>remoteTaskView.record(value),onLocalProgress:(id,value)=>remoteTaskView.progress(id,value),
+    options:{...remoteAgentOptions,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target)}:{})}});
   register('remote-pair',async input=>{
     requireConnectionIdle();
     await vendorAuth({refresh:true});

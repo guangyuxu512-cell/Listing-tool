@@ -25,6 +25,8 @@ export class RemoteClient {
     return result;
   }
   pair(pairCode,profileId){return this.request('/worker/pair',{body:{pairCode,profileId}});}
+  bootstrapInstallation(token,body){return this.request('/worker/installation/bootstrap',{token,body});}
+  registerInstallationWindow(token,body){return this.request('/worker/installation/register',{token,body});}
   heartbeat(token,body){return this.request('/worker/heartbeat',{token,body});}
   claim(token,profileId,options={}){return this.request('/worker/claim',{token,body:{profileId,...options}});}
   listingHistory(token,body){return this.request('/worker/listing-history',{token,body});}

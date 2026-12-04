@@ -31,8 +31,7 @@ function applyConfig(config){
   $('feishu-webhook').value='';$('feishu-webhook').placeholder=config.feishu?.configured?'已保存':'飞书机器人 Webhook';
   $('feishu-secret').value='';$('feishu-secret').placeholder=config.feishu?.hasSigningSecret?'已保存':'签名密钥（可选）';
   $('feishu-status').textContent=config.feishu?.enabled?'已启用':'未启用';
-  $('remote-base').value=config.remote?.base||'';$('remote-pair-code').value='';
-  $('remote-status').textContent=config.remote?.status||'未配对';$('remote-toggle').hidden=!config.remote?.paired;
+  $('remote-status').textContent=config.remote?.status||'等待自动接入';$('remote-toggle').hidden=!config.remote?.paired;
   $('remote-toggle').textContent=config.remote?.enabled?'停用':'启用';
   const connected=!!(config.hasVendor&&config.hasCloudToken);
   $('settings-ping').classList.toggle('hidden',!connected);
@@ -269,7 +268,6 @@ $('cloud-connect').onclick=()=>void call(publisher.cloudConnect,{base:$('cloud-b
 $('save-concurrency').onclick=()=>void call(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(applyConfig).then(()=>toast('并发设置已保存')).catch(handleError);
 $('save-feishu').onclick=()=>void call(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(applyConfig).then(()=>toast('飞书通知已保存')).catch(handleError);
 $('disable-feishu').onclick=()=>void call(publisher.feishu,{disable:true}).then(applyConfig).then(()=>toast('飞书通知已停用')).catch(handleError);
-$('remote-pair').onclick=()=>void call(publisher.remotePair,{base:$('remote-base').value,pairCode:$('remote-pair-code').value}).then(applyConfig).then(()=>toast('远程调用已配对')).catch(handleError);
 $('remote-toggle').onclick=()=>void call(publisher.remoteEnable,{enabled:!state.config.remote?.enabled}).then(applyConfig).then(()=>toast('远程调用设置已更新')).catch(handleError);
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
