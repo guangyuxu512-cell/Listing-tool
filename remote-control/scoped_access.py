@@ -88,6 +88,31 @@ class ScopedAccess:
         with self.store.connection() as db:
             return [self._view(row) for row in db.execute('SELECT * FROM listing_access_tokens ORDER BY created_at,id')]
 
+    def legacy_list(self):
+        with self.store.connection() as db:
+            rows = db.execute('SELECT id,name FROM workers WHERE enabled=1 AND ai_cipher IS NOT NULL ORDER BY created_at,id').fetchall()
+        return [{'id': row['id'], 'name': row['name'], 'permissions': ['旧接口权限'],
+                 'windowIds': [row['id']], 'enabled': True, 'expiresAt': None, 'legacy': True}
+                for row in rows]
+
+    def legacy_reveal(self, identifier):
+        if not isinstance(identifier, str) or not HEX_ID.fullmatch(identifier):
+            raise ApiError(404, '令牌不存在')
+        with self.store.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT ai_cipher,ai_hash FROM workers WHERE id=? AND enabled=1', (identifier,)).fetchone()
+            if not row or not row['ai_cipher']:
+                raise ApiError(404, '令牌不存在')
+            try:
+                secret = self.store.vault.decrypt(row['ai_cipher'].encode('ascii')).decode('ascii')
+            except (InvalidToken, UnicodeError, TypeError):
+                raise ApiError(500, '令牌读取失败') from None
+            if not hmac.compare_digest(digest(secret), row['ai_hash']):
+                raise ApiError(500, '令牌校验失败')
+            db.execute('INSERT INTO listing_access_events(token_id,action,occurred_at) VALUES(?,?,?)',
+                       (identifier, 'legacy_reveal', int(self.store.now())))
+        return {'token': secret}
+
     def create(self, body):
         if not isinstance(body, dict) or 'windowIds' not in body or set(body) - {'name', 'permissions', 'windowIds', 'expiresAt', 'enabled'}:
             raise ApiError(400, '令牌格式无效')

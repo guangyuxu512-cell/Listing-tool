@@ -57,6 +57,14 @@ class ScopedAccessTests(unittest.TestCase):
         self.assertEqual(reopened.reveal(identifier)['token'], secret)
         self.assertNotIn(secret, json.dumps(reopened.list()))
 
+    def test_legacy_tokens_remain_viewable_without_exposing_them_in_lists(self):
+        legacy = self.access.legacy_list()
+        self.assertEqual(len(legacy), 3)
+        for worker, _ in self.windows:
+            self.assertNotIn(worker['aiToken'], json.dumps(legacy))
+            self.assertEqual(self.access.legacy_reveal(worker['workerId'])['token'], worker['aiToken'])
+        with self.assertRaises(ApiError): self.access.legacy_reveal('f' * 32)
+
     def test_scope_permissions_expiry_disable_and_revoke(self):
         first = self.windows[0][0]['workerId']
         issued = self.create([first], ['window.read'])
@@ -134,6 +142,9 @@ class ScopedHttpTests(ScopedAccessTests):
         self.assertEqual(self.call('GET', '/listing-api/v1/catalog', bearer=self.windows[0][0]['aiToken'])[0], 200)
         identifier = issued['record']['id']
         self.assertEqual(self.call('POST', f'/listing/admin/ai-tokens/{identifier}/reveal', {}, admin=True, origin=self.origin)[1]['token'], secret)
+        old = self.windows[0][0]
+        self.assertNotIn(old['aiToken'], json.dumps(self.call('GET', '/listing/admin/legacy-ai-tokens', admin=True)[1]))
+        self.assertEqual(self.call('POST', f'/listing/admin/legacy-ai-tokens/{old["workerId"]}/reveal', {}, admin=True, origin=self.origin)[1]['token'], old['aiToken'])
         self.assertEqual(self.call('DELETE', f'/listing/admin/ai-tokens/{identifier}', admin=True, origin=self.origin)[0], 204)
         self.assertEqual(self.call('GET', '/listing-api/v1/windows', bearer=secret)[0], 401)
         self.assertEqual(self.store.get_task(second, task['taskId'])['status'], 'queued')
