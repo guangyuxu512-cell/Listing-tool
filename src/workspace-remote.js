@@ -30,6 +30,8 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     const latest=await store.read();
     if(latest.remote?.accountKey!==auth.accountKey || latest.vendor?.profileId!==state.remote.profileId)
       throw new Error('浏览器账号已变化');
+    if(new URL(String(latest.cloud?.base||'')).href.replace(/\/+$/,'')!==cloud.base)
+      throw new Error('商品库已变化');
     const selected=(latest.selected.shopIds||[]).map(shopId=>({shopId,...(latest.selected.shopSettings?.[shopId]||{})}))
       .filter(row=>row.groupId&&row.freightId).map(({shopId,groupId,freightId})=>({shopId,groupId,freightId}));
     return {...data,groups,selected,libraryBase:cloud.base};
