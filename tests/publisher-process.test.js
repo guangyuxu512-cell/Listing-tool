@@ -10,6 +10,7 @@ import {JOB_FILENAME} from '../src/account-journal.js';
 import {pendingLocks} from '../src/pending.js';
 
 const script=fileURLToPath(new URL('./fixtures/publisher-fake-child.cjs',import.meta.url));
+const largeScript=fileURLToPath(new URL('./fixtures/publisher-large-result-child.mjs',import.meta.url));
 const directory=()=>fs.mkdtempSync(path.join(os.tmpdir(),'publisher-worker-test-'));
 
 test('进程退出后仍等待最后的 IPC 结果，避免误报待确认',async()=>{
@@ -38,6 +39,16 @@ test('进程退出且 IPC 已断开时，即使没有 close 事件也能收尾',
   };
   const worker=new PublisherProcess({script,directory:directory(),forkChild:()=>child});
   assert.equal((await worker.run({})).tasks[0].status,'success');
+});
+
+test('连续多次传送大型最终结果后正常关闭工作进程',async t=>{
+  const dir=directory();t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  for(let index=0;index<12;index++){
+    const worker=new PublisherProcess({script:largeScript,directory:dir});
+    const job=await worker.run({});
+    assert.equal(job.status,'finished');assert.equal(job.tasks.length,1000);
+    assert.equal(job.tasks.at(-1).productId,'999');assert.equal(job.tasks[0].detail.length,900);
+  }
 });
 
 test('店铺记录损坏时保留未知结果，不把资料误当成旧固定资料',async t=>{

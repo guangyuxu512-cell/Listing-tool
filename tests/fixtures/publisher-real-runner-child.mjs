@@ -5,6 +5,7 @@ import {ConversionQueue} from '../../src/conversion-queue.js';
 import {SharedProductChecks} from '../../src/shared-product-checks.js';
 import {ProductBatchCache} from '../../src/product-batch-cache.js';
 import {mockSkuPlan} from './sku-rule-test-helper.js';
+import {sendFinalMessage} from '../../src/ipc-final-message.js';
 
 let sequence=0,runner;
 const pending=new Map();
@@ -61,10 +62,14 @@ async function start(input){
   manager=new ParallelStoreRunner({directory:input.directory,workerFactory,
     onProgress:data=>send({type:'progress',data:{...data,pid:process.pid}})});
   runner=manager;
-  const job=await manager.run({auth,prepared:input.prepared,directory:input.directory});send({type:'result',job});process.disconnect();
+  const job=await manager.run({auth,prepared:input.prepared,directory:input.directory});
+  await sendFinalMessage(process,{type:'result',job});process.disconnect();
 }
 process.on('message',message=>{
-  if(message.type==='start')start(message.input).catch(error=>{send({type:'failure',error:{message:error.message,code:error.code}});process.disconnect();});
+  if(message.type==='start')start(message.input).catch(async error=>{
+    try{await sendFinalMessage(process,{type:'failure',error:{message:error.message,code:error.code}});}catch{}
+    if(process.connected)process.disconnect();
+  });
   else if(message.type==='stop'){runner?.stop();for(const item of pending.values())item.cancel();}
   else if(message.type==='response'){
     const item=pending.get(message.id);if(!item)return;pending.delete(message.id);item.signal?.removeEventListener('abort',item.cancel);

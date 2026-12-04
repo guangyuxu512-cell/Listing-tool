@@ -15,6 +15,7 @@ import {reconcileUncertain} from './task-outcome.js';
 import {sameAccount} from './pending.js';
 import {AccountSupervisor,StoreSlots} from './account-supervisor.js';
 import {isSharedAccountStop} from './job-stop-reason.js';
+import {sendFinalMessage} from './ipc-final-message.js';
 
 let runner=null,session=null,stopped=false,started=false,completed=false,nextRequest=0,baseInput=null;
 const pending=new Map();
@@ -128,7 +129,7 @@ async function start(input){
   await supervisor.waitForIdle();
   supervisor.closing=true;
   if(failure)throw failure;
-  completed=true;send({type:'result',job});
+  completed=true;await sendFinalMessage(process,{type:'result',job});
 }
 
 process.on('message',message=>{
@@ -161,7 +162,9 @@ process.on('message',message=>{
     return;
   }
   if(message?.type==='start'){
-    start(message.input).catch(error=>send({type:'failure',error:{message:String(error?.message||'上架任务失败').slice(0,180),code:error?.code||''}}))
+    start(message.input).catch(async error=>{
+      try{await sendFinalMessage(process,{type:'failure',error:{message:String(error?.message||'上架任务失败').slice(0,180),code:error?.code||''}});}catch{}
+    })
       .finally(()=>{
         session?.close();
         if(process.connected)process.disconnect();
