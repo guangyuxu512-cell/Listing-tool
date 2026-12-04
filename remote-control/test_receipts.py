@@ -77,7 +77,7 @@ class ReceiptTests(unittest.TestCase):
         return {**created, **paired}
 
     def http(self, method, path, credential="", body=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=15)
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=getattr(self,"http_timeout",15))
         headers = {"Authorization": "Bearer " + credential}
         if body is not None:
             headers["Content-Type"] = "application/json"
