@@ -199,11 +199,38 @@ class ScopedHttpTests(ScopedAccessTests):
         secret = self.create([first, second])['token']
         status, data = self.call('GET', '/listing-api/v1/windows', bearer=secret)
         self.assertEqual(status, 200)
-        self.assertEqual({row['windowId']: row['receiptConfigured'] for row in data['windows']}, {first: True, second: False})
+        self.assertEqual({row['windowId']: row['receiptConfigured'] for row in data['windows']}, {first: False, second: False})
         payload = {'requestId': 'receipt-scope-001', 'saleType': 1,
                    'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77', 'count': 1}]}
+        # An old or not-yet-synchronized window cannot receive the new token's jobs.
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{first}/tasks', payload, bearer=secret)[0], 409)
+        for _, paired in self.windows[:2]:
+            worker = self.store.authenticate(paired['workerToken'], 'worker')
+            self.store.heartbeat(worker, {'profileId': paired['profileId'], 'catalog': {'libraryBase': 'https://library.example'}})
+        _, data = self.call('GET', '/listing-api/v1/windows', bearer=secret)
+        self.assertEqual({row['windowId']: row['receiptConfigured'] for row in data['windows']}, {first: True, second: False})
         self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{second}/tasks', payload, bearer=secret)[0], 403)
         self.assertEqual(self.store.recent_tasks(second), [])
-        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{first}/tasks', payload, bearer=secret)[0], 202)
+        status, task = self.call('POST', f'/listing-api/v1/windows/{first}/tasks', payload, bearer=secret)
+        self.assertEqual(status, 202)
+        paired = self.windows[0][1]
+        worker = self.store.authenticate(paired['workerToken'], 'worker')
+        self.assertIsNone(self.store.claim(worker, {'profileId': paired['profileId'], 'parallel': True})['task'])
+        claim = self.store.claim(worker, {'profileId': paired['profileId'], 'parallel': True, 'scopedLibraryVersion': 1})
+        self.assertEqual(claim['task']['payload']['expectedLibraryBase'], 'https://library.example')
+        self.assertEqual(claim['task']['taskId'], task['taskId'])
+        batch = {'requestId': 'receipt-batch-001', 'saleType': 1,
+                 'closure': {'batchId': GROUP, 'libraryBase': 'https://library.example'},
+                 'targets': [{'shopId': '123', 'groupId': GROUP, 'freightId': '77',
+                              'products': [{'productId': 'manual:12345678', 'productVersion': 'a' * 64,
+                                            'attemptId': '22345678-1234-1234-1234-123456789012'}]}]}
+        status, result = self.call('POST', f'/listing-api/v1/windows/{first}/tasks/batch', batch, bearer=secret)
+        self.assertEqual(status, 202)
+        with self.store.connection() as db:
+            row = db.execute('SELECT payload FROM tasks WHERE id=?', (result['tasks'][0]['taskId'],)).fetchone()
+            self.assertEqual(json.loads(row['payload'])['expectedLibraryBase'], 'https://library.example')
         denied = {**payload, 'requestId': 'receipt-scope-002', 'targets': [{**payload['targets'][0], 'shopId': '456'}]}
         self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{first}/tasks', denied, bearer=secret)[0], 403)
+        self.store.heartbeat(worker, {'profileId': paired['profileId'], 'catalog': {'libraryBase': 'https://other-library.example'}})
+        denied_base = {**payload, 'requestId': 'receipt-scope-003'}
+        self.assertEqual(self.call('POST', f'/listing-api/v1/windows/{first}/tasks', denied_base, bearer=secret)[0], 403)

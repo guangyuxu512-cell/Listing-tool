@@ -32,7 +32,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
       throw new Error('浏览器账号已变化');
     const selected=(latest.selected.shopIds||[]).map(shopId=>({shopId,...(latest.selected.shopSettings?.[shopId]||{})}))
       .filter(row=>row.groupId&&row.freightId).map(({shopId,groupId,freightId})=>({shopId,groupId,freightId}));
-    return {...data,groups,selected};
+    return {...data,groups,selected,libraryBase:cloud.base};
   }
 
   async function execute(task,hooks){
@@ -40,6 +40,10 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
     let state,maySubmit=false;
     try{
       state=await store.read();
+      const expectedLibrary=task.payload?.expectedLibraryBase;
+      if(expectedLibrary&&(await cloudClient()).base!==expectedLibrary){
+        throw new Error('商品库已变更，任务未提交');
+      }
       const auth=await vendorAuth({requireUsable:true,signal:hooks.signal});
       if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
     }catch(error){

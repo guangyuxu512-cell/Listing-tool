@@ -219,8 +219,17 @@ class ScopedAccess:
         access = self.authorize(raw, 'window.read')
         now = int(self.store.now())
         with self.store.connection() as db:
-            rows = db.execute('SELECT id,name,last_seen FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
+            rows = db.execute('SELECT id,name,last_seen,catalog FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
         return [{'windowId': row['id'], 'name': row['name'],
                  'online': bool(row['last_seen'] and now - row['last_seen'] < 90),
-                 'receiptConfigured': (bool(self.store.closure.policy.workers.get(row['id'])) if self.store.closure else None)}
+                 'receiptConfigured': self.receipt_ready(row)}
                 for row in rows if access['windowIds'] is None or row['id'] in access['windowIds']]
+
+    def receipt_ready(self, row):
+        if self.store.closure is None:
+            return None
+        try:
+            base = json.loads(row['catalog']).get('libraryBase')
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return bool(base and self.store.closure.policy.scopes(row['id'], active=True).get(base))

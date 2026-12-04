@@ -109,7 +109,7 @@ def validate_job(body):
 
 
 def clean_catalog(value):
-    if not isinstance(value,dict) or set(value)-{'shops','groups','freights','selected'}:
+    if not isinstance(value,dict) or set(value)-{'shops','groups','freights','selected','libraryBase'}:
         raise ApiError(400,'窗口资料格式无效')
     shops=value.get('shops',[]); groups=value.get('groups',[]); freights=value.get('freights',{})
     selected=value.get('selected',[])
@@ -144,7 +144,11 @@ def clean_catalog(value):
            not re.fullmatch(r'\d{1,32}',str(row.get('freightId',''))):
             raise ApiError(400,'已选配置无效')
         safe_selected.append({'shopId':str(row['shopId']),'groupId':row['groupId'],'freightId':str(row['freightId'])})
-    return {'shops':safe_shops,'groups':safe_groups,'freights':safe_freights,'selected':safe_selected}
+    result={'shops':safe_shops,'groups':safe_groups,'freights':safe_freights,'selected':safe_selected}
+    if 'libraryBase' in value:
+        from receipt_contract import library_base
+        result['libraryBase']=library_base(value['libraryBase'])
+    return result
 
 
 def clean_results(rows):

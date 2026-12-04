@@ -129,3 +129,17 @@ test('上架中刷新 AI 店铺目录不会阻塞新店任务领取',async()=>{
   for(const [id,done] of f.releases)done({status:'finished',tasks:[{shopId:id,productId:'12345678',status:'success'}]});
   await Promise.all([...f.agent.executions.values()]);
 });
+
+test('仅在中转声明支持时同步商品库地址，兼容旧中转',async()=>{
+  const f=fixture(),client=f.agent.clientFactory(),reported=[];let supported=false;
+  f.agent.busy=()=>false;f.agent.now=()=>100000;
+  f.agent.catalog=async()=>({shops:[],libraryBase:'https://library.example'});
+  client.claim=async()=>({task:null});
+  client.heartbeat=async(_token,body)=>{if(body.catalog)reported.push(body.catalog);return supported?{scopedCatalogVersion:1}:{ok:true};};
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await f.agent.catalogInFlight;
+  assert.equal(Object.hasOwn(reported[0],'libraryBase'),false);
+  supported=true;f.agent.lastCatalog=0;
+  await f.agent.tick();await f.agent.catalogInFlight;
+  assert.equal(reported[1].libraryBase,'https://library.example');
+});

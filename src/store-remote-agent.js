@@ -139,12 +139,14 @@ export class StoreRemoteAgent extends RemoteAgent {
           const current=await this.state();
           if(!current||current.remote.workerId!==state.remote.workerId||current.remote.accountKey!==state.remote.accountKey)
             throw new Error('浏览器账号已变化');
-          return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog:value});
+          const catalog=capabilities?.scopedCatalogVersion===1?value:(({libraryBase,...rest})=>rest)(value);
+          return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog});
         }).catch(()=>{this.lastCatalog=this.now()-this.catalogMs+60000;}).finally(()=>{this.catalogInFlight=null;});
       }
       const claimed=await state.client.claim(state.token,state.remote.profileId,
         {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{}),
-          ...(capabilities?.closureVersion===1&&capabilities.listingPackageVersion===1?{listingPackageVersion:1}:{})});
+          ...(capabilities?.closureVersion===1&&capabilities.listingPackageVersion===1?{listingPackageVersion:1}:{}),
+          ...(capabilities?.scopedCatalogVersion===1?{scopedLibraryVersion:1}:{})});
       const task=claimed?.task;
       if(task){
         if(!idPattern.test(String(task.taskId||''))||!leasePattern.test(String(task.lease||''))||

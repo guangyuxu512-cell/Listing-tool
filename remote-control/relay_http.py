@@ -95,10 +95,10 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 if self.command=='GET' and path==ADMIN+'/windows':
                     now=int(store.now())
                     with store.connection() as db:
-                        rows=db.execute('SELECT id,name,last_seen FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
+                        rows=db.execute('SELECT id,name,last_seen,catalog FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
                     return 200,{'windows':[{'windowId':row['id'],'name':row['name'],
                         'online':bool(row['last_seen'] and now-row['last_seen']<90),
-                        'receiptConfigured':bool(receipts.policy.workers.get(row['id'])) if receipts else None} for row in rows]},None
+                        'receiptConfigured':scoped.receipt_ready(row)} for row in rows]},None
                 match=re.fullmatch(re.escape(ADMIN)+r'/ai-tokens/([a-f0-9]{32})(/reveal)?',path)
                 if match:
                     if self.command=='POST' and match.group(2)=='/reveal':
@@ -171,6 +171,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     heartbeat['closureVersion']=1
                 if packages is not None:
                     heartbeat['listingPackageVersion']=1
+                heartbeat['scopedCatalogVersion']=1
                 return 200,heartbeat,None
             if self.command=='POST' and path==API+'/worker/claim':return 200,store.claim(self.auth('worker'),self.body()),None
             if self.command=='POST' and path==API+'/worker/listing-history':
@@ -205,13 +206,13 @@ def make_handler(store,admin_key,public_origin,receipts=None):
             if self.command=='POST' and match:return 200,store.update(self.auth('worker'),match.group(1),self.body(MAX_RESULT_BODY)),None
             if self.command=='POST' and path==API+'/tasks':
                 worker=self.auth('ai');body=self.body()
-                self.require_scoped_receipt_scope(worker,body)
-                task,created=store.submit(worker,body)
+                expected=self.require_scoped_receipt_scope(worker,body)
+                task,created=store.submit(worker,body,expected_library_base=expected)
                 return (202 if created else 200),task,None
             if self.command=='POST' and path==API+'/tasks/batch':
                 worker=self.auth('ai');body=self.body()
-                self.require_scoped_receipt_scope(worker,body)
-                batch,created=store.submit_batch(worker,body)
+                expected=self.require_scoped_receipt_scope(worker,body)
+                batch,created=store.submit_batch(worker,body,expected_library_base=expected)
                 return (202 if created else 200),batch,None
             if self.command=='GET' and path==API+'/tasks':
                 worker=self.auth('ai');return 200,{'tasks':store.recent_tasks(worker['id'])},None
@@ -238,14 +239,20 @@ def make_handler(store,admin_key,public_origin,receipts=None):
         def require_scoped_receipt_scope(self,worker,body):
             # A new scoped AI token must not start a store whose receipts cannot be accepted.
             # Keep legacy-token behavior unchanged, including installations without receipt support.
-            if not getattr(self,'scoped_worker',None) or receipts is None or not isinstance(body,dict):return
+            if not getattr(self,'scoped_worker',None) or receipts is None or not isinstance(body,dict):return None
             targets=body.get('targets')
-            if not isinstance(targets,list):return  # The existing validator reports malformed jobs.
-            scopes=receipts.policy.workers.get(worker['id'],{})
+            if not isinstance(targets,list):return None  # The existing validator reports malformed jobs.
+            try:library=json.loads(worker['catalog']).get('libraryBase')
+            except (TypeError,ValueError,AttributeError):library=None
+            if not library:raise ApiError(409,'窗口尚未同步商品库，请更新软件并等待同步')
+            closure=body.get('closure')
+            if isinstance(closure,dict) and closure.get('libraryBase')!=library:
+                raise ApiError(409,'任务商品库与窗口当前商品库不一致')
             for target in targets:
-                if not isinstance(target,dict) or not isinstance(target.get('shopId'),str):return
-                if not any(target['shopId'] in shops for shops in scopes.values()):
+                if not isinstance(target,dict) or not isinstance(target.get('shopId'),str):return None
+                if not receipts.policy.allows_new(worker['id'],library,target['shopId']):
                     raise ApiError(403,'该窗口店铺尚未配置商品库回执范围')
+            return library
 
         def run_api(self):
             try:

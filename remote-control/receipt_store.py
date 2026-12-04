@@ -20,6 +20,7 @@ SCOPE_SQL = """EXISTS (SELECT 1 FROM json_each(?) AS scope
 
 class ReceiptStore:
     def __init__(self, relay, policy):
+        policy.attach(relay)
         self.relay, self.policy = relay, policy
         self._receipt_writer = Lock()
         with relay.connection() as db:
@@ -166,9 +167,8 @@ class ReceiptStore:
         when = timestamp(body["observedAt"])
         if not matches(HEX_ID, worker) or not matches(SHOP_ID, shop) or not matches(SHOP_ID, platform):
             raise ApiError(400, "店铺标识无效")
-        if worker not in workers:
-            raise ApiError(403, "没有该窗口的绑定权限")
-        self._require_scope(worker, base, shop)
+        if not self.policy.allows_principal(workers, worker, base, shop):
+            raise ApiError(403, "没有该窗口或店铺的绑定权限")
         method, reference = body["evidenceType"], body["evidenceRef"]
         if method not in ("verified_store_link", "matched_listing_product") or not matches(REFERENCE, reference):
             raise ApiError(400, "需要可核对的店铺证据")

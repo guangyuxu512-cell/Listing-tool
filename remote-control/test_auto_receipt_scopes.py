@@ -1,0 +1,177 @@
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from installation_access import InstallationAccess
+from listing_packages import ListingPackages
+from receipt_contract import ReceiptPolicy
+from receipt_store import ReceiptStore
+from relay_contract import ApiError, digest, token
+from relay_store import Store
+from test_receipts import entry, LIBRARY, OTHER_LIBRARY, GROUP
+
+
+class AutomaticReceiptScopesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='listing-auto-scopes-')
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'listing.sqlite3'
+        self.key = Fernet.generate_key()
+        self.store = Store(self.path, token_key=self.key)
+        self.anchor = self.store.create_worker({'name': '已授权设备'})
+        self.anchor_paired = self.store.pair({'pairCode': self.anchor['pairCode'], 'profileId': 'a' * 32})
+        anchor = self.store.authenticate(self.anchor_paired['workerToken'], 'worker')
+        self.install = InstallationAccess(self.store).bootstrap(anchor, self.anchor_paired['workerToken'],
+            {'installationId': 'b' * 32, 'profileId': 'a' * 32, 'accountKey': 'e' * 64})
+        self.child = InstallationAccess(self.store).register(self.install['installationToken'],
+            {'installationId': 'b' * 32, 'profileId': 'c' * 32, 'accountKey': 'f' * 64, 'name': '新窗口'})
+        self.reader, self.narrow, self.binder = token('trace_read'), token('trace_read'), token('trace_bind')
+        self.raw = {'workers': {self.anchor['workerId']: {LIBRARY: ['11']}},
+                    'readers': [{'tokenSha256': digest(self.reader), 'workerIds': [self.anchor['workerId']]},
+                                {'tokenSha256': digest(self.narrow), 'workerIds': [self.anchor['workerId']]}],
+                    'binders': [{'tokenSha256': digest(self.binder), 'workerIds': [self.anchor['workerId']]}],
+                    'automatic': {'anchorWorkerIds': [self.anchor['workerId']],
+                                  'readerTokenSha256': [digest(self.reader)], 'binderTokenSha256': []}}
+        self.policy = ReceiptPolicy(self.raw)
+        self.receipts = ReceiptStore(self.store, self.policy)
+        self.worker = self.store.authenticate(self.child['workerToken'], 'worker')
+
+    def sync(self, shops, base=LIBRARY):
+        self.store.heartbeat(self.worker, {'profileId': 'c' * 32, 'catalog': {'libraryBase': base,
+            'shops': [{'id': shop, 'name': '测试店', 'enabled': True} for shop in shops]}})
+
+    def test_new_window_receipts_and_explicitly_authorized_reader(self):
+        self.assertFalse(self.policy.allows_new(self.child['workerId'], LIBRARY, '12'))
+        self.sync(['12', '13'])
+        self.assertTrue(self.policy.allows_new(self.child['workerId'], LIBRARY, '12'))
+        self.assertFalse(self.policy.allows_new(self.child['workerId'], LIBRARY, '14'))
+        observed = entry(shop='12')
+        result = self.receipts.ingest(self.worker, {'profileId': 'c' * 32, 'receipts': [observed]})
+        self.assertEqual(result['items'][0]['status'], 'saved')
+        readers = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        narrow = self.policy.authenticate('Bearer ' + self.narrow, 'read')
+        self.assertIn(self.child['workerId'], readers)
+        self.assertNotIn(self.child['workerId'], narrow)
+        self.assertEqual(len(self.receipts.query(readers, {'receiptId': [observed['receiptId']]})['items']), 1)
+        self.assertEqual(self.receipts.query(narrow, {'receiptId': [observed['receiptId']]})['items'], [])
+        self.assertNotIn(self.child['workerId'], self.policy.authenticate('Bearer ' + self.binder, 'bind'))
+
+    def test_existing_window_new_shop_does_not_expand_other_readers_or_binders(self):
+        anchor = self.store.authenticate(self.anchor_paired['workerToken'], 'worker')
+        self.store.heartbeat(anchor, {'profileId': 'a' * 32, 'catalog': {'libraryBase': LIBRARY,
+            'shops': [{'id': '99', 'name': '新店', 'enabled': True}]}})
+        self.assertTrue(self.policy.allows_new(self.anchor['workerId'], LIBRARY, '99'))
+        observed = entry(shop='99')
+        self.assertEqual(self.receipts.ingest(anchor, {'profileId': 'a' * 32, 'receipts': [observed]})['items'][0]['status'], 'saved')
+        full = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        narrow = self.policy.authenticate('Bearer ' + self.narrow, 'read')
+        binder = self.policy.authenticate('Bearer ' + self.binder, 'bind')
+        self.assertEqual(len(self.receipts.query(full, {'receiptId': [observed['receiptId']]})['items']), 1)
+        self.assertEqual(self.receipts.query(narrow, {'receiptId': [observed['receiptId']]})['items'], [])
+        self.assertFalse(self.policy.allows_principal(binder, self.anchor['workerId'], LIBRARY, '99'))
+
+    def test_removed_shop_cannot_receive_new_tasks_but_pending_receipts_and_history_survive(self):
+        self.sync(['12', '13'])
+        self.sync(['13'])
+        self.assertFalse(self.policy.allows_new(self.child['workerId'], LIBRARY, '12'))
+        self.assertTrue(self.policy.allows(self.child['workerId'], LIBRARY, '12'))
+        observed = entry(shop='12')
+        self.assertEqual(self.receipts.ingest(self.worker, {'profileId': 'c' * 32, 'receipts': [observed]})['items'][0]['status'], 'saved')
+        reopened = Store(self.path, token_key=self.key)
+        policy = ReceiptPolicy(self.raw); receipts = ReceiptStore(reopened, policy)
+        readers = policy.authenticate('Bearer ' + self.reader, 'read')
+        self.assertEqual(len(receipts.query(readers, {'receiptId': [observed['receiptId']]})['items']), 1)
+
+    def test_new_window_closed_loop_task_and_result_reach_authorized_reader(self):
+        self.sync(['12'])
+        body = {'requestId': 'auto-receipt-batch-01', 'saleType': 1,
+                'closure': {'batchId': GROUP, 'libraryBase': LIBRARY},
+                'targets': [{'shopId': '12', 'groupId': GROUP, 'freightId': '77',
+                             'products': [{'productId': 'manual:12345678', 'productVersion': 'a' * 64,
+                                           'attemptId': '22345678-1234-1234-1234-123456789012'}]}]}
+        batch, created = self.store.submit_batch(self.worker, body, expected_library_base=LIBRARY)
+        self.assertTrue(created)
+        task_id = batch['tasks'][0]['taskId']
+        claimed = self.store.claim(self.worker, {'profileId': 'c' * 32, 'parallel': True,
+                                                 'closureVersion': 1, 'scopedLibraryVersion': 1})
+        self.assertEqual(claimed['task']['taskId'], task_id)
+        observed = entry(shop='12', task_id=task_id, sale=1, version='a' * 64)
+        response = self.receipts.ingest(self.worker, {'profileId': 'c' * 32, 'receipts': [observed]})
+        self.assertEqual(response['items'][0]['status'], 'saved')
+        readers = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        result = self.receipts.closure.read_events(readers, {'libraryBase': [LIBRARY]})
+        self.assertEqual(len(result['items']), 1)
+        self.assertEqual(result['items'][0]['workerId'], self.child['workerId'])
+        self.assertEqual(result['items'][0]['productId'], observed['productId'])
+
+    def test_package_permissions_follow_current_shop_while_existing_package_remains_readable(self):
+        self.sync(['12'])
+        packages = ListingPackages(self.store, self.policy, 'https://relay.example')
+        item = {'shopId': '12', 'groupId': GROUP, 'productId': 'manual:12345678',
+                'productVersion': 'a' * 64, 'sourcePlatform': 'jushuitan', 'sourceProductId': '',
+                'mainImageUrls': ['https://images.example/1.jpg', 'https://images.example/2.jpg', 'https://images.example/3.jpg']}
+        body = {'batchId': GROUP, 'libraryBase': LIBRARY, 'packages': [item]}
+        package_id = packages.prepare(self.child['workerId'], body)['packages'][0]['packageId']
+        self.sync([])
+        with self.assertRaises(ApiError): packages.prepare(self.child['workerId'], body)
+        self.assertEqual(packages.read(self.child['workerId'], package_id)['packageId'], package_id)
+        with self.store.connection() as db:
+            with self.assertRaises(ApiError):
+                packages.for_dispatch(db, self.child['workerId'], package_id, LIBRARY, GROUP, '12', GROUP)
+
+    def test_ten_windows_and_fifty_shops_each_keep_scopes_separate(self):
+        registrations = []
+        for index in range(10):
+            profile = f'{index + 100:032x}'
+            child = InstallationAccess(self.store).register(self.install['installationToken'],
+                {'installationId': 'b' * 32, 'profileId': profile, 'accountKey': f'{index + 100:064x}', 'name': f'窗口 {index}'})
+            registrations.append((profile, child))
+
+        def report(item):
+            index, (profile, child) = item
+            worker = self.store.authenticate(child['workerToken'], 'worker')
+            shops = [{'id': str(100000 + index * 100 + n), 'name': '测试店', 'enabled': True} for n in range(50)]
+            self.store.heartbeat(worker, {'profileId': profile, 'catalog': {'libraryBase': LIBRARY, 'shops': shops}})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(report, enumerate(registrations)))
+        for index, (_, child) in enumerate(registrations):
+            worker_id = child['workerId']
+            self.assertEqual(len(self.policy.scopes(worker_id, active=True)[LIBRARY]), 50)
+            self.assertTrue(self.policy.allows_new(worker_id, LIBRARY, str(100000 + index * 100)))
+            self.assertFalse(self.policy.allows_new(worker_id, LIBRARY, str(100000 + ((index + 1) % 10) * 100)))
+
+        def send(item):
+            index, (profile, child) = item
+            worker = self.store.authenticate(child['workerToken'], 'worker')
+            observation = entry(shop=str(100000 + index * 100))
+            result = self.receipts.ingest(worker, {'profileId': profile, 'receipts': [observation]})
+            return result['items'][0]['status']
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(send, enumerate(registrations))), ['saved'] * 10)
+        readers = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        narrow = self.policy.authenticate('Bearer ' + self.narrow, 'read')
+        query = {'libraryBase': [LIBRARY], 'productId': ['manual:12345678']}
+        self.assertEqual(len(self.receipts.query(readers, query)['items']), 10)
+        self.assertEqual(self.receipts.query(narrow, query)['items'], [])
+
+    def test_unknown_library_wrong_installation_and_changed_binding_are_not_granted(self):
+        self.sync(['12'], base=OTHER_LIBRARY)
+        self.assertFalse(self.policy.allows_new(self.child['workerId'], OTHER_LIBRARY, '12'))
+        outsider = self.store.create_worker({'name': '无授权设备'})
+        paired = self.store.pair({'pairCode': outsider['pairCode'], 'profileId': 'd' * 32})
+        other = self.store.authenticate(paired['workerToken'], 'worker')
+        self.store.heartbeat(other, {'profileId': 'd' * 32, 'catalog': {'libraryBase': LIBRARY,
+            'shops': [{'id': '12', 'name': '测试店', 'enabled': True}]}})
+        self.assertFalse(self.policy.allows_new(outsider['workerId'], LIBRARY, '12'))
+        self.sync(['12'])
+        self.assertTrue(self.policy.allows_new(self.child['workerId'], LIBRARY, '12'))
+        self.store.rotate(self.child['workerId'], 'pair')
+        self.assertFalse(self.policy.allows_new(self.child['workerId'], LIBRARY, '12'))
+
+    def test_invalid_automatic_configuration_is_rejected(self):
+        for config in ({'anchorWorkerIds': ['a' * 32]}, {'readerTokenSha256': ['f' * 64]}, {'unknown': []}):
+            with self.assertRaises(ValueError): ReceiptPolicy({**self.raw, 'automatic': config})
