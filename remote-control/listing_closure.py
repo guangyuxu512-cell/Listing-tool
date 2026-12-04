@@ -91,7 +91,7 @@ class ListingClosure:
 
     def assign(self, db, worker, scope, target, sale_type, task_id):
         base, batch, shop = scope["libraryBase"], scope["batchId"], target["shopId"]
-        if not self.policy.allows(worker, base, shop):
+        if not self.policy.allows_new(worker, base, shop):
             raise ApiError(403, "此窗口无权为该商品库或店铺派发闭环任务")
         for item in target["products"]:
             product = item["productId"]
@@ -190,7 +190,7 @@ class ListingClosure:
         if set(params) - {"libraryBase","after","limit"} or "libraryBase" not in params or any(len(values) != 1 for values in params.values()):
             raise ApiError(400, "闭环回执查询参数无效")
         base = library_base(params["libraryBase"][0])
-        if not any(base in self.policy.workers[worker] for worker in workers):
+        if not any(base in self.policy.scopes(worker, include_automatic=getattr(workers,'include_automatic',False)) for worker in workers):
             raise ApiError(403, "没有该商品库的回执读取权限")
         after, limit = params.get("after", ["0"])[0], params.get("limit", ["100"])[0]
         if not re.fullmatch(r"[0-9]{1,18}", after) or not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 200:

@@ -10,6 +10,10 @@ export function assertClosureSource(closure,cloud){
   if(closure&&closure.libraryBase!==cloud.base)throw new Error('闭环任务与当前商品库地址不一致');
 }
 
+export function assertExpectedLibrary(expected,cloud){
+  if(expected&&expected!==cloud.base)throw new Error('商品库已变更，任务未提交');
+}
+
 export function streamListingResults(plan){
   return plan.map(target=>({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
     reports:target.productIds.map(id=>({id,title:'',issues:[],pendingCheck:true}))}));

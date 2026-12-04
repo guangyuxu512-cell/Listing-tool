@@ -111,12 +111,19 @@ def clean_receipt(row):
     return {**row, "observedAt": observed, "submittedAt": submitted}
 
 
+class AuthorizedWorkers(frozenset):
+    def __new__(cls, values, *, include_automatic=False):
+        result = super().__new__(cls, values)
+        result.include_automatic = include_automatic
+        return result
+
+
 class ReceiptPolicy:
     """Per-worker library/shop access plus separate read and reconciliation roles."""
     def __init__(self, raw):
         self.workers = {}
         self.credentials = {}
-        if not isinstance(raw, dict) or set(raw) - {"workers", "readers", "binders"}:
+        if not isinstance(raw, dict) or set(raw) - {"workers", "readers", "binders", "automatic"}:
             raise ValueError("上架回执授权配置无效")
         workers = raw.get("workers", {})
         if not isinstance(workers, dict):
@@ -145,13 +152,54 @@ class ReceiptPolicy:
                     not all(matches(HEX_ID, worker) and worker in self.workers for worker in entry["workerIds"])):
                     raise ValueError("上架溯源凭据配置无效")
                 self.credentials[entry["tokenSha256"]] = (role, frozenset(entry["workerIds"]))
+        automatic = raw.get('automatic', {})
+        if not isinstance(automatic, dict) or set(automatic) - {'anchorWorkerIds', 'readerTokenSha256', 'binderTokenSha256'}:
+            raise ValueError('自动回执授权配置无效')
+        anchors, readers, binders = (automatic.get(key, []) for key in ('anchorWorkerIds', 'readerTokenSha256', 'binderTokenSha256'))
+        if (not all(isinstance(value, list) for value in (anchors, readers, binders)) or
+            any(not matches(HEX_ID, item) or item not in self.workers for item in anchors) or
+            any(not matches(HASH, item) or item not in self.credentials or self.credentials[item][0] != 'read' for item in readers) or
+            any(not matches(HASH, item) or item not in self.credentials or self.credentials[item][0] != 'bind' for item in binders)):
+            raise ValueError('自动回执授权配置无效')
+        self.auto_anchors = frozenset(anchors)
+        self.auto_readers, self.auto_binders = frozenset(readers), frozenset(binders)
+        if any(not (self.credentials[item][1] & self.auto_anchors) for item in self.auto_readers | self.auto_binders):
+            raise ValueError('自动回执读取凭据没有获授权的设备')
+        self.auto = None
 
     @classmethod
     def read(cls, file):
         return cls(json.loads(Path(file).read_text(encoding="utf-8")) if file else {})
 
+    def attach(self, store):
+        if self.auto_anchors:
+            from auto_receipt_scopes import AutoReceiptScopes
+            self.auto = AutoReceiptScopes(store, self)
+
     def allows(self, worker, base, shop):
-        return shop in self.workers.get(worker, {}).get(base, ())
+        return shop in self.workers.get(worker, {}).get(base, ()) or bool(self.auto and self.auto.allows(worker, base, shop, active=False))
+
+    def allows_new(self, worker, base, shop):
+        return shop in self.workers.get(worker, {}).get(base, ()) or bool(self.auto and self.auto.allows(worker, base, shop, active=True))
+
+    def scopes(self, worker, *, active=False, include_automatic=True):
+        result = {base: set(shops) for base, shops in self.workers.get(worker, {}).items()}
+        if self.auto and include_automatic:
+            for base, shops in self.auto.scopes(worker, active=active).items():
+                result.setdefault(base, set()).update(shops)
+        return result
+
+    def allows_principal(self, workers, worker, base, shop):
+        if worker not in workers:
+            return False
+        if shop in self.workers.get(worker, {}).get(base, ()):
+            return True
+        return bool(getattr(workers, 'include_automatic', False) and self.auto and
+                    self.auto.allows(worker, base, shop, active=False))
+
+    def sync_catalog(self, db, worker, catalog):
+        if self.auto:
+            self.auto.sync(db, worker, catalog)
 
     def authenticate(self, header, role):
         if not header.startswith("Bearer ") or not clean_string(header[7:], 200):
@@ -161,10 +209,14 @@ class ReceiptPolicy:
             if hmac.compare_digest(hashed, expected):
                 if allowed_role != role:
                     raise ApiError(403, "上架溯源权限不足")
-                return workers
+                permitted = self.auto_readers if role == 'read' else self.auto_binders
+                if self.auto and expected in permitted:
+                    return AuthorizedWorkers(workers | self.auto.children(workers), include_automatic=True)
+                return AuthorizedWorkers(workers)
         raise ApiError(401, "未授权")
 
     def filters(self, workers):
         return json.dumps([{"worker": worker, "base": base, "shop": shop}
-                           for worker in workers for base, shops in self.workers[worker].items()
+                           for worker in workers for base, shops in self.scopes(
+                               worker, include_automatic=getattr(workers, 'include_automatic', False)).items()
                            for shop in sorted(shops)])

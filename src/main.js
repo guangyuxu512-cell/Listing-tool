@@ -10,6 +10,7 @@ import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {startupWindows} from './resume-windows.js';
+import {AutoEnrollment} from './auto-enrollment.js';
 import designTokens from '../ui/theme-tokens.cjs';
 
 app.setName('jushuitan-douyin-publisher');
@@ -23,7 +24,7 @@ const workspaces=new Map(),profileClaims=new Set(),publishCoordinator=new Publis
 const tabs=new WorkspaceTabs(snapshot=>{
   for(const {view} of tabs.items.values())if(!view.webContents.isDestroyed())view.webContents.send('publisher:tabs',snapshot);
 });
-let rootWindow=null,rootStore,dataRoot,legacyOwner,ipcRegistered=false;
+let rootWindow=null,rootStore,dataRoot,legacyOwner,ipcRegistered=false,autoEnrollment=null;
 const engineDirectory=path.join(__dirname,'engine');
 const templatePath=path.join(engineDirectory,'shelves_target.json');
 const profileKey=id=>String(id||'').toLowerCase();
@@ -118,7 +119,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
     directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,buildPayload,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
-    carrierPreparationEnabled:true,
+    carrierPreparationEnabled:true,autoEnrollment,
     publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
   workspaces.set(view.webContents.id,workspace);
   tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,
@@ -164,6 +165,7 @@ app.on('second-instance',()=>{if(rootWindow)showWindow();else if(rootStore)creat
 app.whenReady().then(async()=>{
   Menu.setApplicationMenu(null);
   dataRoot=app.getPath('userData');rootStore=new StateStore(dataRoot,safeStorage);
+  autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
   const old=await rootStore.read();
   try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}
   createWindow();

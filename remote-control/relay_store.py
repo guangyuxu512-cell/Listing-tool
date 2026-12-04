@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from carrier_registry import create_tables
+from scoped_access import create_tables as create_scoped_access_tables
+from installation_access import create_tables as create_installation_access_tables
 from relay_contract import (ApiError, HEX_ID, GUID, PRODUCT_ID, LEASE_SECONDS, PAIR_SECONDS,
     token, digest, encoded, clean_string, redact, clean_progress, validate_job, clean_catalog, clean_results)
 
@@ -65,6 +67,8 @@ class Store:
                 except (InvalidToken,UnicodeError,TypeError):valid=False
                 if not valid:raise ValueError('令牌加密密钥与数据库不匹配')
             create_tables(db)
+            create_scoped_access_tables(db)
+            create_installation_access_tables(db)
             if not had_outcomes:
                 for row in db.execute("SELECT id,results,updated_at FROM tasks WHERE status IN ('completed','attention') ORDER BY updated_at,rowid"):
                     self._record_outcomes(db,row['id'],json.loads(row['results']),row['updated_at'])
@@ -177,8 +181,10 @@ class Store:
                      'catalog':json.loads(row['catalog']),'aiToken':ai})
             return workers
 
-    def submit(self, worker, body):
-        request_id,payload=validate_job(body); serial=encoded(payload); fingerprint=digest(serial); now=int(self.now())
+    def submit(self, worker, body, *, expected_library_base=None):
+        request_id,payload=validate_job(body)
+        if expected_library_base is not None:payload['expectedLibraryBase']=expected_library_base
+        serial=encoded(payload); fingerprint=digest(serial); now=int(self.now())
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE'); self._expire(db,now)
             if db.execute('SELECT 1 FROM task_batches WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone():
@@ -187,13 +193,16 @@ class Store:
             if row:
                 if row['payload_hash']!=fingerprint: raise ApiError(409,'requestId 已用于不同任务')
                 return self.task_view(row),False
+            current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
+            if not current or not current['worker_hash'] or not current['profile_id']:
+                raise ApiError(409,'窗口尚未接入，无法派发新任务')
             task_id=uuid.uuid4().hex
             db.execute("INSERT INTO tasks(id,worker_id,request_id,payload_hash,payload,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
                        (task_id,worker['id'],request_id,fingerprint,serial,now,now))
             row=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
         return self.task_view(row),True
 
-    def submit_batch(self,worker,body):
+    def submit_batch(self,worker,body,*,expected_library_base=None):
         closure=self.closure
         closed_loop = closure is not None and isinstance(body,dict) and 'closure' in body
         if closed_loop and self.packages is not None:
@@ -203,6 +212,7 @@ class Store:
         else:
             validator=closure.validate_batch if closed_loop else validate_job
             request_id,payload=validator(body)
+        if expected_library_base is not None:payload['expectedLibraryBase']=expected_library_base
         fingerprint=digest(encoded(payload)); now=int(self.now())
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE');self._expire(db,now)
@@ -215,11 +225,15 @@ class Store:
                       for task_id in json.loads(existing['task_ids'])]
                 if any(row is None for row in rows):raise ApiError(500,'批量任务记录不完整')
                 return {'tasks':[self.task_view(row) for row in rows]},False
+            current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
+            if not current or not current['worker_hash'] or not current['profile_id']:
+                raise ApiError(409,'窗口尚未接入，无法派发新任务')
             rows=[];task_ids=[]
             for target in payload['targets']:
                 group=target['groupId'];candidates=payload['candidates']
                 child={'saleType':payload['saleType'],'targets':[target],'allowRepeat':payload['allowRepeat'],
                        'candidates':{group:candidates[group]} if group in candidates else {}}
+                if expected_library_base is not None:child['expectedLibraryBase']=expected_library_base
                 if closed_loop:
                     child['closure']=payload['closure']
                     child['candidates']={group:[item['productId'] for item in target['products']]}
@@ -281,7 +295,9 @@ class Store:
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE');self._expire(db,now);self._check_worker(db,worker,profile)
             if catalog is None: db.execute('UPDATE workers SET last_seen=? WHERE id=?',(now,worker['id']))
-            else: db.execute('UPDATE workers SET last_seen=?,catalog=? WHERE id=?',(now,encoded(catalog),worker['id']))
+            else:
+                db.execute('UPDATE workers SET last_seen=?,catalog=? WHERE id=?',(now,encoded(catalog),worker['id']))
+                if self.closure:self.closure.policy.sync_catalog(db,worker['id'],catalog)
             if 'taskId' in body or 'lease' in body:
                 task_id,lease=body.get('taskId'),body.get('lease')
                 if not isinstance(task_id,str) or not HEX_ID.fullmatch(task_id) or not clean_string(lease,128):
@@ -295,7 +311,7 @@ class Store:
         return {'ok':True}
 
     def claim(self,worker,body):
-        if not isinstance(body,dict) or set(body)-{'profileId','parallel','busyShops','closureVersion','listingPackageVersion'} or 'profileId' not in body:
+        if not isinstance(body,dict) or set(body)-{'profileId','parallel','busyShops','closureVersion','listingPackageVersion','scopedLibraryVersion'} or 'profileId' not in body:
             raise ApiError(400,'领取信息无效')
         closure_version=body.get('closureVersion',0)
         if type(closure_version) is not int or closure_version not in (0,1):
@@ -303,6 +319,9 @@ class Store:
         package_version=body.get('listingPackageVersion',0)
         if type(package_version) is not int or package_version not in (0,1) or package_version>closure_version:
             raise ApiError(400,'资料包接收版本无效')
+        scoped_version=body.get('scopedLibraryVersion',0)
+        if type(scoped_version) is not int or scoped_version not in (0,1):
+            raise ApiError(400,'领取信息无效')
         parallel=body.get('parallel',False)
         busy_shops=body.get('busyShops',[])
         if type(parallel) is not bool or not isinstance(busy_shops,list) or len(busy_shops)>100 or \
@@ -324,8 +343,9 @@ class Store:
                     global_occupied.update(str(target['shopId']) for target in json.loads(active['payload'])['targets'])
                 queued=db.execute("""SELECT * FROM tasks WHERE worker_id=? AND status='queued'
                                      AND (?=1 OR json_type(payload,'$.closure') IS NULL)
-                                     AND (?=1 OR json_type(payload,'$.listingPackageVersion') IS NULL) ORDER BY created_at,rowid""",
-                                  (worker['id'],closure_version,package_version if self.packages is not None else 0))
+                                     AND (?=1 OR json_type(payload,'$.listingPackageVersion') IS NULL)
+                                     AND (?=1 OR json_type(payload,'$.expectedLibraryBase') IS NULL) ORDER BY created_at,rowid""",
+                                  (worker['id'],closure_version,package_version if self.packages is not None else 0,scoped_version))
                 row=None
                 for candidate in queued:
                     shops={str(target['shopId']) for target in json.loads(candidate['payload'])['targets']}
@@ -336,8 +356,9 @@ class Store:
                         row=candidate;break
             else:
                 row=db.execute("""SELECT * FROM tasks WHERE worker_id=? AND status='queued'
-                                  AND json_type(payload,'$.closure') IS NULL ORDER BY created_at,rowid LIMIT 1""",
-                               (worker['id'],)).fetchone()
+                                  AND json_type(payload,'$.closure') IS NULL
+                                  AND (?=1 OR json_type(payload,'$.expectedLibraryBase') IS NULL) ORDER BY created_at,rowid LIMIT 1""",
+                               (worker['id'],scoped_version)).fetchone()
             if not row: return {'task':None}
             payload=json.loads(row['payload'])
             if payload.get('listingPackageVersion')==1:

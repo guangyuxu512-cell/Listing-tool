@@ -56,13 +56,13 @@ class ListingPackages:
                 )
             """)
 
-    def _require_scope(self, worker, library, shop):
-        if not self.policy.allows(worker,library,shop):
+    def _require_scope(self, worker, library, shop, *, active=False):
+        if not (self.policy.allows_new(worker,library,shop) if active else self.policy.allows(worker,library,shop)):
             raise ApiError(403,"此窗口无权准备或使用该商品库的店铺资料包")
 
     def upload(self, worker, base, content, media_type):
         library = library_base(base)
-        if library not in self.policy.workers.get(worker,{}):
+        if library not in self.policy.scopes(worker,active=True):
             raise ApiError(403,"此窗口无权为该商品库上传素材")
         return self.assets.upload(library,content,media_type)
 
@@ -81,7 +81,7 @@ class ListingPackages:
                 not matches(HASH,item["productVersion"]) or not matches(SOURCE,item["sourcePlatform"]) or
                 (item["sourceProductId"] != "" and not clean_string(item["sourceProductId"],200))):
                 raise ApiError(400,"资料包的商品、来源或店铺标识无效")
-            self._require_scope(worker,library,item["shopId"])
+            self._require_scope(worker,library,item["shopId"],active=True)
             clean_image_urls(item["mainImageUrls"])
             packet = {**item,"batchId":batch,"libraryBase":library,"schemaVersion":1}
             staged.append((digest(encoded(packet)),packet))
@@ -113,6 +113,7 @@ class ListingPackages:
 
     def for_dispatch(self, db, worker, package_id, library, batch, shop, group):
         packet = self.get(db,worker,package_id)
+        self._require_scope(worker,packet["libraryBase"],packet["shopId"],active=True)
         if (packet["libraryBase"],packet["batchId"],packet["shopId"],packet["groupId"]) != (library,batch,shop,group):
             raise ApiError(409,"资料包与本次商品库、批次、店铺或分组不一致")
         return packet

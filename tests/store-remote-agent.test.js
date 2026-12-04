@@ -129,3 +129,46 @@ test('上架中刷新 AI 店铺目录不会阻塞新店任务领取',async()=>{
   for(const [id,done] of f.releases)done({status:'finished',tasks:[{shopId:id,productId:'12345678',status:'success'}]});
   await Promise.all([...f.agent.executions.values()]);
 });
+
+test('仅在中转声明支持时同步商品库地址，兼容旧中转',async()=>{
+  const f=fixture(),client=f.agent.clientFactory(),reported=[];let supported=false;
+  f.agent.busy=()=>false;f.agent.now=()=>100000;
+  f.agent.catalog=async()=>({shops:[],libraryBase:'https://library.example'});
+  client.claim=async()=>({task:null});
+  client.heartbeat=async(_token,body)=>{if(body.catalog)reported.push(body.catalog);return supported?{scopedCatalogVersion:1}:{ok:true};};
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await f.agent.catalogInFlight;
+  assert.equal(Object.hasOwn(reported[0],'libraryBase'),false);
+  supported=true;f.agent.lastCatalog=0;
+  await f.agent.tick();await f.agent.catalogInFlight;
+  assert.equal(reported[1].libraryBase,'https://library.example');
+});
+
+test('已有绑定在后台初始化设备，不阻塞已有店铺任务',async()=>{
+  const f=fixture(),client=f.agent.clientFactory();let entered,release,calls=0;
+  const started=new Promise(resolve=>{entered=resolve;}),waiting=new Promise(resolve=>{release=resolve;});
+  const original=client.heartbeat;
+  client.heartbeat=async(...args)=>({...await original(...args),installationAdoptionVersion:1});
+  f.agent.ensureInstallation=async()=>{calls++;entered();await waiting;return true;};
+  f.agent.busy=()=>false;await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await started;await settle();
+  assert.equal(f.agent.executions.size,1);assert.ok(f.agent.installationInFlight);
+  release();await f.agent.installationInFlight;assert.equal(calls,1);
+  f.releases.get(ids[0])({status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'success'}]});
+  await f.agent.executions.get(ids[0]);assert.equal(f.states.get(ids[0]).status,'completed');
+});
+
+test('设备绑定冲突明确显示，恢复后清除提示',async()=>{
+  const f=fixture(),client=f.agent.clientFactory(),messages=[];let now=100000,conflict=true;
+  f.agent.now=()=>now;f.agent.busy=()=>false;f.agent.onInstallationStatus=status=>messages.push(status);
+  const heartbeat=client.heartbeat;
+  client.heartbeat=async(...args)=>({...await heartbeat(...args),installationAdoptionVersion:1});
+  client.claim=async()=>({task:null});
+  f.agent.ensureInstallation=async()=>{if(conflict){const error=new Error('冲突');error.status=409;throw error;}return true;};
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await f.agent.installationInFlight;
+  assert.equal(f.agent.installationStatus,'设备接入冲突，请核对原绑定');
+  conflict=false;now+=60001;await f.agent.tick();await f.agent.installationInFlight;
+  assert.equal(f.agent.installationStatus,'');assert.equal(messages[0],'设备接入冲突，请核对原绑定');
+  assert.equal(messages.at(-1),'已连接');
+});
