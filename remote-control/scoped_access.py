@@ -184,15 +184,31 @@ class ScopedAccess:
         return {'record': self._view(row)}
 
     def revoke(self, identifier):
+        if not isinstance(identifier, str) or not HEX_ID.fullmatch(identifier):
+            raise ApiError(404, '令牌不存在')
         now = int(self.store.now())
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = self._row(db, identifier)
-            if row['revoked_at'] is None:
+            row = db.execute('SELECT * FROM listing_access_tokens WHERE id=?', (identifier,)).fetchone()
+            legacy = db.execute('SELECT id,ai_cipher FROM workers WHERE id=? AND enabled=1', (identifier,)).fetchone()
+            if row and legacy and legacy['ai_cipher']:
+                raise ApiError(409, '令牌标识冲突，请联系管理员')
+            if row and row['revoked_at'] is None:
                 db.execute('UPDATE listing_access_tokens SET revoked_at=?,enabled=0,updated_at=? WHERE id=?',
                            (now, now, identifier))
                 db.execute('INSERT INTO listing_access_events(token_id,action,occurred_at) VALUES(?,?,?)',
                            (identifier, 'revoke', now))
+            elif not row and legacy and legacy['ai_cipher']:
+                # A legacy AI credential shares its worker row with the live window.
+                # Invalidate only the AI/pair credentials; the worker and its tasks remain.
+                db.execute('UPDATE workers SET ai_hash=?,ai_cipher=NULL,pair_hash=NULL,pair_until=NULL WHERE id=?',
+                           (digest(token('revoked')), identifier))
+                db.execute('INSERT INTO listing_access_events(token_id,action,occurred_at) VALUES(?,?,?)',
+                           (identifier, 'legacy_revoke', now))
+            elif not row and not (legacy and db.execute(
+                    "SELECT 1 FROM listing_access_events WHERE token_id=? AND action='legacy_revoke'", (identifier,)
+                ).fetchone()):
+                raise ApiError(404, '令牌不存在')
 
     def authorize(self, raw, permission, window_id=None):
         if not clean_string(raw, 128):
