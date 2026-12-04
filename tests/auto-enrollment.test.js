@@ -61,3 +61,18 @@ test('注册请求中断后使用同一设备标识重试',async()=>{
   assert.equal(await f.manager.enroll(f.other),true);
   assert.deepEqual(seen,[pending,pending]);
 });
+
+test('相同窗口的新账号不能沿用先前账号的自动接入结果',async()=>{
+  const f=setup(),original=f.client.registerInstallationWindow;
+  let firstOwner='';
+  f.client.registerInstallationWindow=async(secret,body)=>{
+    if(!firstOwner)firstOwner=body.accountKey;
+    else if(firstOwner!==body.accountKey){const error=new Error('账号已变化');error.status=409;throw error;}
+    const result=await original(secret,body);
+    f.other.data.vendor.secret='enc:'+JSON.stringify({token:'x.'+Buffer.from(JSON.stringify({uid:'another',coId:'company'})).toString('base64url')+'.y'});
+    return result;
+  };
+  assert.equal(await f.manager.enroll(f.other),false);
+  await assert.rejects(()=>f.manager.enroll(f.other),error=>error.status===409);
+  assert.equal(f.other.data.remote,undefined);
+});

@@ -164,7 +164,7 @@ export class StoreRemoteAgent extends RemoteAgent {
         this.beginTask(task);if(syncFailed)this.status='结果待同步';return;
       }
       this.status=syncFailed?'结果待同步':this.executions.size?'远程任务执行中':'已连接';
-    }catch{this.status='远程接口未连接';}
+    }catch(error){this.status=error?.status===409?'窗口或账号绑定已变化':error?.status===401?'设备授权失效':'远程接口未连接';}
     finally{this.ticking=false;}
   }
 }
