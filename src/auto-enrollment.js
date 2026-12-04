@@ -28,18 +28,18 @@ export class AutoEnrollment {
       if(!id.test(String(saved.id||''))||!installationToken.test(secret))throw new Error('设备凭据不可用');
       return {id:saved.id,base:this.normalizeBase(saved.base),secret};
     }
-    let anchor=null;
+    const anchors=[];
     for(const candidate of this.anchorStores()){
       try{
         const value=await candidate.read(),remote=value.remote,profile=String(value.vendor?.profileId||'').toLowerCase();
         if(!remote?.enabled||!id.test(profile)||remote.profileId!==profile||!id.test(String(remote.workerId||''))||
-          !remote.workerToken||account(candidate,value)!==remote.accountKey||
-          (saved?.anchorWorkerId&&saved.anchorWorkerId!==remote.workerId))continue;
+          !remote.workerToken||account(candidate,value)!==remote.accountKey)continue;
         const secret=candidate.decrypt(remote.workerToken);
         if(!workerToken.test(secret))continue;
-        anchor={workerId:remote.workerId,profileId:profile,accountKey:remote.accountKey,secret,base:this.normalizeBase(remote.base)};break;
+        anchors.push({workerId:remote.workerId,profileId:profile,accountKey:remote.accountKey,secret,base:this.normalizeBase(remote.base)});
       }catch{/* A damaged profile cannot prevent other profiles from being used. */}
     }
+    let anchor=saved?.anchorWorkerId?anchors.find(value=>value.workerId===saved.anchorWorkerId):anchors[0];
     if(!anchor)return null;
     if(!saved?.id){
       const pending={id:randomUUID().replaceAll('-',''),anchorWorkerId:anchor.workerId,base:anchor.base};
@@ -48,7 +48,28 @@ export class AutoEnrollment {
     }
     if(!id.test(String(saved.id||''))||saved.anchorWorkerId!==anchor.workerId||this.normalizeBase(saved.base)!==anchor.base)
       throw new Error('设备绑定不一致');
-    const result=await this.clientFactory(anchor.base).bootstrapInstallation(anchor.secret,{installationId:saved.id,profileId:anchor.profileId,accountKey:anchor.accountKey});
+    const tried=new Set();let result;
+    for(;;){
+      tried.add(anchor.workerId);
+      try{
+        result=await this.clientFactory(anchor.base).bootstrapInstallation(anchor.secret,
+          {installationId:saved.id,profileId:anchor.profileId,accountKey:anchor.accountKey});
+        break;
+      }catch(error){
+        // Only a definite credential rejection allows trying another anchor.
+        // A previous timeout may still have committed the same device ID; the
+        // relay will reject a conflicting anchor and the UI must report it.
+        if(error?.status!==401&&error?.status!==403)throw error;
+        const next=anchors.find(value=>!tried.has(value.workerId)&&value.base===anchor.base);
+        if(!next)throw error;
+        await this.rootStore.update(state=>{
+          if(state.remoteInstallation?.id!==saved.id||state.remoteInstallation?.anchorWorkerId!==anchor.workerId||state.remoteInstallation?.secret)
+            throw new Error('设备绑定已变化');
+          state.remoteInstallation.anchorWorkerId=next.workerId;
+        });
+        anchor=next;
+      }
+    }
     if(result?.installationId!==saved.id||!installationToken.test(String(result.installationToken||'')))throw new Error('设备接入结果无效');
     const encrypted=this.rootStore.encrypt(result.installationToken);
     await this.rootStore.update(state=>{

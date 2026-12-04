@@ -93,7 +93,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       autoLogin:{configured:!!login.secret&&autoLoginMatches,enabled:!!login.enabled&&autoLoginMatches,
         status:login.secret&&!autoLoginMatches?'账号已变化，请重新设置':loginRecovery.status||''},
       remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:!!state.remote?.workerToken,
-        enabled:!!state.remote?.enabled,status:remoteAgent?.status||'未配对'}};
+        enabled:!!state.remote?.enabled,status:remoteAgent?.installationStatus||remoteAgent?.status||'未配对'}};
   }
   async function bitService() {
     const state = await store.read();
@@ -833,7 +833,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
     onLocalTask:value=>remoteTaskView.record(value),onLocalProgress:(id,value)=>remoteTaskView.progress(id,value),
     options:{...remoteAgentOptions,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
-      ensureInstallation:target=>autoEnrollment.ensureBound(target)}:{})}});
+      ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
+        if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
+      }}:{})}});
   register('remote-pair',async input=>{
     requireConnectionIdle();
     await vendorAuth({refresh:true});

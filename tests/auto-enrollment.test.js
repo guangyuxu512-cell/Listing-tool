@@ -91,3 +91,51 @@ test('已绑定窗口自动接入设备，不更改原令牌和未完成任务',
   f.other.data.remote.accountKey='changed';assert.equal(await f.manager.ensureBound(f.other),false);
   assert.equal(seen.length,2);
 });
+
+for(const status of [401,403])test(`无效旧窗口返回 ${status} 时尝试其他有效窗口`,async()=>{
+  const f=setup(),good='lst_worker_'+'z'.repeat(43),goodWorker='e'.repeat(32);
+  f.other.data.remote={base,enabled:true,profileId:profileB,accountKey:owner,workerId:goodWorker,
+    workerToken:'enc:'+good,activeTasks:{['1'.repeat(32)]:{taskId:'1'.repeat(32)}}};
+  const oldAnchor=structuredClone(f.anchor.data.remote),oldOther=structuredClone(f.other.data.remote),calls=[];
+  f.client.bootstrapInstallation=async(secret,body)=>{
+    calls.push({secret,id:body.installationId});
+    if(secret===anchorToken){const error=new Error('旧凭据失效');error.status=status;throw error;}
+    assert.equal(secret,good);return {installationId:body.installationId,installationToken:deviceToken};
+  };
+  f.client.adoptInstallationWindow=async()=>({workerId:goodWorker,profileId:profileB});
+  assert.equal(await f.manager.ensureBound(f.other),true);
+  assert.deepEqual(calls.map(row=>row.secret),[anchorToken,good]);assert.equal(calls[0].id,calls[1].id);
+  assert.equal(f.anchor.data.remoteInstallation.anchorWorkerId,goodWorker);
+  assert.deepEqual(f.anchor.data.remote,oldAnchor);assert.deepEqual(f.other.data.remote,oldOther);
+  const restarted=new AutoEnrollment({rootStore:f.anchor,anchorStores:()=>[f.anchor,f.other],clientFactory:()=>f.client});
+  assert.equal(await restarted.ensureBound(f.other),true);assert.equal(calls.length,2);
+});
+
+test('网络超时保留原设备编号和锚点，不猜测切换到其他窗口',async()=>{
+  const f=setup(),good='lst_worker_'+'z'.repeat(43),goodWorker='e'.repeat(32);
+  f.other.data.remote={base,enabled:true,profileId:profileB,accountKey:owner,workerId:goodWorker,workerToken:'enc:'+good};
+  const calls=[];f.client.bootstrapInstallation=async(secret,body)=>{
+    calls.push({secret,id:body.installationId});throw new Error('网络超时');};
+  await assert.rejects(()=>f.manager.installation(),/网络超时/);
+  const pending=structuredClone(f.anchor.data.remoteInstallation);
+  await assert.rejects(()=>f.manager.installation(),/网络超时/);
+  assert.equal(calls.length,2);assert.ok(calls.every(item=>item.secret===anchorToken&&item.id===pending.id));
+  assert.equal(f.anchor.data.remoteInstallation.anchorWorkerId,workerA);
+});
+
+test('先前超时已建档且旧凭据失效时保留冲突，不创建另一台设备',async()=>{
+  const f=setup(),good='lst_worker_'+'z'.repeat(43),goodWorker='e'.repeat(32),server=new Map();
+  f.other.data.remote={base,enabled:true,profileId:profileB,accountKey:owner,workerId:goodWorker,workerToken:'enc:'+good};
+  let first=true;f.client.bootstrapInstallation=async(secret,body)=>{
+    if(first){first=false;server.set(body.installationId,workerA);throw new Error('响应丢失');}
+    if(secret===anchorToken){const error=new Error('旧凭据失效');error.status=401;throw error;}
+    assert.equal(server.get(body.installationId),workerA);
+    const error=new Error('设备绑定冲突');error.status=409;throw error;
+  };
+  await assert.rejects(()=>f.manager.installation(),/响应丢失/);
+  const pendingId=f.anchor.data.remoteInstallation.id;
+  await assert.rejects(()=>f.manager.installation(),error=>error.status===409);
+  assert.equal(server.size,1);assert.equal(f.anchor.data.remoteInstallation.id,pendingId);
+  assert.equal(f.anchor.data.remoteInstallation.secret,undefined);
+  assert.equal(f.other.data.remote.workerToken,'enc:'+good);
+});

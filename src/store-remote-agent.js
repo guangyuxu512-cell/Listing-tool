@@ -14,6 +14,7 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.onLocalTask=options.onLocalTask||(()=>{});this.onLocalProgress=options.onLocalProgress||(()=>{});
     this.enroll=options.enroll||null;this.nextEnrollment=0;
     this.ensureInstallation=options.ensureInstallation||null;this.nextInstallation=0;this.installationInFlight=null;
+    this.installationStatus='';this.onInstallationStatus=options.onInstallationStatus||(()=>{});
     if(this.enroll)this.status='等待自动接入';
     this.quiescing=false;
   }
@@ -21,6 +22,11 @@ export class StoreRemoteAgent extends RemoteAgent {
     if(!task?.stopRequested)return;
     this.controllers.get(taskId)?.abort();
     this.stopTask(taskId);
+  }
+  setInstallationStatus(value){
+    if(this.installationStatus===value)return;
+    this.installationStatus=value;
+    try{this.onInstallationStatus(value||this.status);}catch{}
   }
   stopByUi(taskId){
     if(!this.executions.has(taskId))return false;
@@ -119,7 +125,9 @@ export class StoreRemoteAgent extends RemoteAgent {
       if(capabilities?.installationAdoptionVersion===1&&this.ensureInstallation&&!this.installationInFlight&&this.now()>=this.nextInstallation){
         this.nextInstallation=this.now()+60000;
         this.installationInFlight=Promise.resolve().then(()=>this.ensureInstallation(this.store))
-          .then(ready=>{if(ready)this.lastCatalog=0;}).catch(()=>{})
+          .then(ready=>{if(ready){this.lastCatalog=0;this.setInstallationStatus('');}})
+          .catch(error=>this.setInstallationStatus(error?.status===409?'设备接入冲突，请核对原绑定':
+            error?.status===401||error?.status===403?'设备授权失效，等待恢复':'设备接入暂不可用，将重试'))
           .finally(()=>{this.installationInFlight=null;});
       }
       const syncing=await Promise.allSettled(Object.entries(active).map(async([taskId,item])=>{

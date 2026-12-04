@@ -292,7 +292,8 @@ publisher.onStoreFinished(event=>{
 publisher.onVerification(event=>{if(event.state==='resolved')toast('验证完成，继续处理');else if(event.state==='cooldown')toast('聚水潭限频，等待后继续');else if(['waiting','automatic'].includes(event.state))toast('聚水潭安全验证处理中');});
 publisher.onLoginState(event=>{if(event?.status)$('auto-login-status').textContent=event.status;});
 publisher.onFeedback(event=>{if(event.attention)toast(event.message||'结果回写需处理','error');});
-publisher.onRemoteState(event=>{if(event?.error)toast(event.error,'error');});
+publisher.onRemoteState(event=>{if(event?.installationStatus!==undefined)$('remote-status').textContent=event.installationStatus;
+  if(event?.error)toast(event.error,'error');});
 setInterval(()=>{void refreshShopsInBackground();},60000);
 
 (async()=>{
