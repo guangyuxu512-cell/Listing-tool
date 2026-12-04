@@ -19,6 +19,7 @@ const RETRY_READ_GET=new Set([
   '/api/goods/goods/goGoodsDouyin/queryBrandList',
   '/api/goods/goods/goGoodsDouyin/queryProductUpdateRule',
   '/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
+  '/api/goods/goods/goItemShelvesTemplate/queryConfigTemplateListV2',
   '/api/goods/shelves/itemSpuShelves/queryShelvesProgres'
 ]);
 const RETRY_READ_POST=new Set([
@@ -26,11 +27,12 @@ const RETRY_READ_POST=new Set([
   '/api/goods/goods/queryGoodsDetail',
   '/api/goods/goChannelGoodsDouyin/queryPlatformData',
   '/api/goods/goods/goGoodsDouyin/categoryForecastDyWithNameAndMainImageV2',
+  '/api/goods/shelvesTemplate/matchShelvesCateTemplateByCategory',
   '/api/goods/goods/goShelvesBatch/listV2',
   '/api/goods/goods/goShelvesBatch/asyncLoadGoodsAndShopInfo'
 ]);
 
-function retryableRead(url,options){
+export function retryableRead(url,options){
   let target;try{target=new URL(typeof url==='string'?url:url.url);}catch{return false;}
   if(target.origin!=='https://gyl.scm121.com')return false;
   const method=String(options?.method||'GET').toUpperCase();
@@ -43,9 +45,9 @@ function cancelled(signal){
     code:timeout?'PRE_SEND_TIMEOUT':'STOPPED',beforeRequest:true});
 }
 
-function withSignal(promise,signal){
+export function withSignal(promise,signal){
   if(!signal)return promise;
-  if(signal.aborted)return Promise.reject(cancelled(signal));
+  if(signal.aborted){Promise.resolve(promise).catch(()=>{});return Promise.reject(cancelled(signal));}
   return new Promise((resolve,reject)=>{
     const abort=()=>{signal.removeEventListener('abort',abort);reject(cancelled(signal));};
     signal.addEventListener('abort',abort,{once:true});

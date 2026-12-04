@@ -1,5 +1,14 @@
 import {VendorSession} from './vendor.js';
 import {DETAIL_PATH,detailIds} from './verification-wait.js';
+import {authHeaders} from './shops.js';
+import {retryableRead,withSignal} from './vendor-pacer.js';
+
+async function loginExpired(response){
+  if(response.status===401)return true;
+  if(!response.ok)return false;
+  try{return String((await response.clone().json())?.code)==='1006';}
+  catch{return false;}
+}
 
 async function needsDetailVerification(url,options,response) {
   if(options.method!=='POST'||!response.ok)return false;
@@ -14,7 +23,7 @@ async function needsDetailVerification(url,options,response) {
 // Normal requests use the saved account. A browser belongs to the verification
 // path only, and must be bound to the very same account.
 export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
-  openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options)}){
+  openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
     const canVerify=typeof onVerification==='function';
     const vendor=canVerify?(await store.read()).vendor:null;
@@ -43,7 +52,21 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       return session;
     }
     const request=async (url,options={})=>{
-      const response=await fetchDirect(url,options);
+      const known=currentLogin?.();
+      const use=known?.accountKey===auth.accountKey?known:null;
+      const selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;
+      let response=await fetchDirect(url,selected);
+      let vendorOrigin=false;
+      try{vendorOrigin=new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com';}catch{}
+      if(vendorOrigin&&recoverLogin&&!closed&&!isCancelled?.()&&!options.signal?.aborted&&await loginExpired(response)){
+        const recovery=recoverLogin(use||auth);
+        if(retryableRead(url,options)){
+          const updated=await withSignal(recovery,options.signal);
+          if(updated?.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化'),{code:'AUTH'});
+          if(options.signal?.aborted||closed||isCancelled?.())return response;
+          response=await fetchDirect(url,{...options,headers:{...options.headers,...authHeaders(updated)}});
+        }else void recovery.catch(()=>{});
+      }
       if(!canVerify||options.signal?.aborted||closed||isCancelled?.()||!await needsDetailVerification(url,options,response))return response;
       opening??=openForVerification();
       const browser=await opening;

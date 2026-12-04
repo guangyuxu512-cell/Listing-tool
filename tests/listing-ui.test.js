@@ -9,6 +9,8 @@ async function until(predicate){for(let n=0;n<100;n++){if(predicate())return;awa
 function fixture(t){
   const dom=new JSDOM(read('../ui/index.html'),{runScripts:'outside-only',pretendToBeVisual:true,url:'http://localhost/'});
   t.after(()=>dom.window.close());const {window}=dom;
+  const interval=window.setInterval.bind(window);
+  window.setInterval=(fn,ms,...args)=>{if(ms===60000){window.mockRefreshShops=fn;return 0;}return interval(fn,ms,...args);};
   window.CSS ||= {};window.CSS.escape=value=>String(value).replace(/[^0-9A-Za-z_-]/g,'\\$&');
   window.renderIcons=()=>{};window.eval(read('./fixtures/listing-ui-api-mock.js'));
   window.eval(read('../ui/components.js'));window.eval(read('../ui/app.js'));
@@ -23,6 +25,28 @@ test('真实设置和店铺数据显示在原稿布局，账号令牌只显示�
   assert.equal(w.document.querySelectorAll('#account-tabs-list [data-tab]').length,2);
   assert.match(w.document.querySelector('tr[data-shop="1001"]').textContent,/62\/100/);
   assert.ok(!w.document.documentElement.textContent.includes('抖店开放平台 Access Token'));
+});
+
+test('中途绑定新店后自动显示，保留进行中店铺和正在填写的设置',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  w.document.querySelector('#auto-login-user').value='正在输入';
+  w.mockUI.addShop({id:'1005',name:'新绑定店铺',enabled:true});
+  w.mockRefreshShops();await until(()=>w.document.querySelector('tr[data-shop="1005"]'));
+  assert.match(w.document.querySelector('tr[data-shop="1001"]').textContent,/62\/100/);
+  assert.equal(w.document.querySelector('#auto-login-user').value,'正在输入');
+});
+
+test('自动登录设置保存后不回显账号密码',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  w.document.querySelector('#auto-login-user').value='login-user';
+  w.document.querySelector('#auto-login-password').value='login-password';
+  w.document.querySelector('#auto-login-agreed').checked=true;
+  w.document.querySelector('#save-auto-login').click();
+  await until(()=>w.mockUI.calls.some(call=>call[0]==='autoLogin'));
+  await until(()=>w.document.querySelector('#auto-login-status').textContent==='已启用');
+  assert.equal(w.document.querySelector('#auto-login-user').value,'');
+  assert.equal(w.document.querySelector('#auto-login-password').value,'');
+  assert.equal(w.document.querySelector('#auto-login-password').placeholder,'密码已保存');
 });
 
 test('单店开始与停止发给正确店铺，运行中的另一店进度和结果保留',async t=>{

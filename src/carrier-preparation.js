@@ -31,7 +31,7 @@ export class CarrierPreparation {
     const controller=new AbortController(),item={controller,promise:null};
     this.active=item;this.error='';this.notify();
     item.promise=Promise.resolve().then(async()=>{
-      const auth=await this.getAuth();
+      const auth=await this.getAuth(controller.signal);
       if(!auth || controller.signal.aborted)return;
       this.accountKey=auth.accountKey;
       const catalog=this.makeCatalog(auth.accountKey);

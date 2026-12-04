@@ -336,6 +336,14 @@
         <section class="space-y-2"><div class="flex justify-between"><h4 class="font-semibold text-slate-800">聚水潭账号</h4><span id="vendor-status" class="text-xs text-slate-500"></span></div>
           <div class="flex gap-2"><select id="bit-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs outline-none"><option value="">选择比特窗口</option></select><button id="refresh-profiles" class="settings-button">刷新</button><button id="vendor-connect" class="settings-primary">读取登录</button></div>
         </section>
+        <details class="border-t border-slate-100 pt-3"><summary class="text-xs font-semibold text-slate-600 cursor-pointer">自动登录 <span id="auto-login-status" class="font-normal"></span></summary>
+          <div class="space-y-2 mt-2">
+            <input id="auto-login-user" autocomplete="off" placeholder="聚水潭账号" class="settings-input" />
+            <input id="auto-login-password" type="password" autocomplete="new-password" placeholder="聚水潭密码" class="settings-input" />
+            <label class="flex items-center gap-2 text-xs text-slate-600"><input id="auto-login-agreed" type="checkbox" />已阅读并同意聚水潭登录协议</label>
+            <div class="flex gap-2"><button id="save-auto-login" class="settings-button">保存并启用</button><button id="disable-auto-login" class="settings-button">停用</button></div>
+          </div>
+        </details>
         <section class="space-y-2"><div class="flex justify-between"><h4 class="font-semibold text-slate-800">商品库</h4><span id="cloud-status" class="text-xs text-slate-500"></span></div>
           <input id="cloud-base" placeholder="商品库地址" class="settings-input" />
           <div class="flex gap-2"><input id="cloud-token" type="password" autocomplete="new-password" placeholder="商品库 Token" class="settings-input flex-1 min-w-0" /><button id="cloud-connect" class="settings-primary">连接</button></div>

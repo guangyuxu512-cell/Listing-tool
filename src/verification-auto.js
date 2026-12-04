@@ -2,9 +2,10 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export const AUTO_ATTEMPTS=3;
 export const RETRY_DELAY_MS=2500;
 
-export async function sliderVisible(cdp){
+export async function sliderVisible(cdp,{origin='https://gyl.scm121.com'}={}){
+  if(!['https://gyl.scm121.com','https://account.scm121.com'].includes(origin))return false;
   return !!await cdp.evaluate(`(()=>{
-    if(location.origin!=='https://gyl.scm121.com')return false;
+    if(location.origin!==${JSON.stringify(origin)})return false;
     const p=document.querySelector('#aliyunCaptcha-window-popup'),a=document.querySelector('#aliyunCaptcha-img'),
       h=document.querySelector('#aliyunCaptcha-sliding-slider');
     if(!p||!a||!h)return false;
@@ -13,9 +14,10 @@ export async function sliderVisible(cdp){
   })()`);
 }
 
-export async function refreshSlider(cdp,{sleep=delay,isDone=()=>false,isStopped=()=>false}={}){
+export async function refreshSlider(cdp,{sleep=delay,isDone=()=>false,isStopped=()=>false,origin='https://gyl.scm121.com'}={}){
+  if(!['https://gyl.scm121.com','https://account.scm121.com'].includes(origin))return false;
   const previous=await cdp.evaluate(`(()=>{
-    if(location.origin!=='https://gyl.scm121.com')return '';
+    if(location.origin!==${JSON.stringify(origin)})return '';
     const a=document.querySelector('#aliyunCaptcha-img'),b=document.querySelector('#aliyunCaptcha-btn-refresh');
     if(!a||!a.currentSrc||!b)return '';
     const old=a.currentSrc;b.click();return old;

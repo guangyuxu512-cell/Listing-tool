@@ -112,3 +112,20 @@ test('关闭时正在领取的任务也停止并回传，不提交商品',async(
   assert.equal(f.states.get(ids[0]).status,'attention');assert.equal(f.states.get(ids[1]).status,'queued');
   await f.agent.tick();assert.equal(f.states.get(ids[1]).status,'queued');
 });
+
+test('上架中刷新 AI 店铺目录不会阻塞新店任务领取',async()=>{
+  const f=fixture();let release,entered;const reports=[];
+  f.agent.busy=()=>false;
+  const waiting=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+  f.agent.catalog=async()=>{entered();return waiting;};
+  const client=f.agent.clientFactory(),heartbeat=client.heartbeat;
+  client.heartbeat=async(token,body)=>{if(body.catalog)reports.push(body.catalog);return heartbeat(token,body);};
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await started;await settle();
+  assert.equal(f.agent.executions.size,1);assert.ok(f.agent.catalogInFlight);
+  await f.agent.tick();await settle();assert.equal(f.agent.executions.size,2);
+  release({shops:[{id:'new'}]});await f.agent.catalogInFlight;
+  assert.equal(reports[0].shops[0].id,'new');
+  for(const [id,done] of f.releases)done({status:'finished',tasks:[{shopId:id,productId:'12345678',status:'success'}]});
+  await Promise.all([...f.agent.executions.values()]);
+});

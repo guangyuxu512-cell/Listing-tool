@@ -7,7 +7,7 @@ const leasePattern=/^lst_lease_[A-Za-z0-9_-]{32,100}$/;
 // can run for different stores and report their results independently.
 export class StoreRemoteAgent extends RemoteAgent {
   constructor(options){
-    super({...options,intervalMs:options.intervalMs??3000});
+    super({...options,intervalMs:options.intervalMs??3000,catalogMs:options.catalogMs??60000});
     this.executions=new Map();this.updateTails=new Map();this.heartbeats=new Map();this.controllers=new Map();
     this.canClaim=options.canClaim||(()=>true);this.busyShops=options.busyShops||(()=>[]);
     this.stopTask=options.stopTask||(()=>{});
@@ -117,9 +117,18 @@ export class StoreRemoteAgent extends RemoteAgent {
         this.requestStop(taskId,hb?.task);
       }));
       const syncFailed=syncing.some(result=>result.status==='rejected');
-      if(this.quiescing||!this.canClaim()||this.catalogInFlight)return;
+      if(this.quiescing||!this.canClaim())return;
       if(!await this.isReady()){this.status='聚水潭登录不可用，请重新读取登录';return;}
       if(this.quiescing||this.closed)return;
+      if(this.catalog&&!this.catalogInFlight&&this.now()-this.lastCatalog>=this.catalogMs){
+        this.lastCatalog=this.now();
+        this.catalogInFlight=Promise.resolve().then(()=>this.catalog()).then(async value=>{
+          const current=await this.state();
+          if(!current||current.remote.workerId!==state.remote.workerId||current.remote.accountKey!==state.remote.accountKey)
+            throw new Error('浏览器账号已变化');
+          return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog:value});
+        }).catch(()=>{this.lastCatalog=this.now()-this.catalogMs+60000;}).finally(()=>{this.catalogInFlight=null;});
+      }
       const claimed=await state.client.claim(state.token,state.remote.profileId,
         {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{}),
           ...(capabilities?.closureVersion===1&&capabilities.listingPackageVersion===1?{listingPackageVersion:1}:{})});
@@ -140,15 +149,6 @@ export class StoreRemoteAgent extends RemoteAgent {
         });
         if(!saved)throw new Error('浏览器配置已变化');
         this.beginTask(task);if(syncFailed)this.status='结果待同步';return;
-      }
-      if(this.catalog&&this.executions.size===0&&!this.busy()&&this.now()-this.lastCatalog>=this.catalogMs){
-        this.lastCatalog=this.now();
-        this.catalogInFlight=Promise.resolve().then(()=>this.catalog()).then(async value=>{
-          const current=await this.state();
-          if(!current||current.remote.workerId!==state.remote.workerId||current.remote.accountKey!==state.remote.accountKey)
-            throw new Error('浏览器账号已变化');
-          return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog:value});
-        }).catch(()=>{this.lastCatalog=this.now()-this.catalogMs+60000;}).finally(()=>{this.catalogInFlight=null;});
       }
       this.status=syncFailed?'结果待同步':this.executions.size?'远程任务执行中':'已连接';
     }catch{this.status='远程接口未连接';}

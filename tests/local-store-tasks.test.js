@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {LocalStoreTasks} from '../src/local-store-tasks.js';
+import {withSignal} from '../src/vendor-pacer.js';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(predicate){
@@ -67,6 +68,26 @@ test('同一比特批量 20 店后加入 30 店，独立停止并回传各店结
   }
   const pendingEvent=h.events.find(e=>e.name==='publisher:store-finished'&&e.value.taskId===victim.id);
   assert.equal(pendingEvent.value.tasks[0].status,'uncertain');
+});
+
+test('恢复登录期间再加入店铺并停止其中一家，其余店继续', {timeout:30000},async()=>{
+  const h=harness(),original=h.scheduler.bootstrap;let release;
+  const login=new Promise(resolve=>{release=resolve;});
+  h.scheduler.bootstrap=async(task,proxy,signal,launching)=>{
+    await withSignal(login,signal);return original(task,proxy,signal,launching);
+  };
+  const first=await h.scheduler.start({targets:h.targets(1000,20),saleType:1},h.sender);
+  await until(()=>h.scheduler.bootstrapId===first.tasks[0].id);
+  const next=await h.scheduler.start({targets:h.targets(2000,30),saleType:1},h.sender);
+  await h.scheduler.stop(first.tasks[0].id,h.sender);
+  await until(()=>h.events.some(event=>event.name==='publisher:store-finished'&&event.value.taskId===first.tasks[0].id));
+  assert.equal((await h.store.read()).localStoreTasks[first.tasks[0].id].status,'stopped');
+  release();await until(()=>h.pending.size===49);
+  for(const item of [...first.tasks.slice(1),...next.tasks])h.finish(item.id);
+  await until(()=>h.scheduler.executions.size===0);
+  const records=(await h.store.read()).localStoreTasks;
+  assert.equal(records[first.tasks[0].id].status,'stopped');
+  for(const item of [...first.tasks.slice(1),...next.tasks])assert.equal(records[item.id].status,'finished');
 });
 
 test('重复启动同一家店会拒绝，不影响其他店',async()=>{

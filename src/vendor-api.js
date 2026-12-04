@@ -44,7 +44,7 @@ export class VendorApi {
     if(response.status===429){const error=vendorRateLimitError();error.uncertain=write;throw error;}
     if(!response.ok){const error=new Error('聚水潭请求失败（'+response.status+'）');
       error.code=!write&&response.status>=500?'VENDOR_NETWORK':String(response.status);
-      error.uncertain=write&&response.status>=500;throw error;}
+      error.uncertain=write&&(response.status>=500||response.status===401);throw error;}
     let result;try{result=await response.json();}catch{const error=new Error('聚水潭返回格式无效');error.uncertain=write;throw error;}
     if(result?.success!==true){
       if(isVendorRateLimited(result)){
@@ -57,7 +57,7 @@ export class VendorApi {
         .replace(/pdc_[A-Za-z0-9_-]+/g,'[已隐藏]').slice(0,180);
       const error=new Error(code==='10209998'?'聚水潭要求安全验证，请在聚水潭页面完成验证后重试':
         ('聚水潭未成功'+(code?'（'+code+'）':'')+(message?'：'+message:'')));
-      error.code=code;throw error;
+      error.code=code;if(write&&code==='1006')error.uncertain=true;throw error;
     }
     return result.data;
   }
