@@ -230,9 +230,6 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(self.finish(expired,"failed")[1]["requiresReview"],False)
 
     def test_fifty_store_load_and_origin_scopes(self):
-        # Match the desktop receipt-delivery budget when 12 batches queue for
-        # SQLite's single writer; still assert every result and duplicate.
-        self.http_timeout = 120
         batches, assignments = [], {}
         group_batch = str(uuid4())
         for index, worker in enumerate(self.workers):

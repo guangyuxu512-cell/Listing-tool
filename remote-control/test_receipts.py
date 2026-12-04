@@ -76,8 +76,8 @@ class ReceiptTests(unittest.TestCase):
         paired = self.relay.pair({"pairCode": created["pairCode"], "profileId": profile})
         return {**created, **paired}
 
-    def http(self, method, path, credential="", body=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=getattr(self,"http_timeout",15))
+    def http(self, method, path, credential="", body=None, *, timeout=15):
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         headers = {"Authorization": "Bearer " + credential}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -91,7 +91,7 @@ class ReceiptTests(unittest.TestCase):
     def push(self, rows, worker=None, auth=None, profile=None):
         worker = worker or self.workers[0]
         return self.http("POST", "/worker/receipts", auth or worker["workerToken"],
-                         {"profileId": profile or worker["profileId"], "receipts": rows})
+                         {"profileId": profile or worker["profileId"], "receipts": rows}, timeout=120)
 
     def put(self, *rows):
         status, result = self.push(list(rows))
