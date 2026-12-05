@@ -28,6 +28,26 @@ test('只有平台明确返回失败才重试，最多三次',async()=>{
   assert.deepEqual(f.stats(),{attempts:3,refreshed:3,removed:1});
 });
 
+test('组件明确未拖动时保留原因，不等待不存在的平台结果',async()=>{
+  const f=fixture([]);f.options.maxAttempts=1;
+  f.options.runAttempt=async()=>({attempted:false,reason:'没有适合当前滑块的原始轨迹'});
+  assert.deepEqual(await verifyLoginChallenge(f.options),
+    {status:'not_attempted',key:'image-after-1',reason:'没有适合当前滑块的原始轨迹'});
+});
+
+test('滑块刷新失败只重试限定次数，不执行拖动',async()=>{
+  const f=fixture([]);let refreshes=0;
+  f.options.refresh=async()=>{refreshes++;return false;};
+  assert.deepEqual(await verifyLoginChallenge(f.options),{status:'not_attempted',key:'',reason:'滑块刷新未完成'});
+  assert.equal(refreshes,3);assert.equal(f.stats().attempts,0);
+});
+
+test('调用方限制为一次时，明确失败不会在本轮重复拖动',async()=>{
+  const f=fixture([false,false]);f.options.maxAttempts=1;
+  assert.deepEqual(await verifyLoginChallenge(f.options),{status:'blocked',key:'image-after-1'});
+  assert.equal(f.stats().attempts,1);
+});
+
 test('取消时不触发滑块操作',async()=>{
   const f=fixture([]);f.options.isStopped=()=>true;
   assert.deepEqual(await verifyLoginChallenge(f.options),{status:'stopped',key:''});
@@ -45,6 +65,9 @@ test('只保存滑块指纹，区分新图片，页面无法观察时不误认�
   assert.equal(JSON.stringify(first).includes('secret-1'),false);
   dom.window.document.querySelector('#aliyunCaptcha-img').src='https://example.test/secret-2';
   assert.notEqual((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).key,first.key);
+  const message=dom.window.document.createElement('span');message.id='aliyunCaptcha-sliding-text';
+  message.textContent='验证超时，请关闭后重试';p.appendChild(message);
+  assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).expired,true);
   assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://gyl.scm121.com'}),{observed:false,visible:false,key:''});
   p.style.display='none';
   assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'}),{observed:true,visible:false,key:''});
