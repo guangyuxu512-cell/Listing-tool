@@ -1,4 +1,5 @@
 import {app, BrowserWindow, WebContentsView, ipcMain, safeStorage, dialog, shell, Menu} from 'electron';
+import {closeWorkspaces} from './close-workspaces.js';
 import path from 'node:path';
 import {StateStore} from './state.js';
 import {createWorkspace, safeMessage} from './workspace.js';
@@ -139,21 +140,21 @@ function createWindow(){
   rootWindow=win;win.on('resize',sizeViews);
   let closing=false,confirmed=false;
   win.on('close',event=>{
-    const active=[...tabs.items.values()].filter(item=>item.workspace.busy);
-    if(confirmed||!active.length)return;
+    if(confirmed)return;
     event.preventDefault();if(closing)return;closing=true;
-    dialog.showMessageBox(win,{type:'info',buttons:['继续运行','停止并关闭'],defaultId:0,cancelId:0,
-      message:'仍有店铺任务运行，停止任务后可关闭软件。'}).then(async result=>{
-      if(result.response!==1)return;
-      // Another profile may have started while the confirmation was open.
-      await Promise.all([...tabs.items.values()].map(item=>item.workspace.stop()));
-      while([...tabs.items.values()].some(item=>item.workspace.busy))await new Promise(resolve=>setTimeout(resolve,250));
+    Promise.resolve().then(async()=>{
+      const closed=await closeWorkspaces({items:()=>[...tabs.items.values()],confirm:async()=>{
+        const result=await dialog.showMessageBox(win,{type:'info',buttons:['继续运行','停止并关闭'],defaultId:0,cancelId:0,
+          message:'仍有店铺任务运行，停止任务后可关闭软件。'});
+        return result.response===1;
+      }});
+      if(!closed)return;
       confirmed=true;win.close();
     }).catch(error=>console.error(safeMessage(error))).finally(()=>{closing=false;});
   });
   win.on('closed',()=>{
     for(const item of tabs.items.values()){
-      item.workspace.closeRemote();workspaces.delete(item.view.webContents.id);
+      workspaces.delete(item.view.webContents.id);
       if(!item.view.webContents.isDestroyed())item.view.webContents.close();
     }
     tabs.items.clear();tabs.activeId='';rootWindow=null;

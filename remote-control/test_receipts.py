@@ -15,6 +15,7 @@ from cryptography.fernet import Fernet
 from receipt_contract import ReceiptPolicy
 from receipt_reporting import ReportingClient, ReportingDelivery
 from receipt_store import ReceiptStore
+from progress_reporting import clean_snapshot
 from relay_contract import API, digest, token
 from relay_http import RelayHTTPServer, make_handler
 from relay_store import Store
@@ -120,6 +121,76 @@ class ReceiptTests(unittest.TestCase):
             "targets": [{"shopId": shop, "freightId": "77", "groupId": GROUP} for shop in shops],
             **({"candidates": {GROUP: candidates}} if candidates else {})})
         return task["taskId"]
+
+    def test_receipt_shop_name_comes_from_its_own_window_and_is_frozen(self):
+        worker = self.workers[0]
+        with self.relay.connection() as db:
+            db.execute("UPDATE workers SET catalog=? WHERE id=?", (json.dumps({"shops": [
+                {"id": "11", "name": "水物语"}, {"id": "12", "name": "其他店"}]}), worker["workerId"]))
+        row = entry(shop="11", state="failed")
+        self.assertEqual(self.put(row), ["saved"])
+        with self.relay.connection() as db:
+            before = db.execute("SELECT body FROM receipt_reporting_outbox WHERE receipt_id=?",
+                                (row["receiptId"],)).fetchone()["body"]
+            db.execute("UPDATE workers SET catalog=? WHERE id=?", (json.dumps({"shops": [
+                {"id": "11", "name": "更名后的店"}]}), worker["workerId"]))
+        self.assertEqual(json.loads(before)["detail"]["shopName"], "水物语")
+        self.assertEqual(self.put(row), ["duplicate"])
+        with self.relay.connection() as db:
+            after = db.execute("SELECT body FROM receipt_reporting_outbox WHERE receipt_id=?",
+                               (row["receiptId"],)).fetchone()["body"]
+        self.assertEqual(before, after)
+
+    def test_store_progress_is_scoped_idempotent_and_isolated_across_fifty_shops(self):
+        requests = []
+        for index, worker in enumerate(self.workers):
+            base = LIBRARY if index % 2 == 0 else OTHER_LIBRARY
+            for offset in range(10):
+                shop = str(11 + index * 10 + offset)
+                row = {"taskId": "f" * 32, "shopId": shop, "shopName": "店铺" + shop,
+                       "libraryBase": base, "sequence": 1, "occurredAt": OBSERVED,
+                       "status": "working", "completedCount": 2, "totalCount": 10}
+                requests.append((worker, row))
+
+        def send(pair):
+            worker, row = pair
+            return self.http("POST", "/worker/progress", worker["workerToken"],
+                             {"profileId": worker["profileId"], "progress": [row]})
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            responses = list(pool.map(send, requests))
+        self.assertTrue(all(code == 200 and data["items"][0]["status"] == "saved" for code, data in responses))
+        self.assertEqual(send(requests[0])[1]["items"][0]["status"], "duplicate")
+        worker, row = requests[0]
+        _, _, source = clean_snapshot(worker["workerId"], worker["profileId"], row)
+        _, _, other_worker = clean_snapshot(self.workers[1]["workerId"], worker["profileId"], row)
+        self.assertNotEqual(source["taskId"], other_worker["taskId"])
+        self.assertEqual(send((worker, {**row, "completedCount": 3}))[1]["items"][0]["status"], "conflict")
+        self.assertEqual(send((worker, {**row, "shopId": "999"}))[1]["items"][0]["status"], "denied")
+        self.assertEqual(self.http("POST", "/worker/progress", worker["aiToken"],
+                                  {"profileId": worker["profileId"], "progress": [row]})[0], 401)
+        self.assertEqual(self.http("POST", "/worker/progress", worker["workerToken"],
+                                  {"profileId": self.workers[1]["profileId"], "progress": [row]})[0], 403)
+        finished = {**row, "sequence": 3, "status": "completed", "completedCount": 10}
+        self.assertEqual(send((worker, finished))[1]["items"][0]["status"], "saved")
+        emitted = {}
+
+        class Receiver:
+            def deliver(self, event_id, body):
+                emitted[event_id] = json.loads(body)
+                return "delivered", 201, CONFIRMED
+
+        delivery = ReportingDelivery(self.relay.connection, Receiver())
+        while delivery.drain():
+            pass
+        self.assertEqual(len(emitted), 51)
+        active = [event for event in emitted.values() if event["status"] == "working"]
+        self.assertEqual(len({event["taskId"] for event in active}), 50)
+        for event in active:
+            self.assertEqual(event["action"], "listing.progress")
+            self.assertEqual(event["subject"], {"type": "listing_task", "id": event["taskId"]})
+            self.assertEqual(event["detail"]["shopName"], "店铺" + event["shopId"][4:])
+            self.assertEqual(event["detail"]["leaseUntil"], "2026-12-03T01:01:02.000Z")
 
     def test_authority_duplicate_and_out_of_order(self):
         own = self.workers[0]

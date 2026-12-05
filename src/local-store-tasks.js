@@ -10,8 +10,9 @@ const taskKey=()=>randomUUID().replaceAll('-','');
 // The UI and the remote receiver use the same per-account worker. This module
 // only owns local task identities and routes each store to that worker.
 export class LocalStoreTasks {
-  constructor({store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend=()=>true,send,wait=delay}){
-    Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait});
+  constructor({store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend=()=>true,send,wait=delay,
+    onTask=()=>{},onProgress=()=>{}}){
+    Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait,onTask,onProgress});
     this.controllers=new Map();this.executions=new Map();this.bootstrapTail=Promise.resolve();this.bootstrapId='';
   }
 
@@ -56,6 +57,7 @@ export class LocalStoreTasks {
     if(updated)this.send(sender,'publisher:store-task',{
       id:updated.id,shopId:updated.shopId,shopName:updated.shopName,status:updated.status,
       message:updated.message||'',counts:updated.counts||null,createdAt:updated.createdAt,finishedAt:updated.finishedAt});
+    if(updated)try{Promise.resolve(this.onTask(updated)).catch(()=>{});}catch{}
     return updated;
   }
 
@@ -108,6 +110,7 @@ export class LocalStoreTasks {
     const proxy={isDestroyed:()=>!sender||sender.isDestroyed(),send:(channel,value)=>{
       if(channel==='publisher:finished'){resolveInitial(value);return;}
       if(channel==='publisher:progress'){
+        try{Promise.resolve(this.onProgress(item.id,value,item)).catch(()=>{});}catch{}
         this.send(sender,'publisher:store-progress',{...value,taskId:item.id});return;
       }
       this.send(sender,channel,value);

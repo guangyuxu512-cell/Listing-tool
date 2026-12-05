@@ -33,6 +33,7 @@ export class RemoteClient {
   listingHistory(token,body){return this.request('/worker/listing-history',{token,body});}
   // Receipt batches may queue behind other windows' transactional writes.
   listingReceipts(token,body){return this.request('/worker/receipts',{token,body,timeoutMs:120000});}
+  storeProgress(token,body){return this.request('/worker/progress',{token,body,timeoutMs:15000});}
   claimCarrier(token,body){return this.request('/worker/carriers/claim',{token,body});}
   touchCarrier(token,body){return this.request('/worker/carriers/touch',{token,body});}
   markCarrierWriting(token,body){return this.request('/worker/carriers/writing',{token,body});}

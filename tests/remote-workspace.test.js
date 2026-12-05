@@ -55,7 +55,7 @@ test('程序重新打开时恢复原窗口的排队任务，并先只读确认�
     assert.equal(finished.value.tasks[1].result.productId,'123456789');
     assert.ok(calls.some(call=>call.path.endsWith('/queryShelvesProgres')));
     assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
-    workspace.closeRemote();
+    await workspace.closeRemote();
   }finally{globalThis.fetch=originalFetch;}
 });
 
@@ -132,7 +132,7 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
     assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
     const next=await submit('crash-task-0002');await delay(1000);
     assert.equal((await get(next.taskId)).status,'queued');
-  }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
+  }finally{await workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });
 function dataResponse(data){return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});}
 const success=data=>dataResponse({success:true,data});
@@ -401,7 +401,7 @@ test('比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并�
     assert.equal(bitRequests,firstPairingRequests);
     assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/(?:listing-readiness\/(?:reports|query)|sku-rules\/plan)$/.test(call.path))
       .every(call=>call.method==='GET'));
-  }finally{workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
+  }finally{await workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });
 
 for(const packaged of [false,true])test(packaged?'真实工作区按店使用已准备资料包，从首图到方图和 3:4 保持顺序':
@@ -543,7 +543,7 @@ for(const packaged of [false,true])test(packaged?'真实工作区按店使用已
     }
     assert.ok(!calls.some(call=>call.path==='/api/v1/products'));
   }finally{
-    workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();await exited;
+    await workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();await exited;
     const root=fs.realpathSync(os.tmpdir()),target=fs.realpathSync(dir);
     if(path.dirname(target)===root&&path.basename(target).startsWith('listing-closure-workspace-'))
       fs.rmSync(target,{recursive:true,force:true});
@@ -679,7 +679,7 @@ test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:12
     assert.deepEqual(published,[['10000001','manual:10000001','success'],['10000002','manual:10000002','success'],
       ['10000002','manual:10000003','success'],['10000003','manual:10000002','unknown'],['10000004','manual:10000004','success']]);
   }finally{
-    releaseFirst?.();releaseThird?.();workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();
+    releaseFirst?.();releaseThird?.();await workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();
     if(child.exitCode===null&&child.signalCode===null){
       const exited=new Promise(resolve=>child.once('exit',resolve));child.kill();await Promise.race([exited,delay(3000)]);
     }
@@ -770,8 +770,21 @@ test('本地批量入口分成单店任务，运行中加店和停止只影响�
       const job=JSON.parse(fs.readFileSync(file,'utf8'));
       assert.equal(job.remoteTaskId,task.id);assert.ok(job.tasks.every(row=>row.shopId===task.shopId));
     }
+    const progressDir=path.join(directoryFor(accountKey),'store-progress'),items=[...first.tasks,...added.tasks];
+    const deadline=Date.now()+5000;let snapshots=[];
+    while(Date.now()<deadline){
+      snapshots=items.map(task=>{try{return JSON.parse(fs.readFileSync(path.join(progressDir,`${profile}-${task.id}-${task.shopId}.json`),'utf8'));}catch{return null;}});
+      if(snapshots.every((row,index)=>row?.last?.status===(index===2?'paused':'completed')))break;
+      await delay(20);
+    }
+    for(const [index,row] of snapshots.entries()){
+      assert.equal(row?.last?.status,index===2?'paused':'completed');
+      assert.equal(row.pending.shopId,items[index].shopId);
+      assert.equal(row.last.shopName,'店'+items[index].shopId);
+      assert.equal(row.last.totalCount,1);
+    }
   }finally{
-    releaseFirst?.();releaseThird?.();if(workspace){await workspace.stop();workspace.closeRemote();}
+    releaseFirst?.();releaseThird?.();if(workspace){await workspace.stop();await workspace.closeRemote();}
     globalThis.fetch=originalFetch;bit.close();
     if(beforeOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=beforeOptions;
     if(beforeGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=beforeGroup;
@@ -881,7 +894,7 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     assert.equal(published.length,53);assert.equal(new Set(published.map(row=>row.shopId)).size,53);
     assert.ok(published.some(row=>row.shopId===idsA[2]&&row.status==='unknown'));
   }finally{
-    releaseFirst?.();releaseStopped?.();if(a){await a.stop();a.closeRemote();}if(b){await b.stop();b.closeRemote();}
+    releaseFirst?.();releaseStopped?.();if(a){await a.stop();await a.closeRemote();}if(b){await b.stop();await b.closeRemote();}
     globalThis.fetch=originalFetch;bit.close();
     if(beforeOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=beforeOptions;
     if(beforeGroup===undefined)delete process.env.JST_TEST_GROUP;else process.env.JST_TEST_GROUP=beforeGroup;
