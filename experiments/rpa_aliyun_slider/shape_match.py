@@ -18,7 +18,18 @@ def _dilate(mask):
     return out
 
 
-def estimate_aliyun_drag(background_bytes,piece_bytes,geometry):
+def _ambiguous(best,alternative,login=False):
+    if alternative is None or best[0]<12:
+        return True
+    margin=best[0]-alternative[0]
+    if margin>=8 and best[0]>=alternative[0]*1.5:
+        return False
+    # Some login images have a clear proportional lead despite a lower
+    # absolute margin. Retain the stronger rule on other platform pages.
+    return not (login and margin>=5 and best[0]>=alternative[0]*1.65)
+
+
+def estimate_aliyun_drag(background_bytes,piece_bytes,geometry,*,login=False):
     if not all(isinstance(v,bytes) and 100<=len(v)<=2_000_000 for v in (background_bytes,piece_bytes)):
         raise ValueError('验证图片无效')
     keys=('bgWidth','bgHeight','pieceWidth','pieceHeight','pieceTopWithinBg','pieceLeftWithinBg')
@@ -58,7 +69,8 @@ def estimate_aliyun_drag(background_bytes,piece_bytes,geometry):
     if not scores:raise ValueError('验证位置不足')
     best=scores[0]
     alternative=next((item for item in scores if abs(item[1]-best[1])>=12),None)
-    if alternative is None or best[0]<12 or best[0]-alternative[0]<8 or best[0]<alternative[0]*1.5:
+    primary_x=best[1]
+    if _ambiguous(best,alternative,login):
         # Some images have a narrow light rim, so compare the inner boundary
         # against a nearby outer band before rejecting an otherwise clear gap.
         pad=4;padded=np.pad(mask,pad);outside=padded.copy()
@@ -74,7 +86,7 @@ def estimate_aliyun_drag(background_bytes,piece_bytes,geometry):
         if not scores:raise ValueError('验证位置不足')
         best=scores[0]
         alternative=next((item for item in scores if abs(item[1]-best[1])>=12),None)
-        if alternative is None or best[0]<12 or best[0]-alternative[0]<8 or best[0]<alternative[0]*1.5:
+        if _ambiguous(best,alternative,login) or (login and abs(best[1]-primary_x)>6):
             raise ValueError('验证轮廓不明确')
     scale_x=back.shape[1]/geometry['bgWidth']
     distance=best[1]/scale_x-geometry['pieceLeftWithinBg']

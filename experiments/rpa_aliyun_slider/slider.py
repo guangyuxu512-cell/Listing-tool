@@ -221,7 +221,7 @@ def try_slider(driver, cancelled=lambda:False):
         try:
             distance=estimate_drag(background,piece,geometry)
         except ValueError:
-            distance=estimate_aliyun_drag(background,piece,geometry)
+            distance=estimate_aliyun_drag(background,piece,geometry,login=before['origin']=='https://account.scm121.com')
         stage='trajectory'
         track=before.get('track') or {}
         width=before['handle'].get('width')
