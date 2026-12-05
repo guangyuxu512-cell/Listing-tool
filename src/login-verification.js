@@ -19,12 +19,14 @@ export async function loginChallengeSnapshot(cdp,{origin}={}){
     if(!p||!a||!h)return {visible:false};
     const r=p.getBoundingClientRect(),s=getComputedStyle(p);
     if(r.width<=1||r.height<=1||s.display==='none'||s.visibility==='hidden')return {visible:false};
-    return {visible:true,image:a.currentSrc||a.src||'',piece:b?.currentSrc||b?.src||''};
+    const message=document.querySelector('#aliyunCaptcha-sliding-text')?.textContent||'';
+    return {visible:true,image:a.currentSrc||a.src||'',piece:b?.currentSrc||b?.src||'',
+      expired:message.includes('验证超时')};
   })()`);
   if(!snapshot||typeof snapshot!=='object')return {observed:false,visible:false,key:''};
   const image=typeof snapshot.image==='string'?snapshot.image:'',piece=typeof snapshot.piece==='string'?snapshot.piece:'';
   const key=image?createHash('sha256').update(origin+'\n'+image+'\n'+piece).digest('hex'):'';
-  return {observed:true,visible:!!snapshot.visible,key};
+  return {observed:true,visible:!!snapshot.visible,key,...(snapshot.expired?{expired:true}:{})};
 }
 
 export function shouldAttemptLoginChallenge({visible,key,attempted,passed,hidden,lastKey,rounds=0}){

@@ -357,6 +357,61 @@ test('三次明确失败只刷新当前登录页一次，并核对登录后继�
   assert.equal(attempts,3);assert.equal(reloads,1);assert.equal(f.counts().opens,0);
 });
 
+test('验证超时后只重开同一登录页一次，确认新会话后恢复',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],
+    {submitted:true,tabId:'tab',challengeAttempted:true,challengePassed:false,challengeKey:'old',
+      challengeRounds:1,challengeAttempts:3,challengeOutcome:'blocked',challengeReloaded:true}));
+  let clock=1000,reloads=0,submits=0;
+  f.service.now=()=>clock;f.service.wait=async()=>{clock+=3000;await tick();};
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>reloads?{observed:true,visible:false,key:''}:
+    {observed:true,visible:true,key:'old',expired:true};
+  f.service.readCandidate=async()=>submits?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return {kind:'form'};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'})).token,f.newToken);
+  assert.equal(reloads,1);assert.equal(submits,1);assert.equal(f.counts().opens,0);
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginReopened,false);
+});
+
+test('失败后回到空闲登录表单时等待后只重新登录一次',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],
+    {submitted:true,tabId:'tab',challengeAttempted:true,challengePassed:false,challengeKey:'old',
+      challengeRounds:1,challengeAttempts:3,challengeOutcome:'blocked',challengeReloaded:true}));
+  let clock=1000,reloads=0,submits=0;
+  f.service.now=()=>clock;f.service.wait=async()=>{clock+=3000;await tick();};
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.readCandidate=async()=>submits?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return {kind:'form'};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'})).token,f.newToken);
+  assert.equal(reloads,1);assert.equal(submits,1);assert.ok(clock>=11000);
+});
+
+test('验证超时但 Cookie 状态无法确认时不刷新或重提登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],
+    {submitted:true,tabId:'tab',challengeAttempted:true,challengePassed:false,challengeKey:'old',
+      challengeRounds:1,challengeAttempts:3,challengeOutcome:'blocked',challengeReloaded:true}));
+  let clock=1000,reloads=0,waits=0;
+  f.service.now=()=>clock;f.service.wait=async()=>{clock+=6000;waits++;if(waits>12)f.service.close();await tick();};
+  f.service.loginCookie=async()=>({state:'unknown'});
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'old',expired:true});
+  f.service.readCandidate=async()=>null;
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'}),error=>error.code==='STOPPED');
+  assert.equal(reloads,0);assert.equal(f.counts().submits,0);
+});
+
 test('组件三次没有执行时说明原因，停止重复尝试，之后登录成功仍自动恢复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));

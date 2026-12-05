@@ -65,6 +65,9 @@ test('只保存滑块指纹，区分新图片，页面无法观察时不误认�
   assert.equal(JSON.stringify(first).includes('secret-1'),false);
   dom.window.document.querySelector('#aliyunCaptcha-img').src='https://example.test/secret-2';
   assert.notEqual((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).key,first.key);
+  const message=dom.window.document.createElement('span');message.id='aliyunCaptcha-sliding-text';
+  message.textContent='验证超时，请关闭后重试';p.appendChild(message);
+  assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).expired,true);
   assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://gyl.scm121.com'}),{observed:false,visible:false,key:''});
   p.style.display='none';
   assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'}),{observed:true,visible:false,key:''});

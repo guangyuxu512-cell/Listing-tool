@@ -17,7 +17,7 @@ function stopped(){
 
 const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challengeHidden:false,
   challengeKey:'',challengeRounds:0,challengeAttempts:0,challengeAt:0,challengeOutcome:'',
-  challengeReloaded:false,challengeReloadedAt:0});
+  challengeReloaded:false,challengeReloadedAt:0,loginReopened:false});
 
 async function browserJson(port,path){
   const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
@@ -287,7 +287,8 @@ export class LoginRecovery {
       challengeAttempts=Math.max(0,Number(setting.challengeAttempts)||(challengeAttempted?2:0)),
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
-      challengeReloadedAt=Number(setting.challengeReloadedAt)||0,
+      challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
+      emptyFormSince=0,
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null;
     // A legacy in-progress login has already used one challenge, even if it
     // was saved before the round counter existed.
@@ -388,7 +389,7 @@ export class LoginRecovery {
           tabId=page.id;
           await this.remember(profileId,setting.secret,{tabId,owned:false,submitted,challengeAttempted,challengePassed,
             challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,
-            challengeReloaded,challengeReloadedAt});
+            challengeReloaded,challengeReloadedAt,loginReopened});
         }else{
           tabId=await this.createPage(port,profileId,setting.secret);
           submitted=false;page=(await this.pages(port)).find(item=>item.id===tabId);
@@ -425,6 +426,34 @@ export class LoginRecovery {
             (freshAccount||waitingReason?.security&&waitingReason.freshSession);
           const unresolvedPrompt=challengeAttempted&&!challengePassed&&!(freshAccount&&unchangedPrompt);
           if(candidate&&!(challenge&&(isNewChallenge(snapshot)||unresolvedPrompt||advancedPrompt)))return finish(candidate);
+          // An explicitly expired challenge, or a blocked challenge that has
+          // returned to an idle form, cannot complete on its own. Reopen the
+          // same page once only, after checking that this account has no live
+          // cookie; a later successful login is always checked first above.
+          const idleFailedForm=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&challengeAttempted&&
+            !challengePassed&&['blocked','not_attempted'].includes(challengeOutcome);
+          if(idleFailedForm){if(!emptyFormSince)emptyFormSince=this.now();}else emptyFormSince=0;
+          const reopenDue=!loginReopened&&challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
+            (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000)&&!candidate&&!readSlot&&
+            this.now()>=nextCookieCheckAt;
+          if(reopenDue){
+            nextCookieCheckAt=this.now()+5000;
+            const currentCookie=await this.loginCookie(cdp,auth);
+            if(currentCookie.state==='absent'){
+              loginReopened=true;submitted=false;challengeAttempted=false;challengePassed=false;challengeHidden=false;
+              challengeKey='';challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReloaded=false;challengeReloadedAt=0;
+              await this.remember(profileId,setting.secret,{loginReopened,submitted,challengeAttempted,challengePassed,
+                challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,
+                challengeReloaded,challengeReloadedAt});
+              this.setStatus('登录验证已失效，正在重新登录');
+              try{await cdp.send('Page.reload',{},8000);}catch{
+                this.setStatus('登录页面刷新失败，需要处理');
+                await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+              }
+              continue;
+            }
+            this.setStatus('验证结果待确认，正在检查登录');
+          }
           if(view?.kind==='rejected'){
             this.setStatus('聚水潭登录失败，请检查账号密码');
             if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
