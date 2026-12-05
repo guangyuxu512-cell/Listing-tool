@@ -14,12 +14,12 @@ test('普通请求及提交始终直连，详情普通报错和后台校验也�
   const create=createVendorFetcher({store,vendorPacer:pacer,
     bitService:async()=>{bitCalls++;throw new Error('unexpected Bit lookup');},
     fetchDirect:async _url=>{requests++;return requests===1?success():requests===2?
-      Response.json({success:false,code:1020200}):challenge();}});
+      Response.json({success:false,code:1020201}):challenge();}});
   const auth={accountKey:'account'};
   const active=await create(auth,{onVerification:()=>{}});
   const idle=await create(auth);
   assert.equal((await (await active.fetcher(detail,detailRead)).json()).success,true);
-  assert.equal((await (await active.fetcher(detail,detailRead)).json()).code,1020200);
+  assert.equal((await (await active.fetcher(detail,detailRead)).json()).code,1020201);
   const submit='https://gyl.scm121.com/api/goods/supplier/shelves/singleShelvesDouDian';
   assert.equal((await (await active.fetcher(submit,{method:'POST'})).json()).code,10209998);
   assert.equal((await (await idle.fetcher(detail,detailRead)).json()).code,10209998);
@@ -27,13 +27,53 @@ test('普通请求及提交始终直连，详情普通报错和后台校验也�
   assert.equal(requests,4);
 });
 
-test('收到平台验证响应后核对绑定账号，拒绝复用其他账号',async()=>{
-  let closed=0;
-  const create=createVendorFetcher({store,bitService:async()=>({ports:async()=>({'profile-a':1234})}),vendorPacer:pacer,
-    fetchDirect:async()=>challenge(),openSession:async()=>({account:{key:'other-account'},close:()=>closed++})});
-  const result=await create({accountKey:'expected-account'},{onVerification:()=>{}});
-  await assert.rejects(result.fetcher(detail,detailRead),error=>error.code==='AUTH');
-  assert.equal(closed,1);
+test('详情返回 1020200 时用同账号浏览器读取同一商品',async()=>{
+  let opened=0,closed=0,reads=0;
+  const session={account:{key:'account'},port:1234,fetch:async(url,options)=>{
+    assert.equal(url,detail);assert.deepEqual(options,detailRead);reads++;return success();
+  },close:()=>closed++};
+  const create=createVendorFetcher({store,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({'profile-a':1234})}),
+    fetchDirect:async()=>Response.json({success:false,code:1020200}),
+    openSession:async()=>{opened++;return session;}});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(opened,1);assert.equal(reads,1);transport.close();assert.equal(closed,1);
+});
+
+test('1020200 不会让非详情请求、无效商品参数或后台查询打开浏览器',async()=>{
+  let bitCalls=0;
+  const create=createVendorFetcher({store,vendorPacer:pacer,
+    bitService:async()=>{bitCalls++;throw new Error('unexpected Bit lookup');},
+    fetchDirect:async()=>Response.json({success:false,code:1020200})});
+  const active=await create({accountKey:'account'},{onVerification:()=>{}});
+  const idle=await create({accountKey:'account'});
+  const other='https://gyl.scm121.com/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList';
+  assert.equal((await (await active.fetcher(other,detailRead)).json()).code,1020200);
+  assert.equal((await (await active.fetcher(detail,{method:'POST',body:'{}'})).json()).code,1020200);
+  assert.equal((await (await idle.fetcher(detail,detailRead)).json()).code,1020200);
+  assert.equal(bitCalls,0);
+});
+
+test('详情 1020200 时浏览器未打开，保留原始错误等待恢复',async()=>{
+  const create=createVendorFetcher({store,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({})}),
+    fetchDirect:async()=>Response.json({success:false,code:1020200}),
+    openSession:async()=>{throw new Error('unexpected browser connection');}});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{}});
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).code,1020200);
+});
+
+test('详情需要浏览器时核对绑定账号，拒绝复用其他账号',async()=>{
+  for(const code of [10209998,1020200]){
+    let closed=0;
+    const create=createVendorFetcher({store,bitService:async()=>({ports:async()=>({'profile-a':1234})}),vendorPacer:pacer,
+      fetchDirect:async()=>Response.json({success:false,code}),
+      openSession:async()=>({account:{key:'other-account'},close:()=>closed++})});
+    const result=await create({accountKey:'expected-account'},{onVerification:()=>{}});
+    await assert.rejects(result.fetcher(detail,detailRead),error=>error.code==='AUTH');
+    assert.equal(closed,1);
+  }
 });
 
 test('需要验证且比特未打开时保留平台的验证响应',async()=>{

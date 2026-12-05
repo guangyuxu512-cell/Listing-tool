@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {identity,liveBrowserFetch} from '../src/live-fetch.js';
 import {VendorApi} from '../src/vendor-api.js';
+import {createVendorFetcher} from '../src/vendor-transport.js';
 
 const token=(coId,uid,nonce='')=>'x.'+Buffer.from(JSON.stringify({coId,uid,nonce})).toString('base64url')+'.x';
 
@@ -128,6 +129,22 @@ function productContextFixture({pageResult={success:true,data:{itemSkuList:[{}]}
   return {...f,stats:()=>({homeReads,detailReads,opened,closed,navigation}),
     detail:id=>liveBrowserFetch(f.session,detailUrl,{method:'POST',body:detailBody(id)})};
 }
+
+test('直连和普通页面均返回 1020200 时，读取同一商品详情页并继续',async()=>{
+  const f=productContextFixture();let directReads=0;
+  f.session.port=1234;f.session.fetch=(url,options)=>liveBrowserFetch(f.session,url,options);
+  f.session.close=()=>{};
+  const create=createVendorFetcher({store:{read:async()=>({vendor:{profileId:'profile-a'}})},
+    bitService:async()=>({ports:async()=>({'profile-a':1234})}),
+    vendorPacer:{wrap:fetcher=>fetcher},openSession:async()=>f.session,
+    fetchDirect:async()=>{directReads++;return Response.json({success:false,code:'1020200'});}});
+  const notices=[],transport=await create({accountKey:f.session.account.key},{onVerification:state=>notices.push(state)});
+  const response=await transport.fetcher(detailUrl,{method:'POST',body:detailBody('abc-123')});
+  assert.equal((await response.json()).success,true);
+  assert.equal(directReads,1);assert.equal(f.stats().opened,1);
+  assert.match(f.stats().navigation,/\/channel\/goodsDetailNew\/abc-123\?itemCoId=456$/);
+  assert.deepEqual(notices,[]);transport.close();
+});
 
 test('首页详情读取失败时改在后台商品页读取，并复用于后续商品',async()=>{
   const f=productContextFixture();

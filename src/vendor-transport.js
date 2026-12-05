@@ -10,18 +10,18 @@ async function loginExpired(response){
   catch{return false;}
 }
 
-async function needsDetailVerification(url,options,response) {
+async function needsDetailBrowser(url,options,response) {
   if(options.method!=='POST'||!response.ok)return false;
   try {
     const target=new URL(typeof url==='string'?url:url.url);
     if(target.origin!=='https://gyl.scm121.com'||target.pathname!==DETAIL_PATH||!detailIds(options.body))return false;
     const result=await response.clone().json();
-    return result?.success!==true&&String(result?.code)==='10209998';
+    return result?.success!==true&&['10209998','1020200'].includes(String(result?.code));
   } catch {return false;}
 }
 
-// Normal requests use the saved account. A browser belongs to the verification
-// path only, and must be bound to the very same account.
+// Normal requests use the saved account. Specific detail failures fall back to
+// the same account's browser, which can read the current product context.
 export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
   openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
@@ -67,7 +67,7 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
           response=await fetchDirect(url,{...options,headers:{...options.headers,...authHeaders(updated)}});
         }else void recovery.catch(()=>{});
       }
-      if(!canVerify||options.signal?.aborted||closed||isCancelled?.()||!await needsDetailVerification(url,options,response))return response;
+      if(!canVerify||options.signal?.aborted||closed||isCancelled?.()||!await needsDetailBrowser(url,options,response))return response;
       opening??=openForVerification();
       const browser=await opening;
       if(!browser||options.signal?.aborted||closed||isCancelled?.())return response;
