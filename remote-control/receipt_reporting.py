@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from receipt_contract import timestamp
-from relay_contract import ApiError, clean_string, encoded
+from relay_contract import ApiError, clean_string, encoded, redact
 
 PAUSED = ":work:1"
 CLOSED = ":work:2"
@@ -29,6 +29,31 @@ def create_outbox(db):
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS receipt_report_due ON receipt_reporting_outbox(state,next_attempt,event_id)")
     db.execute("CREATE INDEX IF NOT EXISTS receipt_report_result ON receipt_reporting_outbox(receipt_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS listing_progress_outbox (
+        event_id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
+        last_status INTEGER, accepted_at TEXT
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS listing_progress_due ON listing_progress_outbox(state,next_attempt,event_id)")
+
+
+def receipt_shop_name(db, receipt):
+    """Only use the reporting window's observed catalog, never infer a name."""
+    row = db.execute("""SELECT w.catalog FROM listing_receipts r JOIN workers w ON w.id=r.worker_id
+                        WHERE r.receipt_id=?""", (receipt["receiptId"],)).fetchone()
+    if row is None:
+        return None
+    try:
+        catalog = json.loads(row["catalog"])
+        shops = catalog.get("shops", []) if isinstance(catalog, dict) else []
+        for shop in shops:
+            if isinstance(shop, dict) and shop.get("id") == receipt["jstShopId"]:
+                name = shop.get("name")
+                if clean_string(name, 200):
+                    return redact(name)
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def outcome(receipt, binding):
@@ -47,6 +72,9 @@ def enqueue_reporting(db, receipt, binding=None):
     detail = {"receiptId": rid, "jstShopId": receipt["jstShopId"], "libraryBase": receipt["libraryBase"],
               "saleType": sale, "traceState": "verified_product" if binding else "pending",
               "listingSource": receipt["source"]}
+    shop_name = receipt_shop_name(db, receipt)
+    if shop_name:
+        detail["shopName"] = shop_name
     if receipt["listingTaskId"]:
         detail["listingTaskId"] = receipt["listingTaskId"]
     if receipt["productVersion"]:
@@ -141,9 +169,12 @@ class ReportingDelivery:
 
     def drain(self, limit=48):
         with self.connect() as db:
-            rows = db.execute("""SELECT event_id,body,attempts FROM receipt_reporting_outbox
+            rows = db.execute("""SELECT event_id,body,attempts,next_attempt,'receipt' AS kind FROM receipt_reporting_outbox
                                  WHERE state='pending' AND next_attempt<=?
-                                 ORDER BY next_attempt,event_id LIMIT ?""", (self.now(), limit)).fetchall()
+                                 UNION ALL
+                                 SELECT event_id,body,attempts,next_attempt,'progress' AS kind FROM listing_progress_outbox
+                                 WHERE state='pending' AND next_attempt<=?
+                                 ORDER BY next_attempt,event_id LIMIT ?""", (self.now(), self.now(), limit)).fetchall()
         if not rows:
             return 0
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -152,7 +183,8 @@ class ReportingDelivery:
             for row, (state, status, accepted) in zip(rows, results):
                 attempts = row["attempts"] + 1
                 next_attempt = self.now() + min(900, 5 * 2 ** min(attempts - 1, 8)) if state == "pending" else 0
-                db.execute("""UPDATE receipt_reporting_outbox
+                table = "listing_progress_outbox" if row["kind"] == "progress" else "receipt_reporting_outbox"
+                db.execute(f"""UPDATE {table}
                               SET state=?,attempts=?,next_attempt=?,last_status=?,accepted_at=?
                               WHERE event_id=? AND state='pending' AND attempts=?""",
                            (state, attempts, next_attempt, status, accepted, row["event_id"], row["attempts"]))

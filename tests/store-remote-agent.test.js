@@ -28,6 +28,23 @@ function fixture(){
   agent.start=()=>{};
   return {store,states,updates,releases,agent};
 }
+
+test('领取任务后进度携带原窗口和账号，遥测失败不阻塞任务',async()=>{
+  const f=fixture(),origins=[],tasks=[];f.agent.busy=()=>false;
+  f.agent.onLocalTask=value=>{tasks.push(value);throw new Error('模拟回传异常');};
+  f.agent.onLocalProgress=(_id,_value,origin)=>{origins.push(origin);throw new Error('模拟回传异常');};
+  f.agent.execute=async(_task,hooks)=>{
+    hooks.onProgress({shopId:'11',shopName:'测试店',phase:'publish',completed:1,total:1});
+    return {status:'finished',tasks:[{shopId:'11',productId:'12345678',status:'success'}]};
+  };
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await f.agent.tick();await settle();
+  if(f.agent.executions.size)await Promise.all([...f.agent.executions.values()]);
+  assert.equal(f.states.get(ids[0]).status,'completed');
+  assert.equal(origins.length,1);assert.equal(origins[0].profileId,profile);
+  assert.equal(origins[0].accountKey,f.store.data.remote.accountKey);
+  assert.ok(tasks.length>=2);assert.ok(tasks.every(row=>row.profileId===profile&&row.accountKey===origins[0].accountKey));
+});
 test('已有店铺执行时继续接收另一店铺，并分别回传结果',async()=>{
   const f=fixture();f.agent.busy=()=>false;await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
   f.agent.busy=()=>true;await f.agent.tick();await settle();

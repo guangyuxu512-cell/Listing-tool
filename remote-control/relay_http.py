@@ -182,6 +182,8 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 return 200,data,None
             if self.command=='POST' and path==API+'/worker/receipts' and receipts is not None:
                 return 200,receipts.ingest(self.auth('worker'),self.body(MAX_RECEIPT_BODY)),None
+            if self.command=='POST' and path==API+'/worker/progress' and receipts is not None:
+                return 200,receipts.progress.ingest(self.auth('worker'),self.body(MAX_RECEIPT_BODY)),None
             if self.command=='GET' and path==API+'/closure/receipts' and receipts is not None:
                 workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'read')
                 try:params=parse_qs(url.query,keep_blank_values=True,max_num_fields=6)

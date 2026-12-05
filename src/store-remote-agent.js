@@ -86,8 +86,9 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.status='远程任务执行中';
     const controller=new AbortController();this.controllers.set(id,controller);
     const targets=Array.isArray(task.payload?.targets)?task.payload.targets:(Array.isArray(task.targets)?task.targets:[]);
-    const hooks={onProgress:value=>{this.progressTask(id,value);try{this.onLocalProgress(id,safeProgress(value));}catch{}},signal:controller.signal};
-    const notice=async outcome=>{try{await this.onLocalTask({taskId:id,targets,outcome,recover});}catch{}};
+    const origin={profileId:task.profileId,accountKey:task.accountKey};
+    const hooks={onProgress:value=>{this.progressTask(id,value);try{this.onLocalProgress(id,safeProgress(value),origin);}catch{}},signal:controller.signal};
+    const notice=async outcome=>{try{await this.onLocalTask({taskId:id,targets,outcome,recover,...origin});}catch{}};
     const work=Promise.resolve().then(async()=>{
       await notice(null);return recover?this.recover(id,hooks):this.execute(task,hooks);
     }).then(async outcome=>{
@@ -140,7 +141,7 @@ export class StoreRemoteAgent extends RemoteAgent {
         }
         if(!this.executions.has(taskId)){
           if(item.final)await this.syncTask(taskId,item.final);
-          else this.beginTask({taskId,targets:item.targets},{recover:true});
+          else this.beginTask({taskId,targets:item.targets,profileId:state.remote.profileId,accountKey:state.remote.accountKey},{recover:true});
         }
         this.requestStop(taskId,hb?.task);
       }));
@@ -178,7 +179,7 @@ export class StoreRemoteAgent extends RemoteAgent {
           }
         });
         if(!saved)throw new Error('浏览器配置已变化');
-        this.beginTask(task);if(syncFailed)this.status='结果待同步';return;
+        this.beginTask({...task,profileId:state.remote.profileId,accountKey:state.remote.accountKey});if(syncFailed)this.status='结果待同步';return;
       }
       this.status=syncFailed?'结果待同步':this.executions.size?'远程任务执行中':'已连接';
     }catch(error){this.status=error?.status===409?'窗口或账号绑定已变化':error?.status===401?'设备授权失效':'远程接口未连接';}

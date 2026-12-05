@@ -8,6 +8,7 @@ from threading import Lock
 from receipt_contract import HASH, REFERENCE, SHOP_ID, clean_receipt, library_base, matches, timestamp
 from receipt_reporting import create_outbox, enqueue_reporting, outcome
 from listing_closure import ListingClosure
+from progress_reporting import ProgressStore
 from relay_contract import ApiError, HEX_ID, PRODUCT_ID, clean_string, digest, encoded
 
 MAX_RECEIPT_BODY = 2 * 1024 * 1024
@@ -55,6 +56,7 @@ class ReceiptStore:
             create_outbox(db)
         self.closure = ListingClosure(relay, policy)
         relay.closure = self.closure
+        self.progress = ProgressStore(relay, policy)
 
     def _require_scope(self, worker, base, shop):
         if not self.policy.allows(worker, base, shop):

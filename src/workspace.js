@@ -25,6 +25,7 @@ import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {checkReports,publishReports} from './listing-feedback.js';
 import {FeedbackDelivery} from './feedback-delivery.js';
 import {ReceiptDelivery} from './receipt-delivery.js';
+import {StoreProgressReporting} from './store-progress-reporting.js';
 import {assertReceiptLibrary,receiptScope} from './listing-receipts.js';
 import {safeMessage} from './safe-message.js';
 import {CarrierPreparation} from './carrier-preparation.js';
@@ -105,6 +106,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   }
   const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient});
   const receiptDelivery=new ReceiptDelivery({store,directoryFor});
+  const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,
     onStatus:status=>{
@@ -278,6 +280,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     stopBootstrap:()=>handlers.get('stop')(),
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
     canAppend:()=>!!(accountContext&&runner&&typeof runner.add==='function'),
+    onTask:item=>storeProgress.local(item),onProgress:(id,value,item)=>storeProgress.progress(id,value,item),
     send:(sender,channel,value)=>{if(sender&&!sender.isDestroyed())sender.send(channel,value);},
     bootstrap:async(task,sender,signal,onLaunching)=>{
       try{
@@ -831,7 +834,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
-    onLocalTask:value=>remoteTaskView.record(value),onLocalProgress:(id,value)=>remoteTaskView.progress(id,value),
+    onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
+    onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
     options:{...remoteAgentOptions,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
@@ -854,9 +858,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
       loginRecovery.start();
       receiptDelivery.start();
+      storeProgress.start();
       void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender);});
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
-      receiptDelivery.close();remoteAgent.stopAllByUi();remoteAgent.close();if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();}};
+      receiptDelivery.close();const drained=storeProgress.close();remoteAgent.stopAllByUi();remoteAgent.close();
+      if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();return drained;}};
 }
