@@ -483,8 +483,12 @@ export class LoginRecovery {
           const idleFailedForm=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&challengeAttempted&&
             !challengePassed&&['blocked','not_attempted'].includes(challengeOutcome);
           if(idleFailedForm){if(!emptyFormSince)emptyFormSince=this.now();}else emptyFormSince=0;
+          // A read may take longer than the 200 ms observation window. Keep
+          // measuring the same idle form during that read; otherwise every
+          // slow probe resets the timer before a completed probe can recover.
+          // Starting a retry still requires the read to have finished below.
           const idleSubmitted=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&!view.submitting&&
-            submitted&&!candidate&&!readSlot&&!waitingReason;
+            submitted&&!candidate&&!waitingReason;
           if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
           const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
@@ -527,7 +531,7 @@ export class LoginRecovery {
           }
           // No further login submission follows the one persisted retry.
           // Keep its marker so later checks can observe completion safely.
-          if(loginReopened&&idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
+          if(loginReopened&&idleSubmitted&&!readSlot&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
             const currentCookie=await this.loginCookie(cdp,auth);
             if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
               throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});

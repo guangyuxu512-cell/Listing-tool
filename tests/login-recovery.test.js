@@ -158,6 +158,51 @@ test('登录长时间无会话时仅重试原登录页一次，确认真实会�
   assert.deepEqual((await f.store.read()).selected,{shopIds:['1','2'],freightByShop:{'1':'3'}});
 });
 
+test('登录状态读取超过 200ms 时空闲表单等待仍能累计并限次恢复',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,ready=false,waits=0;
+  f.service.now=()=>clock;
+  f.service.readCandidate=async()=>{
+    await new Promise(resolve=>setTimeout(resolve,220));
+    return ready?{token:f.newToken,accountKey:identity(f.oldToken).key}:null;
+  };
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return {kind:'form',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;ready=true;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.closeOwned=async()=>{};
+  f.service.wait=async()=>{clock+=12000;if(++waits>20)f.service.close();await new Promise(resolve=>setTimeout(resolve,30));};
+  const value=await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key});
+  assert.equal(value.token,f.newToken);assert.equal(reloads,1);assert.equal(submits,1);
+  assert.equal(f.counts().opens,0);
+});
+
+test('登录状态读取尚未返回时不刷新或再次提交，即使空闲时间已到',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,waits=0;
+  f.service.now=()=>clock;
+  f.service.readCandidate=async()=>{
+    await new Promise(resolve=>setTimeout(resolve,460));
+    return {token:f.newToken,accountKey:identity(f.oldToken).key};
+  };
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return {kind:'form',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.closeOwned=async()=>{};
+  f.service.wait=async()=>{clock+=120000;if(++waits>10)f.service.close();await new Promise(resolve=>setTimeout(resolve,30));};
+  const value=await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key});
+  assert.equal(value.token,f.newToken);assert.equal(reloads,0);assert.equal(submits,0);
+});
+
 test('其他标签出现验证时不刷新或重复提交登录',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
