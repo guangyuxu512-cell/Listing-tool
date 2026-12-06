@@ -21,6 +21,8 @@ const isOwnedLoginForm=page=>{
 };
 const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
+const REJECTED_LOGIN_MESSAGES={password:'聚水潭账号或密码错误，请更新已保存的账号密码',
+  account:'聚水潭账号不存在，请检查已保存的账号',locked:'聚水潭账号已锁定，请检查账号状态'};
 
 function stopped(){
   return Object.assign(new Error('自动登录已停止'),{code:'STOPPED',beforeRequest:true});
@@ -28,7 +30,7 @@ function stopped(){
 
 const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challengeHidden:false,
   challengeKey:'',challengeRounds:0,challengeAttempts:0,challengeAt:0,challengeOutcome:'',
-  challengeReloaded:false,challengeReloadedAt:0,loginReopened:false});
+  challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:''});
 
 async function browserJson(port,path){
   const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
@@ -136,6 +138,10 @@ export class LoginRecovery {
     }
     if(!setting?.enabled||!setting.secret)throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
     if(setting.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请重新设置自动登录'),{code:'AUTH'});
+    if(REJECTED_LOGIN_MESSAGES[setting.loginRejected]){
+      const message=REJECTED_LOGIN_MESSAGES[setting.loginRejected];this.setStatus(message);
+      throw Object.assign(new Error(message),{code:'AUTH'});
+    }
     if(setting.secret===this.failedSecret&&Date.now()<this.failedUntil)
       throw Object.assign(new Error(this.status||'自动登录需要处理'),{code:'AUTH'});
     if(this.closed)throw stopped();
@@ -364,8 +370,13 @@ export class LoginRecovery {
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
-      emptyFormSince=0,idleSubmittedSince=0,
+      emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null;
+    // Older releases did not identify their own submissions. Give an already
+    // submitted, owned legacy login one bounded recovery if its page carries
+    // a password-error notice; new submissions are marked before clicking.
+    const legacySubmitted=setting.submitted===true&&setting.owned===true&&!!setting.tabId&&
+      setting.loginSubmissionVersion===undefined;
     // A legacy in-progress login has already used one challenge, even if it
     // was saved before the round counter existed.
     if(challengeAttempted&&!challengeRounds)challengeRounds=1;
@@ -493,7 +504,8 @@ export class LoginRecovery {
           // The user may already have clicked the login button before the
           // recovery starts. A visible login challenge is an in-flight login.
           if(challenge&&!submitted){
-            submitted=true;await this.remember(profileId,setting.secret,{submitted:true});
+            submitted=true;await this.remember(profileId,setting.secret,{submitted:true,loginSubmissionVersion:1});
+            submissionVersion=1;
           }
           if(snapshot.observed&&!snapshot.visible&&challengeAttempted&&!challengeHidden){
             challengeHidden=true;nextReadAt=0;
@@ -525,7 +537,8 @@ export class LoginRecovery {
           // measuring the same idle form during that read; otherwise every
           // slow probe resets the timer before a completed probe can recover.
           // Starting a retry still requires the read to have finished below.
-          const idleSubmitted=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&!view.submitting&&
+          const retryableView=view?.kind==='form'||(legacySubmitted&&view?.kind==='rejected'&&view.reason==='password');
+          const idleSubmitted=snapshot.observed&&!snapshot.visible&&retryableView&&!view.submitting&&
             submitted&&!candidate&&!waitingReason;
           if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
           const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
@@ -569,10 +582,22 @@ export class LoginRecovery {
           }
           // No further login submission follows the one persisted retry.
           // Keep its marker so later checks can observe completion safely.
-          if(loginReopened&&idleSubmitted&&!readSlot&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
+          if(loginReopened&&idleSubmitted&&view?.kind==='form'&&!readSlot&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
             const currentCookie=await this.loginCookie(cdp,auth);
             if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
               throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});
+          }
+          const settledRejection=setting.owned===true&&submissionVersion===1&&submitted&&
+            snapshot.observed&&!snapshot.visible&&view?.kind==='rejected'&&!!REJECTED_LOGIN_MESSAGES[view.reason]&&
+            !view.submitting&&!candidate&&!waitingReason;
+          if(settledRejection){if(!rejectedSince)rejectedSince=this.now();}else rejectedSince=0;
+          if(settledRejection&&!readSlot&&this.now()-rejectedSince>=IDLE_LOGIN_WAIT_MS&&
+            await this.retryPageReady(port,page,cdp,auth)){
+            const current=await this.store.read(),activeSetting=await this.settings(profileId);
+            if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret||
+              !activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
+            await this.remember(profileId,setting.secret,{loginRejected:view.reason});
+            throw Object.assign(new Error(REJECTED_LOGIN_MESSAGES[view.reason]),{code:'AUTH'});
           }
           if(view?.kind==='rejected'){
             this.setStatus('聚水潭登录失败，请检查账号密码');
@@ -590,8 +615,8 @@ export class LoginRecovery {
             }
             if(canSubmit){
             // Mark before clicking. Restarting cannot submit the same form twice.
-            await this.remember(profileId,setting.secret,{submitted:true});
-            submitted=true;
+            await this.remember(profileId,setting.secret,{submitted:true,loginSubmissionVersion:1});
+            submitted=true;submissionVersion=1;
             check();
             const current=await this.store.read();
             if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret)

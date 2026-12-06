@@ -62,6 +62,19 @@ test('登录页只填写当前聚水潭账号表单，并按授权勾选协议',
   assert.equal(submits,1);w.close();
 });
 
+test('登录页区分密码错误、锁定与加载状态',()=>{
+  const dom=new JSDOM('<form><input id="username"><input id="password"><button type="submit">登录</button></form><div class="ant-alert-message"></div>',
+    {url:'https://account.scm121.com/user/login',runScripts:'outside-only'});
+  const w=dom.window,notice=w.document.querySelector('.ant-alert-message');
+  const state=()=>w.eval('('+loginPageState.toString()+')()');
+  notice.textContent='账号或密码错误';
+  assert.equal(state().kind,'rejected');assert.equal(state().reason,'password');assert.equal(state().submitting,false);
+  w.document.querySelector('button').disabled=true;assert.equal(state().submitting,true);
+  notice.textContent='账户已锁定，密码错误';assert.equal(state().reason,'locked');
+  notice.textContent='账号不存在';assert.equal(state().reason,'account');
+  notice.textContent='登录失败';assert.equal(state().reason,'unknown');w.close();
+});
+
 test('多店同时失效只登录一次，等待验证后确认真实店铺响应再恢复',async()=>{
   const f=fixture();await f.service.configure({username:'login-user-long',password:'login-pass-long',agreed:true});
   const config=await f.credentialsStore.read();
@@ -156,6 +169,156 @@ test('登录长时间无会话时仅重试原登录页一次，确认真实会�
   assert.equal(value.token,f.newToken);assert.equal(reloads,1);assert.equal(submits,1);
   assert.equal(f.counts().opens,0);
   assert.deepEqual((await f.store.read()).selected,{shopIds:['1','2'],freightByShop:{'1':'3'}});
+});
+
+test('旧提交留下的密码错误只在原有登录页限次重试，认证后才恢复',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,ready=false,refreshed=false,waits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>ready?{token:f.newToken,accountKey:identity(f.oldToken).key}:null;
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return refreshed?{kind:'form',submitting:false}:{kind:'rejected',reason:'password',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;ready=true;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload'){reloads++;refreshed=true;}},close(){}});
+  f.service.closeOwned=async()=>{};
+  f.service.wait=async()=>{if(++waits>50)throw new Error('模拟等待过久');clock+=10000;await tick();};
+  const value=await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key});
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(value.token,f.newToken);assert.equal(reloads,1);assert.equal(submits,1);
+  assert.equal(saved.loginReopened,true);assert.equal(saved.loginSubmissionVersion,1);assert.equal(f.counts().opens,0);
+});
+
+test('旧密码错误重试后仍失败，重启也不重复提交',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  const activity=[];f.service.activity={begin(){activity.push('begin');return ()=>activity.push('end');}};
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,refreshed=false,waits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return refreshed&&!submits?{kind:'form',submitting:false}:{kind:'rejected',reason:'password',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload'){reloads++;refreshed=true;}},close(){}});
+  f.service.wait=async()=>{clock+=10000;if(++waits>28)f.service.close();await tick();};
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH'&&/账号或密码错误/.test(error.message));
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.loginReopened,true);assert.equal(saved.loginSubmissionVersion,1);assert.equal(saved.loginRejected,'password');
+  assert.equal(reloads,1);assert.equal(submits,1);
+  assert.deepEqual(activity,['begin','end']);
+  f.service.closed=false;f.service.failedSecret='';waits=0;
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH'&&/账号或密码错误/.test(error.message));
+  assert.equal(reloads,1);assert.equal(submits,1);assert.deepEqual(activity,['begin','end']);
+});
+
+test('旧密码错误重试标记写入失败或其他页面出现验证时不提交',async()=>{
+  for(const scenario of ['disk','challenge']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+    let clock=1000,reloads=0,submits=0,waits=0;
+    f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+    f.service.pages=async()=>[{id:'tab',type:'page',url:'https://account.scm121.com/user/login'},
+      ...(scenario==='challenge'?[{id:'other',type:'page',url:'https://gyl.scm121.com/'}]:[])];
+    f.service.probeChallenge=async(cdp)=>({observed:true,visible:scenario==='challenge'&&cdp.other,key:''});
+    f.service.connectPage=async(port,page)=>({other:page.id==='other',evaluate:async expr=>{
+      if(expr.includes('function loginPageState'))return {kind:'rejected',reason:'password',submitting:false};
+      if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+      throw new Error('unexpected expression');
+    },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+    if(scenario==='disk'){
+      const remember=f.service.remember.bind(f.service);
+      f.service.remember=async(id,secret,change)=>{if(change.loginReopened)throw new Error('模拟写盘失败');return remember(id,secret,change);};
+    }
+    f.service.wait=async()=>{clock+=10000;if(++waits>20)f.service.close();await tick();};
+    await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),
+      error=>scenario==='disk'?/模拟写盘失败/.test(error.message):error.code==='STOPPED');
+    assert.equal(reloads,0,scenario);assert.equal(submits,0,scenario);
+    assert.equal((await f.credentialsStore.read()).autoLogin[profile].submitted,true);
+  }
+});
+
+test('锁定、账号不存在、未知错误或新版已提交的密码错误不再自动重试',async()=>{
+  for(const scenario of ['locked','account','unknown','new-password','not-owned']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    const existing={submitted:true,owned:scenario!=='not-owned',tabId:'tab'};
+    if(scenario==='new-password')existing.loginSubmissionVersion=1;
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],existing));
+    let clock=1000,reloads=0,submits=0,waits=0;
+    f.service.now=()=>clock;f.service.readCandidate=async()=>null;
+    f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});f.service.loginCookie=async()=>({state:'absent'});
+    f.service.connectPage=async()=>({evaluate:async expr=>{
+      if(expr.includes('function loginPageState'))return {kind:'rejected',reason:scenario.endsWith('password')||scenario==='not-owned'?'password':scenario,submitting:false};
+      if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+      throw new Error('unexpected expression');
+    },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+    f.service.wait=async()=>{clock+=10000;if(++waits>20)f.service.close();await tick();};
+    await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),
+      error=>scenario==='new-password'?error.code==='AUTH':error.code==='STOPPED');
+    assert.equal(reloads,0,scenario);assert.equal(submits,0,scenario);
+  }
+});
+
+test('新版首次提交后出现密码错误，进程重启也不会当旧错误再次提交',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:false,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,waits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return submits?{kind:'rejected',reason:'password',submitting:false}:{kind:'form',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.wait=async()=>{clock+=10000;if(++waits>20)f.service.close();await tick();};
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH'&&/账号或密码错误/.test(error.message));
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.submitted,true);assert.equal(saved.loginSubmissionVersion,1);assert.equal(saved.loginRejected,'password');assert.equal(submits,1);
+  f.service.closed=false;f.service.failedSecret='';waits=0;
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH'&&/账号或密码错误/.test(error.message));
+  assert.equal(submits,1);assert.equal(reloads,0);
+});
+
+test('明确错误状态只绑定旧凭据，重新保存凭据后可以恢复',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'old',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{loginRejected:'password',loginSubmissionVersion:1}));
+  let runs=0;f.service.run=async()=>{runs++;return {token:f.newToken};};
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH');assert.equal(runs,0);
+  await f.service.configure({username:'a',password:'new',agreed:true});
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,undefined);
+  assert.equal((await f.service.recover(auth)).token,f.newToken);assert.equal(runs,1);
+});
+
+test('旧错误页面的会话迟到时先确认会话，不重复登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,reads=0,waits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>++reads>=9?{token:f.newToken,accountKey:identity(f.oldToken).key}:null;
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});f.service.loginCookie=async()=>({state:'present'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return {kind:'rejected',reason:'password',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.closeOwned=async()=>{};f.service.wait=async()=>{clock+=10000;if(++waits>20)f.service.close();await tick();};
+  assert.equal((await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(reloads,0);assert.equal(submits,0);
+});
+
+test('错误提示尚未完成会话查询时不写入明确失败',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',loginSubmissionVersion:1}));
+  let clock=1000,waits=0;const slow=deferred();f.service.now=()=>clock;f.service.readCandidate=()=>slow.promise;
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'rejected',reason:'password',submitting:false}),send:async()=>{},close(){}});
+  f.service.wait=async()=>{clock+=20000;if(++waits>8)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),error=>error.code==='STOPPED');
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,undefined);
+  slow.resolve(null);
 });
 
 test('登录状态读取超过 200ms 时空闲表单等待仍能累计并限次恢复',async()=>{
