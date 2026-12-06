@@ -82,12 +82,13 @@ export class StoreProgressReporting {
       let saved;try{saved=JSON.parse(await fs.readFile(file,'utf8'));}catch{}
       if(saved?.scope&&(saved.scope.profileId!==scope.profileId||saved.scope.accountKey!==scope.accountKey||
         saved.scope.libraryBase!==scope.libraryBase))return;
-      active={scope,task,shop,file,last:saved?.last||{shopName:'',completedCount:0,totalCount:0,status:'waiting'},lastStaged:0};
+      active={scope,task,shop,file,last:saved?.last||{shopName:'',completedCount:0,totalCount:0,status:'waiting'},lastStaged:0,revision:0};
       this.active.set(key,active);
     }
     if(['completed','failed'].includes(active.last.status)&&['waiting','working'].includes(change.status)){
       this.active.delete(key);return;
     }
+    active.revision++;
     const name=safeName(change.shopName);
     const completed=count(change.completedCount),total=count(change.totalCount);
     if(name)active.last.shopName=name;
@@ -159,7 +160,13 @@ export class StoreProgressReporting {
           await this.stage(active,{...active.last,status:'paused'});this.active.delete(key);return;
         }
         if(now-active.lastStaged<10000)return;
-        active.lastStaged=now;await this.stage(active,{...active.last});
+        const snapshot={...active.last},revision=active.revision;
+        active.lastStaged=now;await this.stage(active,snapshot);
+        // A failed terminal write stays active for a later retry. Once that
+        // retry succeeds it must stop generating new terminal snapshots; keep
+        // the entry if any newer update arrived while the write was in flight.
+        if(terminal.has(snapshot.status)&&this.active.get(key)===active&&active.revision===revision)
+          this.active.delete(key);
       }));
       await this.flush();
     }catch{}finally{this.ticking=false;}
