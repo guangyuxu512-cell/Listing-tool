@@ -15,6 +15,7 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.enroll=options.enroll||null;this.nextEnrollment=0;
     this.ensureInstallation=options.ensureInstallation||null;this.nextInstallation=0;this.installationInFlight=null;
     this.installationStatus='';this.onInstallationStatus=options.onInstallationStatus||(()=>{});
+    this.activity=options.activity||null;
     if(this.enroll)this.status='等待自动接入';
     this.quiescing=false;
   }
@@ -78,11 +79,16 @@ export class StoreRemoteAgent extends RemoteAgent {
   async finishTask(taskId,outcome){
     await this.updateTails.get(taskId);this.updateTails.delete(taskId);
     const final=finalReport(outcome);await this.saveTask(taskId,{final});
-    try{await this.syncTask(taskId,final);this.status='已连接';}
-    catch{this.status='结果待同步';}
+    try{
+      await this.syncTask(taskId,final);this.status='已连接';
+      const current=await this.state();
+      return !!final.requiresReview||!current||!!this.activeMap(current.remote)[taskId];
+    } catch {this.status='结果待同步';return true;}
   }
   beginTask(task,{recover=false}={}){
     const id=task.taskId;if(this.executions.has(id))return;
+    const finishActivity=this.activity?.begin();
+    let uncertain=true;
     this.status='远程任务执行中';
     const controller=new AbortController();this.controllers.set(id,controller);
     const targets=Array.isArray(task.payload?.targets)?task.payload.targets:(Array.isArray(task.targets)?task.targets:[]);
@@ -98,8 +104,8 @@ export class StoreRemoteAgent extends RemoteAgent {
       const result={status:'error',error:error?.message||'远程任务失败',requiresReview:!!error?.requiresReview,
         ...(error?.notSubmitted===true?{notSubmitted:true}:{})};
       await notice(result);return this.finishTask(id,result);
-    })
-      .finally(()=>{this.executions.delete(id);this.controllers.delete(id);});
+    }).then(value=>{uncertain=!!value;},()=>{this.status='结果待同步';})
+      .finally(()=>{this.executions.delete(id);this.controllers.delete(id);finishActivity?.(uncertain);});
     this.executions.set(id,work);
     // A claim may finish after window shutdown started. Save its lease, then
     // stop it through the normal result-reporting path without submitting it.
@@ -159,13 +165,19 @@ export class StoreRemoteAgent extends RemoteAgent {
           return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog});
         }).catch(()=>{this.lastCatalog=this.now()-this.catalogMs+60000;}).finally(()=>{this.catalogInFlight=null;});
       }
+      // Claiming is itself a remote state change. Persist busy first, and keep
+      // an ambiguous marker if the claim response or local lease save is lost.
+      const finishClaim=this.activity?.begin({probe:true});let claimUncertain=true;
+      try {
       const claimed=await state.client.claim(state.token,state.remote.profileId,
         {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{}),
           ...(capabilities?.closureVersion===1&&capabilities.listingPackageVersion===1?{listingPackageVersion:1}:{}),
           ...(capabilities?.scopedCatalogVersion===1?{scopedLibraryVersion:1}:{})});
-      const task=claimed?.task;
-      if(task){
-        if(!idPattern.test(String(task.taskId||''))||!leasePattern.test(String(task.lease||''))||
+      if(!claimed || !Object.hasOwn(claimed,'task'))throw new Error('远程任务领取结果无效');
+      const task=claimed.task;
+      if(task!==null){
+        if(!task || typeof task!=='object' || Array.isArray(task) ||
+          !idPattern.test(String(task.taskId||''))||!leasePattern.test(String(task.lease||''))||
           !task.payload||typeof task.payload!=='object')throw new Error('远程任务格式无效');
         const encrypted=this.store.encrypt(task.lease);let saved=false;
         await this.store.update(next=>{
@@ -179,10 +191,17 @@ export class StoreRemoteAgent extends RemoteAgent {
           }
         });
         if(!saved)throw new Error('浏览器配置已变化');
-        this.beginTask({...task,profileId:state.remote.profileId,accountKey:state.remote.accountKey});if(syncFailed)this.status='结果待同步';return;
+        this.beginTask({...task,profileId:state.remote.profileId,accountKey:state.remote.accountKey});claimUncertain=false;if(syncFailed)this.status='结果待同步';return;
       }
+      claimUncertain=false;
       this.status=syncFailed?'结果待同步':this.executions.size?'远程任务执行中':'已连接';
-    }catch(error){this.status=error?.status===409?'窗口或账号绑定已变化':error?.status===401?'设备授权失效':'远程接口未连接';}
+      } catch(error) {
+        // A definite authorization/validation rejection is not a leased task.
+        if([400,401,403].includes(Number(error?.status)))claimUncertain=false;
+        throw error;
+      } finally {finishClaim?.(claimUncertain);}
+    }catch(error){this.status=error?.code==='WATCHDOG_UNAVAILABLE'?'看门狗状态无法保存，任务未启动':
+      error?.status===409?'窗口或账号绑定已变化':error?.status===401?'设备授权失效':'远程接口未连接';}
     finally{this.ticking=false;}
   }
 }

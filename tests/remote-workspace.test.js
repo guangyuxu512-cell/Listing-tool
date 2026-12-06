@@ -13,6 +13,7 @@ import {PublishingCoordinator} from '../src/coordinator.js';
 import {createVendorPacer} from '../src/vendor-pacer.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 import {identity} from '../src/live-fetch.js';
+import {WatchdogActivity} from '../src/watchdog-activity.js';
 
 const require=createRequire(import.meta.url);
 const depsRoot=process.env.JST_DEPS_ROOT || process.cwd();
@@ -853,9 +854,15 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     };
     process.env.NODE_OPTIONS=(beforeOptions?beforeOptions+' ':'')+'--require='+path.resolve('tests/fixtures/production-worker-cloud-mock.cjs');
     process.env.JST_TEST_GROUP=group;process.env.JST_TEST_VERSION='a'.repeat(64);
-    const coordinator=new PublishingCoordinator();
+    let watchdogSnapshot;
+    const activity=new WatchdogActivity({directory:dir,processId:123,processStartedAt:1700000000,
+      executablePath:path.resolve('test-app.exe'),appVersion:'0.3.44',executableSha256:'a'.repeat(64),appTreeSha256:'b'.repeat(64),
+      read:()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});},
+      write:(_file,data)=>{watchdogSnapshot=JSON.parse(data);}});
+    const coordinator=new PublishingCoordinator({activity});
     const makeWorkspace=store=>createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
       publishCoordinator:coordinator,templatePath:template,buildPayload,carrierPending:()=>false,publisherScript:script,
+      watchdogActivity:activity,
       engineDirectory:path.resolve('runtime'),carrierPreparationEnabled:true,vendorPacerFactory:()=>createVendorPacer({minGap:0}),
       remoteAgentOptions:{isReady:async()=>true,intervalMs:500,catalogMs:Number.MAX_SAFE_INTEGER}});
     a=makeWorkspace(stateA);b=makeWorkspace(stateB);
@@ -870,6 +877,7 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     await bounded(firstReached,'第一家店未提交');
     const batch2=await a.handlers.get('store-start')({targets:idsA.slice(20).map(target)},{sender:senderA});
     assert.equal(batch1.tasks.length,20);assert.equal(batch2.tasks.length,30);assert.equal(batchB.tasks.length,3);
+    assert.ok(watchdogSnapshot.activeCount>0,'多窗口任务运行时不得标为空闲');
     await bounded(stoppedReached,'待停止店铺未提交');
     const stopId=batch1.tasks.find(row=>row.shopId===idsA[2]).id;
     await a.handlers.get('store-stop')({taskId:stopId},{sender:senderA});
@@ -877,6 +885,7 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
       if(events.filter(event=>event.name==='publisher:store-finished').length>=count)return;await delay(50);}
       throw new Error('店铺结果不足：'+JSON.stringify(events.filter(event=>event.name==='publisher:store-finished').slice(-4)));};
     await Promise.all([waitCount(eventsA,49),waitCount(eventsB,3)]);
+    assert.ok(watchdogSnapshot.activeCount>0,'其他窗口完成后，仍在运行的店铺必须保持忙碌');
     assert.ok(!eventsA.some(event=>event.name==='publisher:store-finished'&&event.value.shopId===idsA[0]));
     const stopped=eventsA.find(event=>event.name==='publisher:store-finished'&&event.value.taskId===stopId);
     assert.equal(stopped.value.tasks[0].status,'uncertain');
@@ -893,6 +902,9 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     const published=feedback.filter(row=>row.stage==='publish');
     assert.equal(published.length,53);assert.equal(new Set(published.map(row=>row.shopId)).size,53);
     assert.ok(published.some(row=>row.shopId===idsA[2]&&row.status==='unknown'));
+    const watchdogDeadline=Date.now()+5000;while(Date.now()<watchdogDeadline&&activity.active)await delay(20);
+    assert.equal(watchdogSnapshot.activeCount,0);
+    assert.equal(watchdogSnapshot.uncertain,true,'待确认结果不能因其他店铺成功而清空');
   }finally{
     releaseFirst?.();releaseStopped?.();if(a){await a.stop();await a.closeRemote();}if(b){await b.stop();await b.closeRemote();}
     globalThis.fetch=originalFetch;bit.close();

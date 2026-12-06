@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {LocalStoreTasks} from '../src/local-store-tasks.js';
 import {withSignal} from '../src/vendor-pacer.js';
+import {WatchdogActivity} from '../src/watchdog-activity.js';
+import path from 'node:path';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(predicate){
@@ -44,6 +46,30 @@ function harness(profileId='a'.repeat(32)){
     groupId:'group-'+(from+i),freightId:String(5000+from+i),count:'2',saleType:'1'}));
   return {store,events,pending,stopped,sender,scheduler,targets,finish,get bootstrapCount(){return bootstrapCount;}};
 }
+
+test('看门狗标记先于任务落盘，并且一个店铺待确认不会被另一个店铺完成清空',async()=>{
+  const h=harness();let snapshot;
+  h.scheduler.activity=new WatchdogActivity({directory:path.resolve('synthetic-watchdog'),processId:123,
+    processStartedAt:1700000000,executablePath:path.resolve('test-app.exe'),appVersion:'0.3.44',
+    executableSha256:'a'.repeat(64),appTreeSha256:'b'.repeat(64),read:()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});},
+    write:(_file,data)=>{snapshot=JSON.parse(data);}});
+  const update=h.store.update.bind(h.store);
+  h.store.update=fn=>{assert.ok(snapshot.activeCount>0,'新任务必须先持久标记忙碌');return update(fn);};
+  const started=await h.scheduler.start({targets:h.targets(1000,2),saleType:1},h.sender);
+  await until(()=>h.pending.size===2);
+  h.finish(started.tasks[0].id,'uncertain');
+  await until(()=>!h.pending.has(started.tasks[0].id));
+  assert.ok(snapshot.activeCount>0);
+  h.finish(started.tasks[1].id);await until(()=>h.scheduler.executions.size===0);
+  assert.equal(snapshot.activeCount,0);assert.equal(snapshot.uncertain,true);
+});
+
+test('无法记录看门狗状态时，不创建本地队列或启动任务',async()=>{
+  const h=harness();h.scheduler.activity={begin(){throw new Error('状态无法保存');}};
+  await assert.rejects(h.scheduler.start({targets:h.targets(1000,1),saleType:1},h.sender),/状态无法保存/);
+  assert.equal(Object.keys((await h.store.read()).localStoreTasks).length,0);
+  assert.equal(h.pending.size,0);
+});
 
 test('同一比特批量 20 店后加入 30 店，独立停止并回传各店结果', {timeout:30000},async()=>{
   const h=harness();

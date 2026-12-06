@@ -1,0 +1,89 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const profile = /^[a-f0-9]{32}$/;
+const account = /^[a-f0-9]{64}$/;
+const receipt = /^[a-f0-9]{64}-[12]\.json$/;
+const activeLocal = new Set(['queued','starting','running','recovering','stopping','attention']);
+const terminalLocal = new Set(['finished','stopped','error']);
+const pendingRow = new Set(['upserting','submitting','watching','uncertain']);
+
+function entries(io, directory) {
+  try { return io.readdirSync(directory,{withFileTypes:true}); }
+  catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
+}
+function read(io, file) {
+  try { return JSON.parse(io.readFileSync(file,'utf8')); }
+  catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
+}
+
+export function unresolvedState(state) {
+  if (!state || typeof state !== 'object' || state.version !== 1 || !state.vendor) return true;
+  const remote = state.remote || {};
+  if (remote.active && (typeof remote.active !== 'object' || Object.keys(remote.active).length)) return true;
+  if (remote.activeTasks && (typeof remote.activeTasks !== 'object' || Array.isArray(remote.activeTasks) ||
+      Object.keys(remote.activeTasks).length)) return true;
+  const tasks = state.localStoreTasks || {};
+  if (typeof tasks !== 'object' || Array.isArray(tasks)) return true;
+  return Object.values(tasks).some(task => {
+    if (!task || typeof task.status !== 'string' || activeLocal.has(task.status) || !terminalLocal.has(task.status)) return true;
+    const uncertain=task.counts?.uncertain;
+    return uncertain!==undefined && (!Number.isSafeInteger(uncertain) || uncertain<0 || uncertain>0);
+  });
+}
+
+export function unresolvedJob(job) {
+  if (!job || typeof job !== 'object' || !Array.isArray(job.tasks) ||
+      typeof job.status !== 'string') return true;
+  if (job.pendingTasks !== undefined && !Array.isArray(job.pendingTasks)) return true;
+  if (['running','waiting'].includes(job.status)) return true;
+  if (!['finished','stopped','error'].includes(job.status)) return true;
+  const rows = [...job.tasks,...(Array.isArray(job.pendingTasks) ? job.pendingTasks : [])];
+  if (rows.some(row => !row || typeof row.status!=='string' ||
+      !['success','failed','deferred','queued','preparing','checking',...pendingRow].includes(row.status) ||
+      pendingRow.has(row.status) ||
+      (row.receipt?.scope && row.receipt?.data && !row.receipt?.staged))) return true;
+  return !!job.autoResume && rows.some(row => row.status === 'queued');
+}
+
+// Only live state and account journals count. Old update/backup directories are
+// intentionally not traversed. An unreadable live record is never assumed safe.
+export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
+  try {
+    const rootState=read(io,path.join(root,'publisher-state.json'));
+    if (rootState && unresolvedState(rootState)) return true;
+    for (const item of entries(io,path.join(root,'browser-profiles'))) {
+      if (!profile.test(item.name.toLowerCase())) continue;
+      if (!item.isDirectory()) return true;
+      const state=read(io,path.join(root,'browser-profiles',item.name,'publisher-state.json'));
+      if (state && unresolvedState(state)) return true;
+    }
+    const accountEntries=entries(io,path.join(root,'account-jobs')).filter(x=>account.test(x.name));
+    if (accountEntries.some(item=>!item.isDirectory())) return true;
+    const accounts=accountEntries;
+    const accountJobs=new Map(accounts.map(item=>[item.name,read(io,path.join(root,'account-jobs',item.name,'publisher-job.json'))]));
+    const legacy=read(io,path.join(root,'publisher-job.json'));
+    if (legacy) {
+      if (!Array.isArray(legacy.tasks) || (legacy.pendingTasks!==undefined && !Array.isArray(legacy.pendingTasks))) return true;
+      const owner=legacy.accountKey||legacyOwner;
+      const migrated=!!accountJobs.get(owner);
+      const remaining=(legacy.pendingTasks||[]).filter(row=>!accountJobs.get(row?.accountKey||owner));
+      const current=migrated?{...legacy,status:'finished',autoResume:false,tasks:[],pendingTasks:remaining}:
+        {...legacy,pendingTasks:remaining};
+      if (unresolvedJob(current)) return true;
+    }
+    for (const item of accounts) {
+      const dir=path.join(root,'account-jobs',item.name);
+      const job=accountJobs.get(item.name);
+      if (job && unresolvedJob(job)) return true;
+      if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
+      for (const child of entries(io,path.join(dir,'remote-jobs'))) {
+        if (!profile.test(child.name)) continue;
+        if (!child.isDirectory()) return true;
+        const remote=read(io,path.join(dir,'remote-jobs',child.name,'publisher-job.json'));
+        if (remote && unresolvedJob(remote)) return true;
+      }
+    }
+    return false;
+  } catch { return true; }
+}
