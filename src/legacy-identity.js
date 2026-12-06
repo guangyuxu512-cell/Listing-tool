@@ -8,7 +8,15 @@ export function unattributedLegacyRisk(job){
   if(!job||typeof job!=='object'||!Array.isArray(job.tasks)||
     (job.pendingTasks!==undefined&&!Array.isArray(job.pendingTasks))||
     (job.completedTasks!==undefined&&!Array.isArray(job.completedTasks)))return true;
-  if(job.accountKey)return !account.test(job.accountKey);
+  if(job.accountKey){
+    if(!account.test(job.accountKey))return true;
+    // Current/completed rows belong to the parent account. Pending rows may
+    // explicitly retain a different account from an older cross-window task.
+    if([...job.tasks,...(job.completedTasks||[])].some(row=>!row||typeof row!=='object'||
+      (row.accountKey&&row.accountKey!==job.accountKey)))return true;
+    return (job.pendingTasks||[]).some(row=>!row||typeof row!=='object'||
+      (row.accountKey&&!account.test(row.accountKey)));
+  }
   const rows=[...job.tasks,...(job.pendingTasks||[]),...(job.completedTasks||[])];
   return rows.some(row=>{
     if(!row||typeof row!=='object')return true;

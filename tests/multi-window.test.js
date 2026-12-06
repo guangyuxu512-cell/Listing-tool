@@ -121,6 +121,19 @@ test('无父账号的旧记录只有逐行明确账号时才能按行迁移',()=
   assert.equal(fs.readFileSync(path.join(dir,JOB_FILENAME),'utf8'),JSON.stringify(legacy));
 });
 
+test('旧任务的父账号与当前或已完成行冲突时不迁移或漏掉货源锁',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-legacy-conflict-'));
+  const a='a'.repeat(64),b='b'.repeat(64),source=path.join(dir,JOB_FILENAME);
+  const conflicting={accountKey:b,shopId:'1',productId:'12345678',status:'uncertain',carrier:{spu:'x',co:'1'}};
+  const legacy={accountKey:a,status:'finished',tasks:[conflicting]};
+  fs.writeFileSync(source,JSON.stringify(legacy));
+  assert.throws(()=>accountJournal(dir,a,a),/账号归属无法确认/);
+  assert.throws(()=>carrierPendingElsewhere(dir,a,'["x","1"]',a),/账号归属无法确认/);
+  legacy.tasks=[];legacy.completedTasks=[conflicting];fs.writeFileSync(source,JSON.stringify(legacy));
+  assert.throws(()=>accountJournal(dir,a,a),/账号归属无法确认/);
+  assert.equal(fs.readFileSync(source,'utf8'),JSON.stringify(legacy));
+});
+
 test('只导入明确属于当前账号的已备份重试记录',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'jst-backup-test-'));
   const owner='a'.repeat(64),other='b'.repeat(64);

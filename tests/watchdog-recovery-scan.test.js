@@ -155,6 +155,8 @@ test('当前账号不能证明旧记录的归属，也不能据此解除待确�
   files.set(at('publisher-job.json'),legacy);
   files.set(at('account-jobs',owner,'publisher-job.json'),{...legacy,accountKey:owner});
   assert.equal(hasUnresolvedWork(root,io,{legacyOwner:owner}),true);
+  legacy.accountKey=owner;legacy.tasks[0].accountKey='b'.repeat(64);
+  assert.equal(hasUnresolvedWork(root,io,{legacyOwner:owner}),true,'父账号与当前行冲突不能当作安全');
 });
 
 test('current child worker evidence cannot be hidden by a finished parent',()=>{
