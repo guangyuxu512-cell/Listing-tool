@@ -56,6 +56,11 @@ test('recovery scan ignores old backups but never ignores another account or an 
   dirs.set(at('account-jobs',owner,'remote-jobs'),[dir(sub)]);
   files.set(at('account-jobs',owner,'remote-jobs',sub,'publisher-job.json'),{status:'finished',tasks:[{status:'success'}]});
   assert.equal(hasUnresolvedWork(root,io),false,'同一账号和任务的完整一致终态可以覆盖旧的运行中状态');
+  migrated.saleType=1;
+  assert.equal(hasUnresolvedWork(root,io),true,'上架方式不一致不能确认');
+  delete migrated.saleType;migrated.receiptScope={libraryBase:'https://another.example'};
+  assert.equal(hasUnresolvedWork(root,io),true,'商品库归属不一致不能确认');
+  delete migrated.receiptScope;
   migrated.tasks=[];
   assert.equal(hasUnresolvedWork(root,io),true,'同任务 ID 但迁移记录缺行时不能忽略旧商品');
   migrated.tasks=[structuredClone(completed),structuredClone(completed)];
@@ -75,6 +80,9 @@ test('recovery scan ignores old backups but never ignores another account or an 
   migrated.tasks[0]=structuredClone(completed);
   migrated.tasks[0].productVersion='another-version';
   assert.equal(hasUnresolvedWork(root,io),true,'商品版本不一致不能确认');
+  migrated.tasks[0]=structuredClone(completed);
+  migrated.tasks[0].receiptSku={skuCount:1};
+  assert.equal(hasUnresolvedWork(root,io),true,'SKU 回执资料不一致不能确认');
   migrated.tasks[0]=structuredClone(completed);
   delete migrated.tasks[0].receipt;
   assert.equal(hasUnresolvedWork(root,io),true,'终态回执证据缺失不能确认');

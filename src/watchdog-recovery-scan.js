@@ -69,6 +69,9 @@ function completedMigration(legacy,current,owner) {
   if(typeof legacy.id!=='string'||!legacy.id||current?.id!==legacy.id||current?.accountKey!==owner||
     !['finished','stopped','error'].includes(current.status)||!Array.isArray(current.tasks)||
     !legacy.tasks.length||legacy.tasks.length!==current.tasks.length)return false;
+  const jobScope=job=>({saleType:job.saleType??null,receiptScope:job.receiptScope??null,
+    remoteTaskId:job.remoteTaskId??null,parentJobId:job.parentJobId??null});
+  if(!isDeepStrictEqual(jobScope(legacy),jobScope(current)))return false;
   if(unresolvedJob({...legacy,status:'finished',autoResume:false,pendingTasks:[]}) ||
     unresolvedJob({...current,pendingTasks:[]}))return false;
   const key=row=>{
@@ -82,7 +85,7 @@ function completedMigration(legacy,current,owner) {
     groupId:String(row.groupId||''),productVersion:String(row.productVersion||''),message:String(row.message||''),
     result:row.result??null,carrier:row.carrier??null,receipt:row.receipt??null,
     receiptSubmittedAt:row.receiptSubmittedAt??null,receiptProblemCode:row.receiptProblemCode??null,
-    issueDetails:row.issueDetails??null});
+    receiptSku:row.receiptSku??null,issueDetails:row.issueDetails??null});
   const seen=new Set();
   for(const row of legacy.tasks){
     const id=key(row),match=present.get(id);
