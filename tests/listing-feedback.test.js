@@ -70,7 +70,7 @@ test('仅记录真正尝试过的上架结果；未提交和结果待确认不�
 test('断网保留反馈；同步期间的新结果不会被旧批次删除',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-feedback-test-'));
   try{
-    const outbox=new FeedbackOutbox(dir),[record]=checkReports(results,at);outbox.enqueue([record]);
+    const outbox=new FeedbackOutbox(path.join(dir,'feedback')),[record]=checkReports(results,at);outbox.enqueue([record]);
     await assert.rejects(outbox.flush({request:async()=>{throw new Error('offline');}}),/offline/);
     assert.equal(outbox.read().length,1);
     const next={...record,observedAt:'2026-11-22T01:00:00.000Z',status:'ready',issues:[]};let calls=0;
@@ -86,7 +86,7 @@ test('断网保留反馈；同步期间的新结果不会被旧批次删除',asy
 test('旧商品库不支持缓存时仍保存状态，并提示升级',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-feedback-legacy-'));
   try{
-    const outbox=new FeedbackOutbox(dir),account='a'.repeat(64);
+    const outbox=new FeedbackOutbox(path.join(dir,'feedback')),account='a'.repeat(64);
     const [record]=checkReports([{...results[0],reports:[{id:'manual:12345678',version,issues:[],issueDetails:[],
       title:'测试',category:[{id:'11',name:'家居'}],skuCheckShopId:'101',
       skuCheck:{schemaVersion:1,categoryId:'11',status:'verified',dimensions:[{

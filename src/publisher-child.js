@@ -109,7 +109,7 @@ async function start(input){
     };
     manager=new ParallelStoreRunner({directory:jobInput.directory,workerFactory,
     acquireWorker:signal=>storeSlots.acquire(signal),
-    onProgress:data=>send({type:'progress',jobKey,data}),onCheck:row=>send({type:'check',jobKey,row}),
+    onProgress:data=>send({type:'progress',jobKey,data}),onCheck:row=>parentRequest('check',{jobKey,row}),
     onRecover:task=>parentRequest('recover',{jobKey,task},undefined,true),
     reconcilePending:(job,save)=>reconcileUncertain({tasks:[...(job.pendingTasks||[]),...(job.tasks||[])].filter(task=>sameAccount(task,auth.accountKey)),
       api:new VendorApi(auth,fetcher),save,onRecover:task=>parentRequest('recover',{jobKey,task},undefined,true)})});

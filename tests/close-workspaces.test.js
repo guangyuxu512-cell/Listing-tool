@@ -29,3 +29,14 @@ test('确认期间新增的工作窗口也会被停止并写盘',async()=>{
   const result=await closeWorkspaces({items:()=>items,confirm:async()=>{items.push(make('b'));return true;}});
   assert.equal(result,true);assert.deepEqual(actions,['stop-a','stop-b','drain-a','drain-b']);
 });
+
+test('未落盘反馈阻止关闭，包括停止期间新产生的反馈',async()=>{
+  const actions=[],item={workspace:{busy:false,hasUnstagedFeedback:true,
+    async stop(){actions.push('stop');},async closeRemote(){actions.push('close');}}};
+  await assert.rejects(closeWorkspaces({items:()=>[item],confirm:async()=>true}),error=>error.code==='FEEDBACK_UNSAVED');
+  assert.deepEqual(actions,[]);
+  item.workspace.hasUnstagedFeedback=false;
+  item.workspace.stop=async()=>{actions.push('stop');item.workspace.hasUnstagedFeedback=true;};
+  await assert.rejects(closeWorkspaces({items:()=>[item],confirm:async()=>true}),error=>error.code==='FEEDBACK_UNSAVED');
+  assert.deepEqual(actions,['stop']);
+});

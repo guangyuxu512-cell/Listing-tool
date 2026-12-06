@@ -53,3 +53,54 @@ test('an unreadable live record is never treated as idle', () => {
   const io={readFileSync:()=>{throw new Error('access denied');},readdirSync:()=>[]};
   assert.equal(hasUnresolvedWork(path.resolve('synthetic-profile'),io),true);
 });
+
+test('a rejected receipt and unsent or unreadable feedback block the account across restarts', () => {
+  const root=path.resolve('synthetic-delivery'), owner='a'.repeat(64), other='b'.repeat(64);
+  const files=new Map(),dirs=new Map();
+  const dir=(name,type='directory')=>({name,isDirectory:()=>type==='directory',isFile:()=>type==='file'});
+  const at=(...items)=>path.join(root,...items);
+  const missing=()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});};
+  const io={readFileSync:file=>files.has(file)?JSON.stringify(files.get(file)):missing(),
+    readdirSync:folder=>dirs.has(folder)?dirs.get(folder):missing()};
+  files.set(at('publisher-state.json'),{version:1,vendor:{}});
+  dirs.set(at('account-jobs'),[dir(owner),dir(other)]);
+  files.set(at('account-jobs',owner,'publisher-job.json'),{status:'finished',tasks:[]});
+  files.set(at('account-jobs',other,'publisher-job.json'),{status:'finished',tasks:[]});
+  const receiptDir=at('account-jobs',other,'listing-receipts');
+  for(const suffix of ['', '.conflict','.invalid','.writing']) {
+    dirs.set(receiptDir,[dir('e'.repeat(64)+'-1.json'+suffix,'file')]);
+    assert.equal(hasUnresolvedWork(root,io),true,suffix||'pending');
+  }
+  dirs.set(receiptDir,[]);
+  const feedbackDir='feedback-'+'f'.repeat(16), feedbackPath=at('account-jobs',other,feedbackDir);
+  dirs.set(at('account-jobs',other),[dir(feedbackDir)]);
+  assert.equal(hasUnresolvedWork(root,io),true,'existing feedback directory without a file is unknown');
+  const outbox=path.join(feedbackPath,'listing-feedback-outbox.json');
+  files.set(outbox,{});assert.equal(hasUnresolvedWork(root,io),true,'invalid outbox is unknown');
+  files.set(outbox,[{productId:'manual:12345678'}]);
+  assert.equal(hasUnresolvedWork(root,io),true,'other account has unsent feedback');
+  files.set(outbox,[]);assert.equal(hasUnresolvedWork(root,io),false,'empty outbox is delivered');
+  dirs.set(feedbackPath,[dir('listing-feedback-outbox.json.tmp','file')]);
+  assert.equal(hasUnresolvedWork(root,io),true,'an interrupted replacement remains unknown');
+  dirs.set(feedbackPath,[]);assert.equal(hasUnresolvedWork(root,io),false);
+  dirs.set(at('account-jobs',other),[dir(feedbackDir,'file')]);
+  assert.equal(hasUnresolvedWork(root,io),true,'a replaced directory is unknown');
+});
+
+test('existing accounts or profile directories with missing settings are unknown',()=>{
+  const root=path.resolve('synthetic-missing-state'),profile='c'.repeat(32),account='a'.repeat(64);
+  const files=new Map(),dirs=new Map();
+  const entry=name=>({name,isDirectory:()=>true});
+  const at=(...items)=>path.join(root,...items);
+  const missing=()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});};
+  const io={readFileSync:file=>files.has(file)?JSON.stringify(files.get(file)):missing(),
+    readdirSync:folder=>dirs.has(folder)?dirs.get(folder):missing()};
+  assert.equal(hasUnresolvedWork(root,io),false,'fresh profile without any data');
+  dirs.set(at('account-jobs'),[entry(account)]);
+  assert.equal(hasUnresolvedWork(root,io),true,'root settings missing with an existing account');
+  dirs.set(at('account-jobs'),[]);files.set(at('publisher-state.json'),{version:1,vendor:{}});
+  dirs.set(at('browser-profiles'),[entry(profile)]);
+  assert.equal(hasUnresolvedWork(root,io),true,'existing profile has no settings');
+  files.set(at('browser-profiles',profile,'publisher-state.json'),{version:1,vendor:{}});
+  assert.equal(hasUnresolvedWork(root,io),false);
+});

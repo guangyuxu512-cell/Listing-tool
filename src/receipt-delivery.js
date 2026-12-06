@@ -15,8 +15,8 @@ const accountId=/^[a-f0-9]{64}$/;
 // Delivery uses the paired account, even when AI task receiving is disabled.
 // It never calls heartbeat, claim, start, or any platform write.
 export class ReceiptDelivery {
-  constructor({store,directoryFor,clientFactory=base=>new RemoteClient(base),intervalMs=20000}){
-    Object.assign(this,{store,directoryFor,clientFactory,intervalMs});
+  constructor({store,directoryFor,clientFactory=base=>new RemoteClient(base),intervalMs=20000,activity=null}){
+    Object.assign(this,{store,directoryFor,clientFactory,intervalMs,activity});
     this.timer=null;this.inFlight=false;this.cursor='';this.closed=false;
   }
   start(){
@@ -28,6 +28,8 @@ export class ReceiptDelivery {
   }
   close(){this.closed=true;clearInterval(this.timer);this.timer=null;}
   async deliver(client,token,profileId,entries){
+    const finishActivity=this.activity?.begin();
+    try {
     const response=await client.listingReceipts(token,{profileId,receipts:entries.map(entry=>entry.data)});
     if(!Array.isArray(response?.items))return false;
     const sent=new Map(entries.map(entry=>[entry.key,entry.file]));
@@ -47,6 +49,7 @@ export class ReceiptDelivery {
     }
     await Promise.allSettled(completed);
     return completed.length>0;
+    } finally {finishActivity?.();}
   }
   async tick(){
     if(this.inFlight||this.closed)return;

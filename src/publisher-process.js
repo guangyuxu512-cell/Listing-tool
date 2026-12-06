@@ -104,7 +104,12 @@ export class PublisherProcess {
       child.on('message',message=>{
         if(message?.type==='progress')this.onProgress?.(message.data,message.jobKey);
         else if(message?.type==='journal')this.onJournal?.();
-        else if(message?.type==='check')this.onCheck?.(message.row,message.jobKey);
+        else if(message?.type==='check'){
+          Promise.resolve().then(()=>this.onCheck?.(message.row,message.jobKey)).then(()=>reply(message.id,true),error=>{
+            if(message.id===undefined){this.stop();return;}
+            reply(message.id,null,{code:error?.code||'FEEDBACK_UNSAVED',message:safeMessage(error).slice(0,120),beforeRequest:true});
+          });
+        }
         else if(message?.type==='recover'){
           Promise.resolve().then(()=>this.onRecover?.(message.task,message.jobKey)).then(value=>reply(message.id,value===true),()=>reply(message.id,false));
         }

@@ -120,15 +120,27 @@ export function publishReports(job,prepared,observedAt=new Date().toISOString())
 }
 
 export class FeedbackOutbox{
-  constructor(directory){fs.mkdirSync(directory,{recursive:true});this.file=path.join(directory,'listing-feedback-outbox.json');}
+  constructor(directory){
+    const created=fs.mkdirSync(directory,{recursive:true});
+    const info=fs.lstatSync(directory);
+    if(!info.isDirectory()||info.isSymbolicLink())throw new Error('上架反馈目录无效，请核查');
+    this.file=path.join(directory,'listing-feedback-outbox.json');
+    // Only a newly created directory is known to have no older reports.  An
+    // existing directory with a missing file must remain visibly unresolved.
+    if(created)try{fs.writeFileSync(this.file,'[]',{encoding:'utf8',mode:0o600,flag:'wx'});}
+    catch(error){if(error?.code!=='EEXIST')throw error;}
+  }
   read(){
-    if(!fs.existsSync(this.file))return [];
+    if(fs.existsSync(this.file+'.tmp'))throw new Error('上架反馈暂存文件待核查');
+    if(!fs.existsSync(this.file))throw new Error('上架反馈文件缺失，请核查');
     const value=JSON.parse(fs.readFileSync(this.file,'utf8'));
     if(!Array.isArray(value))throw new Error('上架反馈暂存文件无效');
     return value;
   }
   save(items){
-    const temp=this.file+'.tmp';fs.writeFileSync(temp,JSON.stringify(items),{encoding:'utf8',mode:0o600});
+    const temp=this.file+'.tmp',fd=fs.openSync(temp,'wx',0o600);
+    try{fs.writeFileSync(fd,JSON.stringify(items),{encoding:'utf8'});fs.fsyncSync(fd);}
+    finally{fs.closeSync(fd);}
     fs.renameSync(temp,this.file);
   }
   enqueue(reports){
@@ -138,7 +150,7 @@ export class FeedbackOutbox{
       if(!old||String(item.observedAt)>=String(old.observedAt))byKey.set(key,item);}
     this.save([...byKey.values()]);
   }
-  async flush(cloud){
+  async flush(cloud,{onRejected}={}){
     let items=this.read(),stale=0,unavailable=0,clockAdjusted=0,cacheUnsupported=0;
     while(items.length){
       const batch=items.slice(0,100);
@@ -152,8 +164,19 @@ export class FeedbackOutbox{
           reports:batch.map(({checkCache,skuCheck,...item})=>item)});
         cacheUnsupported+=batch.filter(item=>item.checkCache||item.skuCheck).length;
       }
-      stale+=Array.isArray(response?.stale)?response.stale.length:0;
-      unavailable+=Array.isArray(response?.unavailable)?response.unavailable.length:0;
+      if(!Number.isSafeInteger(response?.saved)||response.saved<0||response.saved>batch.length||
+        !Array.isArray(response.stale)||!Array.isArray(response.unavailable))throw new Error('商品库反馈确认格式无效');
+      const ids=new Set(batch.map(item=>String(item.productId)));
+      for(const [reason,values] of [['stale',response.stale],['unavailable',response.unavailable]]){
+        if(values.some(id=>typeof id!=='string'||!ids.has(id)))throw new Error('商品库反馈确认与任务不匹配');
+        if(values.length){
+          if(typeof onRejected!=='function')throw new Error('商品库拒收的反馈待核查');
+          const rejected=new Set(values);
+          await onRejected(batch.filter(item=>rejected.has(String(item.productId))),reason);
+        }
+      }
+      stale+=response.stale.length;
+      unavailable+=response.unavailable.length;
       clockAdjusted+=Array.isArray(response?.clockAdjusted)?response.clockAdjusted.length:0;
       // Newer reports may be queued while the request is in flight.
       const acknowledged=new Map(batch.map(item=>[JSON.stringify([item.productId,item.shopId,item.stage]),JSON.stringify(item)]));

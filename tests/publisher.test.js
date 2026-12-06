@@ -60,6 +60,17 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   return {runner,prepared,progress,stats:()=>({writes,submits,updated}),sentModes,directory};
 }
 
+test('重新检查的反馈无法保存时停止，未提交商品不得自动重试',async()=>{
+  const f=fixture();
+  f.prepared.results[0].reports[0].version='old-version';
+  f.runner.inspect=async({productId})=>({id:productId,title:'测试商品',version:'version1',issues:[],category:[{id:'11',name:'类目'}]});
+  f.runner.onCheck=async()=>{throw Object.assign(new Error('上架反馈无法保存'),{code:'FEEDBACK_UNSAVED',beforeRequest:true});};
+  const job=await f.runner.run(f.prepared);
+  assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+  assert.equal(job.status,'stopped');assert.equal(job.stopReason.kind,'feedback');
+  assert.ok(job.tasks.every(task=>task.status==='queued'));
+});
+
 test('桌面和 AI 都写真实逐商品回执，失联与恢复只补发回执', {timeout:30000},async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'listing-receipts-e2e-'));
   const relay=spawn('python',['-B','tests/fixtures/receipt-relay.py',path.join(root,'relay.sqlite3')],

@@ -25,7 +25,7 @@ export function stopReason(error, fallback='上架任务中断') {
       ['10209998','RISK'].includes(code)||/安全验证|安全认证|风控/.test(message)?'verification':
         ['1006','401','403','AUTH','CLOUD_AUTH','LIVE_CONTEXT'].includes(code)||/登录失效|授权失效|账号已切换/.test(message)?'authorization':
           ['VENDOR_NETWORK','CLOUD_NETWORK'].includes(code)?'network':
-          code==='WORKER_INTERRUPTED'?'worker':
+          code==='FEEDBACK_UNSAVED'?'feedback':code==='WORKER_INTERRUPTED'?'worker':
             code==='VENDOR_PAUSE'?'platform':'unexpected';
   return {kind,code,message,...(vendorCode?{vendorCode}:{}),at:new Date().toISOString()};
 }
@@ -40,5 +40,5 @@ export function isAutoRetryReason(reason){
 
 export function isSharedAccountStop(error){
   const reason=error?.kind?error:stopReason(error);
-  return ['verification','authorization','rate_limit'].includes(reason.kind);
+  return ['verification','authorization','rate_limit','feedback'].includes(reason.kind);
 }

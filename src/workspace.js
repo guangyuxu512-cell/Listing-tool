@@ -79,11 +79,13 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     });
   };
   function requireIdle(){
+    if(feedbackDelivery.unstaged.size)throw Object.assign(new Error('上架反馈无法保存，任务已中止，请勿关闭软件'),{code:'FEEDBACK_UNSAVED'});
     if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     if(runner||starting||preflightRunning)throw new Error('任务进行中，请先停止或等待完成');
   }
   function requireConnectionIdle(){
     requireIdle();
+    if(feedbackDelivery.pendingDeliveries)throw new Error('上架反馈同步中，请稍后');
     if(localTasks.busy||remoteAgent?.executions?.size)throw new Error('任务进行中，请先停止或等待完成');
   }
   async function config() {
@@ -115,8 +117,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const state = await store.read();
     return new CloudClient(state.cloud.base,store.decrypt(state.cloud.secret));
   }
-  const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient});
-  const receiptDelivery=new ReceiptDelivery({store,directoryFor});
+  const feedbackDelivery=new FeedbackDelivery({directoryFor,cloudClient,activity:watchdogActivity,
+    canDeliver:async(accountKey,base)=>{
+      try{return !connecting&&(await cloudClient()).base===base&&(await vendorAuth({refresh:false})).accountKey===accountKey;}
+      catch{return false;}
+    }});
+  const receiptDelivery=new ReceiptDelivery({store,directoryFor,activity:watchdogActivity});
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
@@ -162,7 +168,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onChange:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
     }});
-  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!runner&&!preflightRunning&&!starting&&!connecting)carrierPreparation.start();};
+  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -682,7 +688,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(!results.length)throw error;
       return {results:results.map(row=>({...row,reports:row.reports.map(({sourceEvidence,...report})=>report)})),
         stopped:preflightCancelled,error:preflightCancelled?'已停止':safeMessage(error)};
-    } finally {flush();transport?.close();release?.();preflightRunning=false;preflightController=null;startCarrierPreparation();}
+    } finally {try{flush();}finally{transport?.close();release?.();preflightRunning=false;preflightController=null;startCarrierPreparation();}}
   });
   register('preflight', async (input,event) => {
     requireIdle();
@@ -764,7 +770,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       // Internal lookup evidence is passed to the worker, not the renderer.
       const publicResults=results.map(result=>({...result,reports:result.reports.map(({sourceEvidence,...report})=>report)}));
       return {planId:prepared.id,results:publicResults};
-    } finally {flush();transport?.close();release?.();preflightRunning=false;preflightController=null;}
+    } finally {try{flush();}finally{transport?.close();release?.();preflightRunning=false;preflightController=null;}}
   });
   register('start', async (input,event) => {
     requireIdle();
@@ -860,7 +866,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
-    canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&(!runner||typeof runner.add==='function'),
+    canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
     isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
@@ -882,7 +888,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('remote-status',config);
 
-  return {handlers, get busy(){return !!(runner || preflightRunning || starting || localTasks.busy ||
+  return {handlers, get hasUnstagedFeedback(){return feedbackDelivery.unstaged.size>0;},
+    get busy(){return !!(runner || preflightRunning || starting || localTasks.busy ||
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
@@ -894,6 +901,6 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
-      receiptDelivery.close();const drained=storeProgress.close();remoteAgent.stopAllByUi();remoteAgent.close();
+      receiptDelivery.close();const drained=Promise.all([storeProgress.close(),feedbackDelivery.tail]);remoteAgent.stopAllByUi();remoteAgent.close();
       if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();return drained;}};
 }

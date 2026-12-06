@@ -3,17 +3,28 @@ import path from 'node:path';
 
 const profile = /^[a-f0-9]{32}$/;
 const account = /^[a-f0-9]{64}$/;
-const receipt = /^[a-f0-9]{64}-[12]\.json$/;
+// A rejected/conflicting receipt is still evidence requiring review, not an
+// acknowledged delivery. Atomic-write remnants are conservative as well.
+const receipt = /^[a-f0-9]{64}-[12]\.json(?:\..+)?$/;
+const feedback = /^feedback-[a-f0-9]{16}$/;
 const activeLocal = new Set(['queued','starting','running','recovering','stopping','attention']);
 const terminalLocal = new Set(['finished','stopped','error']);
 const pendingRow = new Set(['upserting','submitting','watching','uncertain']);
 
 function entries(io, directory) {
-  try { return io.readdirSync(directory,{withFileTypes:true}); }
+  try {
+    const stat=io.lstatSync?.(directory);
+    if(stat && (!stat.isDirectory() || stat.isSymbolicLink()))throw new Error('目录状态无法确认');
+    return io.readdirSync(directory,{withFileTypes:true});
+  }
   catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
 }
 function read(io, file) {
-  try { return JSON.parse(io.readFileSync(file,'utf8')); }
+  try {
+    const stat=io.lstatSync?.(file);
+    if(stat && (!stat.isFile() || stat.isSymbolicLink()))throw new Error('文件状态无法确认');
+    return JSON.parse(io.readFileSync(file,'utf8'));
+  }
   catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
 }
 
@@ -50,15 +61,20 @@ export function unresolvedJob(job) {
 // intentionally not traversed. An unreadable live record is never assumed safe.
 export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
   try {
+    const rootInfo=io.lstatSync?.(root);
+    if(rootInfo && (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()))return true;
     const rootState=read(io,path.join(root,'publisher-state.json'));
+    const profiles=entries(io,path.join(root,'browser-profiles')).filter(x=>profile.test(x.name.toLowerCase()));
+    const accountEntries=entries(io,path.join(root,'account-jobs')).filter(x=>account.test(x.name));
+    // A completely fresh profile may not have created a settings file yet.
+    // Existing accounts or windows with a missing root state are ambiguous.
+    if (!rootState && (profiles.length || accountEntries.length)) return true;
     if (rootState && unresolvedState(rootState)) return true;
-    for (const item of entries(io,path.join(root,'browser-profiles'))) {
-      if (!profile.test(item.name.toLowerCase())) continue;
+    for (const item of profiles) {
       if (!item.isDirectory()) return true;
       const state=read(io,path.join(root,'browser-profiles',item.name,'publisher-state.json'));
-      if (state && unresolvedState(state)) return true;
+      if (!state || unresolvedState(state)) return true;
     }
-    const accountEntries=entries(io,path.join(root,'account-jobs')).filter(x=>account.test(x.name));
     if (accountEntries.some(item=>!item.isDirectory())) return true;
     const accounts=accountEntries;
     const accountJobs=new Map(accounts.map(item=>[item.name,read(io,path.join(root,'account-jobs',item.name,'publisher-job.json'))]));
@@ -77,6 +93,17 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
       const job=accountJobs.get(item.name);
       if (job && unresolvedJob(job)) return true;
       if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
+      const accountFiles=entries(io,dir);
+      // Even an empty review folder can be a crash between mkdir and durable
+      // staging. Only an explicit audit may resolve it.
+      if(accountFiles.some(x=>x.name==='feedback-review'))return true;
+      for (const outboxDir of accountFiles.filter(x=>feedback.test(x.name))) {
+        if (!outboxDir.isDirectory()) return true;
+        const folder=path.join(dir,outboxDir.name);
+        if (entries(io,folder).some(x=>x.name==='listing-feedback-outbox.json.tmp')) return true;
+        const reports=read(io,path.join(folder,'listing-feedback-outbox.json'));
+        if (!Array.isArray(reports) || reports.length) return true;
+      }
       for (const child of entries(io,path.join(dir,'remote-jobs'))) {
         if (!profile.test(child.name)) continue;
         if (!child.isDirectory()) return true;

@@ -160,7 +160,11 @@ function createWindow(){
       }});
       if(!closed)return;
       confirmed=true;win.close();
-    }).catch(error=>console.error(safeMessage(error))).finally(()=>{closing=false;});
+    }).catch(async error=>{
+      if(error?.code==='FEEDBACK_UNSAVED')await dialog.showMessageBox(win,{type:'warning',buttons:['知道了'],
+        message:'上架反馈尚未保存，请恢复存储后再关闭软件。'});
+      else console.error(safeMessage(error));
+    }).finally(()=>{closing=false;});
   });
   win.on('closed',()=>{
     for(const item of tabs.items.values()){
