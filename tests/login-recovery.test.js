@@ -260,6 +260,31 @@ test('原登录标签导航到其他网站后，只确认会话且不操作或�
   assert.equal(saved.owned,false);assert.equal(saved.tabId,'');assert.equal(saved.submitted,false);
 });
 
+test('认证后仅关闭仍为自建登录表单的标签，其他同域页面保留',async()=>{
+  for(const scenario of ['business','changed','login','unreadable']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+    const setting=(await f.credentialsStore.read()).autoLogin[profile];let closed=0,connected=0;
+    const business='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
+    const login='https://account.scm121.com/user/login';
+    f.service.pages=async()=>[{id:'tab',url:scenario==='business'?business:login}];
+    f.service.connectBrowser=async()=>{connected++;return {send:async method=>{
+      if(method==='Target.getTargetInfo'){
+        if(scenario==='unreadable')throw new Error('目标无法读取');
+        return {targetInfo:{targetId:'tab',url:scenario==='changed'?business:login}};
+      }
+      if(method==='Target.closeTarget'){closed++;return {success:true};}
+      throw new Error('unexpected CDP method');
+    },close(){}};};
+    await f.service.closeOwned(1234,profile,setting.secret,setting);
+    assert.equal(closed,scenario==='login'?1:0);
+    assert.equal(connected,scenario==='business'?0:1);
+    const saved=(await f.credentialsStore.read()).autoLogin[profile];
+    assert.equal(saved.owned,scenario==='unreadable');
+    assert.equal(saved.tabId,scenario==='unreadable'?'tab':'');
+  }
+});
+
 test('其他标签出现验证时不刷新或重复提交登录',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));

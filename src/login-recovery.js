@@ -14,6 +14,11 @@ const isLoginPage=page=>{
   try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}
   catch{return false;}
 };
+const isOwnedLoginForm=page=>{
+  try{const url=new URL(page.url);return url.origin==='https://account.scm121.com'&&
+    /^\/(?:user\/)?login\/?$/.test(url.pathname);}
+  catch{return false;}
+};
 const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
 
@@ -246,6 +251,11 @@ export class LoginRecovery {
     return CdpConnection.connect(page.webSocketDebuggerUrl,port);
   }
 
+  async connectBrowser(port){
+    const info=await browserJson(port,'/json/version');
+    return CdpConnection.connect(info.webSocketDebuggerUrl,port);
+  }
+
   // A different tab may contain a verification already in progress. Do not
   // reload or resubmit while any relevant tab cannot be inspected safely.
   async otherChallengesClear(port,pages,currentId){
@@ -316,18 +326,21 @@ export class LoginRecovery {
     let page;
     try{page=(await this.pages(port)).find(item=>item.id===setting.tabId);}
     catch{return;}
-    if(!page||!isLoginPage(page)){
+    if(!page||!isOwnedLoginForm(page)){
       await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
       return;
     }
-    let closed=false;
+    let closed=false,changed=false;
     try{
-      const info=await browserJson(port,'/json/version');
-      const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
-      try{const result=await browser.send('Target.closeTarget',{targetId:setting.tabId},3000);closed=result?.success!==false;}
+      const browser=await this.connectBrowser(port);
+      try{
+        const current=await browser.send('Target.getTargetInfo',{targetId:setting.tabId},3000);
+        if(current?.targetInfo?.targetId!==setting.tabId||!isOwnedLoginForm(current.targetInfo))changed=true;
+        else{const result=await browser.send('Target.closeTarget',{targetId:setting.tabId},3000);closed=result?.success!==false;}
+      }
       finally{browser.close();}
     }catch{}
-    if(closed)await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
+    if(closed||changed)await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
   }
 
   async run({state,auth,profileId,setting,signal}){
