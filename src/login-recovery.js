@@ -28,10 +28,10 @@ async function browserJson(port,path){
 // One recovery is shared by all shops in a workspace. It never treats a form
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
-  constructor({store,credentialsStore,bitService,onStatus=()=>{},notify=()=>{},
+  constructor({store,credentialsStore,bitService,onStatus=()=>{},notify=()=>{},activity=null,
     openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,now=Date.now,runSliderAttempt,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,notify,openSession,fetchDirect,wait,now,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,notify,activity,openSession,fetchDirect,wait,now,runSliderAttempt,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -123,10 +123,19 @@ export class LoginRecovery {
     if(setting.secret===this.failedSecret&&Date.now()<this.failedUntil)
       throw Object.assign(new Error(this.status||'自动登录需要处理'),{code:'AUTH'});
     if(this.closed)throw stopped();
+    // Login can also start from an idle background timer or a shop read. Keep
+    // its platform submission and verification inside the same durable fence
+    // as publishing, before any browser or platform interaction begins.
+    let finishActivity;
+    try{finishActivity=this.activity?.begin();}
+    catch(error){this.setStatus('看门狗状态无法保存，自动登录未启动');throw error;}
     const controller=new AbortController();this.controller=controller;this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
-    const work=this.run({state,auth,profileId,setting,signal:controller.signal});
-    this.pending=work;
-    try{return await work;}
+    let work;
+    try{
+      work=this.run({state,auth,profileId,setting,signal:controller.signal});
+      this.pending=work;
+      return await work;
+    }
     catch(error){
       if(error?.code!=='STOPPED'){
         this.failedSecret=setting.secret;
@@ -138,6 +147,7 @@ export class LoginRecovery {
     }finally{
       if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
       if(this.controller===controller)this.controller=null;
+      finishActivity?.();
     }
   }
 
