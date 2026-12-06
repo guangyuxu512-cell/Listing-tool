@@ -53,7 +53,11 @@ export function unresolvedJob(job) {
   if (rows.some(row => !row || typeof row.status!=='string' ||
       !['success','failed','deferred','queued','preparing','checking',...pendingRow].includes(row.status) ||
       pendingRow.has(row.status) ||
-      (row.receipt?.scope && row.receipt?.data && !row.receipt?.staged))) return true;
+      !!row.carrierLeaseId || !!row.carrierReleasePending ||
+      (row.status==='deferred' && (row.receiptProblemCode==='existing_listing_pending' || !!row.blockedCarrier)) ||
+      (row.receipt!=null && (typeof row.receipt!=='object' || Array.isArray(row.receipt) ||
+        (row.receipt.staged!==2 && !(row.status==='deferred' && row.receipt.staged===1 &&
+          row.receipt.scope && row.receipt.data)))))) return true;
   return !!job.autoResume && rows.some(row => row.status === 'queued');
 }
 

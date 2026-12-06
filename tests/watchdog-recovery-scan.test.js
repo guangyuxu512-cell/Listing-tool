@@ -20,7 +20,16 @@ test('unresolved platform writes and unfinished receipts remain protected', () =
   assert.equal(unresolvedJob({status:'finished',tasks:[{status:'uncertain'}]}),true);
   assert.equal(unresolvedJob({status:'finished',tasks:[{status:'unrecognized'}]}),true);
   assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',receipt:{scope:{},data:{}}}]}),true);
-  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',receipt:{scope:{},data:{},staged:1}}]}),false);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',receipt:{staged:2}}]}),false,'final receipts retain only their staged revision');
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',receipt:{scope:{},data:{},staged:1}}]}),true,'an earlier uncertain receipt is not a staged final result');
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'deferred',receipt:{scope:{},data:{},staged:1}}]}),false);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'deferred',receipt:{staged:1}}]}),true);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',receipt:{scope:{},data:{},staged:'1'}}]}),true);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',receipt:{}}]}),true);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'success',carrierLeaseId:'lease'}]}),true);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'failed',carrierReleasePending:true}]}),true);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'deferred',receiptProblemCode:'existing_listing_pending'}]}),true);
+  assert.equal(unresolvedJob({status:'finished',tasks:[{status:'deferred',blockedCarrier:{spu:'carrier'}}]}),true);
   assert.equal(unresolvedJob({status:'finished'}),true);
 });
 

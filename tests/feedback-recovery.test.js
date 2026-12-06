@@ -8,8 +8,9 @@ import {FeedbackDelivery} from '../src/feedback-delivery.js';
 import {FeedbackOutbox} from '../src/listing-feedback.js';
 import {quarantineFeedback} from '../src/feedback-quarantine.js';
 import {ReceiptDelivery} from '../src/receipt-delivery.js';
+import {stageJournalReceipts} from '../src/listing-receipts.js';
 import {WatchdogActivity} from '../src/watchdog-activity.js';
-import {hasUnresolvedWork} from '../src/watchdog-recovery-scan.js';
+import {hasUnresolvedWork,unresolvedJob} from '../src/watchdog-recovery-scan.js';
 
 // Retained for Dot review under the task's temporary-test prefix.
 const root=()=>fs.mkdtempSync(path.join(os.tmpdir(),'listing-watchdog-feedback-'));
@@ -17,6 +18,20 @@ const account='a'.repeat(64),base='https://library.example';
 const feedbackName='feedback-'+createHash('sha256').update(base).digest('hex').slice(0,16);
 const report={productId:'manual:12345678',shopId:'101',stage:'check',observedAt:'2026-12-06T00:00:00Z'};
 const sender=()=>({messages:[],isDestroyed:()=>false,send(_channel,value){this.messages.push(value);}});
+
+test('真实终态回执只保存阶段号，仍扫描未送达文件',()=>{
+  const dir=root(),accountDir=path.join(dir,'account-jobs',account);
+  fs.mkdirSync(accountDir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'publisher-state.json'),JSON.stringify({version:1,vendor:{}}));
+  const job={id:'12345678-1234-1234-1234-123456789abc',accountKey:account,status:'finished',saleType:0,
+    receiptScope:{libraryBase:base,source:'desktop'},tasks:[{status:'success',shopId:'101',
+      productId:'manual:12345678',result:{productId:'3800000000000000001'}}]};
+  stageJournalReceipts(path.join(accountDir,'publisher-job.json'),job);
+  assert.deepEqual(job.tasks[0].receipt,{staged:2});
+  assert.equal(unresolvedJob(job),false,'最终回执的合法结构不能误报');
+  fs.writeFileSync(path.join(accountDir,'publisher-job.json'),JSON.stringify(job));
+  assert.equal(hasUnresolvedWork(dir),true,'回执文件未获确认仍禁止自动重启');
+});
 
 test('旧反馈目录缺文件或残留暂存时，新反馈持久隔离且不覆盖旧证据',()=>{
   for(const old of ['missing','temporary','invalid']){
