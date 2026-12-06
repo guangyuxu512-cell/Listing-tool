@@ -11,12 +11,15 @@ const filename=/^[a-f0-9]{32}-[a-f0-9]{32}-[1-9]\d{0,31}\.json$/;
 const terminal=new Set(['completed','failed','paused']);
 const safeName=value=>typeof value==='string'&&value.length<=200&&!/[\u0000-\u001f\u007f]/.test(value)?value:'';
 const count=value=>Number.isInteger(value)&&value>=0&&value<=100000?value:null;
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const transientWriteErrors=new Set(['EPERM','EBUSY','EACCES']);
 
 // Each window keeps one latest, durable snapshot per store task. Retries send
 // the frozen snapshot, while a newer sequence can safely replace an older one.
 export class StoreProgressReporting {
-  constructor({store,directoryFor,clientFactory=base=>new RemoteClient(base),now=Date.now,intervalMs=12000}){
-    Object.assign(this,{store,directoryFor,clientFactory,now,intervalMs});
+  constructor({store,directoryFor,clientFactory=base=>new RemoteClient(base),now=Date.now,intervalMs=12000,
+    writeAtomic=writeFileAtomic,waitBeforeRetry=wait}){
+    Object.assign(this,{store,directoryFor,clientFactory,now,intervalMs,writeAtomic,waitBeforeRetry});
     this.active=new Map();this.locks=new Map();this.updates=new Map();this.cursor='';this.timer=null;this.closed=false;this.ticking=false;
   }
   start(){
@@ -39,12 +42,22 @@ export class StoreProgressReporting {
     return {profileId,accountKey,libraryBase:state.cloud.base,relayBase,workerId:paired?remote.workerId:''};
   }
   file(scope,task,shop){return path.join(this.directoryFor(scope.accountKey),'store-progress',scope.profileId+'-'+task+'-'+shop+'.json');}
+  async writeSnapshot(file,value){
+    const data=JSON.stringify(value);
+    for(let attempt=0;;attempt++){
+      try{return await this.writeAtomic(file,data,{mode:0o600});}
+      catch(error){
+        if(!transientWriteErrors.has(error?.code)||attempt>=3)throw error;
+        await this.waitBeforeRetry(20*(attempt+1));
+      }
+    }
+  }
   async mutate(file,fn){
     const old=this.locks.get(file)||Promise.resolve();
     const current=old.catch(()=>{}).then(async()=>{
       let row=null;try{row=JSON.parse(await fs.readFile(file,'utf8'));}catch(error){if(error.code!=='ENOENT')throw error;}
       const next=await fn(row);
-      if(next){await fs.mkdir(path.dirname(file),{recursive:true});await writeFileAtomic(file,JSON.stringify(next),{mode:0o600});}
+      if(next){await fs.mkdir(path.dirname(file),{recursive:true});await this.writeSnapshot(file,next);}
       return next;
     });
     this.locks.set(file,current);
@@ -113,7 +126,7 @@ export class StoreProgressReporting {
   }
   async task({taskId:task,targets=[],outcome=null,profileId,accountKey}){
     if(!taskId.test(String(task||'')))return;
-    await Promise.allSettled(targets.map(target=>{
+    const results=await Promise.allSettled(targets.map(target=>{
       const shop=String(target.shopId||'');
       const rows=(outcome?.tasks||[]).filter(row=>String(row.shopId)===shop);
       const observed=rows.find(row=>safeName(row.shopName));
@@ -124,6 +137,8 @@ export class StoreProgressReporting {
           outcome.status==='error'?'failed':'completed';
       return this.update(task,shop,{shopName:observed?.shopName||target.shopName,status:state},{profileId,accountKey});
     }));
+    const failed=results.find(result=>result.status==='rejected');
+    if(failed)throw failed.reason;
   }
   async local(item){
     const states={queued:'waiting',starting:'waiting',recovering:'waiting',running:'working',stopping:'waiting',
