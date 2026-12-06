@@ -30,12 +30,16 @@ function read(io, file) {
 }
 
 export function unresolvedState(state) {
-  if (!state || typeof state !== 'object' || state.version !== 1 || !state.vendor) return true;
+  if (!state || typeof state !== 'object' || state.version !== 1 || !state.vendor ||
+      typeof state.vendor !== 'object' || Array.isArray(state.vendor)) return true;
+  if (state.remote!=null && (typeof state.remote!=='object' || Array.isArray(state.remote))) return true;
   const remote = state.remote || {};
-  if (remote.active && (typeof remote.active !== 'object' || Object.keys(remote.active).length)) return true;
-  if (remote.activeTasks && (typeof remote.activeTasks !== 'object' || Array.isArray(remote.activeTasks) ||
+  // The old single-task field is either null/absent or an active lease. Even
+  // an empty or malformed object cannot prove that no task was claimed.
+  if (remote.active!=null) return true;
+  if (remote.activeTasks!=null && (typeof remote.activeTasks !== 'object' || Array.isArray(remote.activeTasks) ||
       Object.keys(remote.activeTasks).length)) return true;
-  const tasks = state.localStoreTasks || {};
+  const tasks = state.localStoreTasks ?? {};
   if (typeof tasks !== 'object' || Array.isArray(tasks)) return true;
   return Object.values(tasks).some(task => {
     if (!task || typeof task.status !== 'string' || activeLocal.has(task.status) || !terminalLocal.has(task.status)) return true;
@@ -101,6 +105,9 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
   try {
     const rootInfo=io.lstatSync?.(root);
     if(rootInfo && (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()))return true;
+    const interruptedState=dir=>entries(io,dir).some(x=>x.name==='publisher-state.json.tmp');
+    const interruptedJob=dir=>entries(io,dir).some(x=>x.name.startsWith('publisher-job.json.'));
+    if(interruptedState(root)||interruptedJob(root))return true;
     const rootState=read(io,path.join(root,'publisher-state.json'));
     const profiles=entries(io,path.join(root,'browser-profiles')).filter(x=>profile.test(x.name.toLowerCase()));
     const accountEntries=entries(io,path.join(root,'account-jobs')).filter(x=>account.test(x.name));
@@ -110,7 +117,9 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
     if (rootState && unresolvedState(rootState)) return true;
     for (const item of profiles) {
       if (!item.isDirectory()) return true;
-      const state=read(io,path.join(root,'browser-profiles',item.name,'publisher-state.json'));
+      const folder=path.join(root,'browser-profiles',item.name);
+      if(interruptedState(folder))return true;
+      const state=read(io,path.join(folder,'publisher-state.json'));
       if (!state || unresolvedState(state)) return true;
     }
     if (accountEntries.some(item=>!item.isDirectory())) return true;
@@ -125,6 +134,7 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
     }
     for (const item of accounts) {
       const dir=path.join(root,'account-jobs',item.name);
+      if(interruptedJob(dir))return true;
       const job=accountJobs.get(item.name);
       if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job))) return true;
       if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
@@ -142,7 +152,9 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
       for (const child of entries(io,path.join(dir,'remote-jobs'))) {
         if (!profile.test(child.name)) continue;
         if (!child.isDirectory()) return true;
-        const remote=read(io,path.join(dir,'remote-jobs',child.name,'publisher-job.json'));
+        const remoteDir=path.join(dir,'remote-jobs',child.name);
+        if(interruptedJob(remoteDir))return true;
+        const remote=read(io,path.join(remoteDir,'publisher-job.json'));
         if (remote && ((remote.accountKey && remote.accountKey!==item.name) || unresolvedJob(remote))) return true;
       }
     }
