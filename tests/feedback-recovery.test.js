@@ -33,6 +33,34 @@ test('真实终态回执只保存阶段号，仍扫描未送达文件',()=>{
   assert.equal(hasUnresolvedWork(dir),true,'回执文件未获确认仍禁止自动重启');
 });
 
+test('反馈文件或残留暂存是链接时不得跟随或覆盖',t=>{
+  const dir=root(),folder=path.join(dir,'feedback'),target=path.join(dir,'other.json');
+  fs.mkdirSync(folder);fs.writeFileSync(target,'[]');
+  const file=path.join(folder,'listing-feedback-outbox.json');
+  try{fs.symlinkSync(target,file,'file');}catch(error){
+    if(['EPERM','EACCES'].includes(error?.code)){t.skip('系统不允许创建文件链接');return;}throw error;
+  }
+  const outbox=new FeedbackOutbox(folder);
+  assert.throws(()=>outbox.enqueue([report]),/反馈文件无效/);
+  assert.equal(fs.readFileSync(target,'utf8'),'[]');
+  const second=path.join(dir,'second');fs.mkdirSync(second);
+  const normal=path.join(second,'listing-feedback-outbox.json');fs.writeFileSync(normal,'[]');
+  fs.symlinkSync(path.join(dir,'missing-target'),normal+'.tmp','file');
+  assert.throws(()=>new FeedbackOutbox(second).read(),/暂存文件待核查/);
+});
+
+test('文件系统替身模拟反馈文件链接和失效暂存链接',t=>{
+  const outbox=new FeedbackOutbox(path.join(root(),'feedback'));
+  const lstat=fs.lstatSync.bind(fs);let scenario='file';
+  t.mock.method(fs,'lstatSync',(file,...args)=>{
+    if(scenario==='file'&&file===outbox.file)return {isFile:()=>true,isSymbolicLink:()=>true};
+    if(scenario==='temporary'&&file===outbox.file+'.tmp')return {isSymbolicLink:()=>true};
+    return lstat(file,...args);
+  });
+  assert.throws(()=>outbox.read(),/反馈文件无效/);
+  scenario='temporary';assert.throws(()=>outbox.read(),/暂存文件待核查/);
+});
+
 test('旧反馈目录缺文件或残留暂存时，新反馈持久隔离且不覆盖旧证据',()=>{
   for(const old of ['missing','temporary','invalid']){
     const dir=root(),accountDir=path.join(dir,'account-jobs',account),outboxDir=path.join(accountDir,feedbackName);

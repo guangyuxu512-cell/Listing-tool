@@ -131,8 +131,13 @@ export class FeedbackOutbox{
     catch(error){if(error?.code!=='EEXIST')throw error;}
   }
   read(){
-    if(fs.existsSync(this.file+'.tmp'))throw new Error('上架反馈暂存文件待核查');
-    if(!fs.existsSync(this.file))throw new Error('上架反馈文件缺失，请核查');
+    // lstat also detects a dangling link; it must not be replaced or followed.
+    try{fs.lstatSync(this.file+'.tmp');throw new Error('上架反馈暂存文件待核查');}
+    catch(error){if(error?.code!=='ENOENT')throw error;}
+    let info;
+    try{info=fs.lstatSync(this.file);}
+    catch(error){if(error?.code==='ENOENT')throw new Error('上架反馈文件缺失，请核查');throw error;}
+    if(!info.isFile()||info.isSymbolicLink())throw new Error('上架反馈文件无效，请核查');
     const value=JSON.parse(fs.readFileSync(this.file,'utf8'));
     if(!Array.isArray(value))throw new Error('上架反馈暂存文件无效');
     return value;
