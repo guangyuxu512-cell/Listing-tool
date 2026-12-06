@@ -46,16 +46,28 @@ test('recovery scan ignores old backups but never ignores another account or an 
   dirs.set(at('browser-profiles'),[dir(profile)]);
   files.set(at('browser-profiles',profile,'publisher-state.json'),{version:1,vendor:{}});
   dirs.set(at('account-jobs'),[dir(owner),dir(other)]);
-  files.set(at('account-jobs',owner,'publisher-job.json'),{status:'finished',tasks:[{status:'success'}]});
-  files.set(at('publisher-job.json'),{accountKey:owner,status:'running',tasks:[{status:'submitting'}]});
+  files.set(at('account-jobs',owner,'publisher-job.json'),{id:'same-job',accountKey:owner,status:'finished',tasks:[{status:'success'}]});
+  files.set(at('publisher-job.json'),{id:'same-job',accountKey:owner,status:'running',tasks:[{status:'submitting'}]});
   dirs.set(at('account-jobs',owner,'remote-jobs'),[dir(sub)]);
   files.set(at('account-jobs',owner,'remote-jobs',sub,'publisher-job.json'),{status:'finished',tasks:[{status:'success'}]});
   assert.equal(hasUnresolvedWork(root,io),false,'已迁移账号的旧根记录不会误报');
+  files.get(at('account-jobs',owner,'publisher-job.json')).id='unrelated-job';
+  assert.equal(hasUnresolvedWork(root,io),true,'不同任务不能当作旧任务迁移完成的证据');
+  files.get(at('account-jobs',owner,'publisher-job.json')).id='same-job';
   dirs.set(at('account-jobs',other,'listing-receipts'),[dir('e'.repeat(64)+'-1.json','file')]);
   assert.equal(hasUnresolvedWork(root,io),true);
   dirs.set(at('account-jobs',other,'listing-receipts'),[]);
   files.get(at('publisher-job.json')).pendingTasks=[{accountKey:other,status:'uncertain'}];
   assert.equal(hasUnresolvedWork(root,io),true,'其他账号的旧待确认不能被迁移记录掩盖');
+  files.set(at('account-jobs',other,'publisher-job.json'),{id:'unrelated-job',accountKey:other,status:'finished',tasks:[]});
+  assert.equal(hasUnresolvedWork(root,io),true,'其他账号的新任务也不能掩盖旧待确认');
+  files.get(at('account-jobs',other,'publisher-job.json')).id='same-job';
+  assert.equal(hasUnresolvedWork(root,io),false,'同一任务同一账号的迁移记录可以覆盖旧副本');
+  files.get(at('account-jobs',other,'publisher-job.json')).accountKey=owner;
+  assert.equal(hasUnresolvedWork(root,io),true,'账号目录与任务账号不一致必须待核查');
+  files.get(at('account-jobs',other,'publisher-job.json')).accountKey=other;
+  delete files.get(at('publisher-job.json')).id;
+  assert.equal(hasUnresolvedWork(root,io),true,'没有任务编号时不能证明旧记录已经迁移');
 });
 
 test('an unreadable live record is never treated as idle', () => {

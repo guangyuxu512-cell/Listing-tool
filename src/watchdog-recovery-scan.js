@@ -86,16 +86,21 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
     if (legacy) {
       if (!Array.isArray(legacy.tasks) || (legacy.pendingTasks!==undefined && !Array.isArray(legacy.pendingTasks))) return true;
       const owner=legacy.accountKey||legacyOwner;
-      const migrated=!!accountJobs.get(owner);
-      const remaining=(legacy.pendingTasks||[]).filter(row=>!accountJobs.get(row?.accountKey||owner));
-      const current=migrated?{...legacy,status:'finished',autoResume:false,tasks:[],pendingTasks:remaining}:
+      // An unrelated newer journal is not proof that a legacy task was copied
+      // or resolved. Only a matching job and account can supersede that copy.
+      const migrated=key=>{
+        const current=accountJobs.get(key);
+        return typeof legacy.id==='string' && !!legacy.id && current?.id===legacy.id && current?.accountKey===key;
+      };
+      const remaining=(legacy.pendingTasks||[]).filter(row=>!migrated(row?.accountKey||owner));
+      const current=migrated(owner)?{...legacy,status:'finished',autoResume:false,tasks:[],pendingTasks:remaining}:
         {...legacy,pendingTasks:remaining};
       if (unresolvedJob(current)) return true;
     }
     for (const item of accounts) {
       const dir=path.join(root,'account-jobs',item.name);
       const job=accountJobs.get(item.name);
-      if (job && unresolvedJob(job)) return true;
+      if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job))) return true;
       if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
       const accountFiles=entries(io,dir);
       // Even an empty review folder can be a crash between mkdir and durable
@@ -112,7 +117,7 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
         if (!profile.test(child.name)) continue;
         if (!child.isDirectory()) return true;
         const remote=read(io,path.join(dir,'remote-jobs',child.name,'publisher-job.json'));
-        if (remote && unresolvedJob(remote)) return true;
+        if (remote && ((remote.accountKey && remote.accountKey!==item.name) || unresolvedJob(remote))) return true;
       }
     }
     return false;
