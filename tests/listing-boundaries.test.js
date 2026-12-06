@@ -46,3 +46,34 @@ test('已提交任务轮询失败时保留待确认，不触发任何写入',asy
     error=>error.uncertain===true&&error.code==='VENDOR_PAUSE');
   assert.equal(reads,1);
 });
+
+test('资料写入前本地保存失败时不请求平台',async t=>{
+  const {input,events,record}=submission(t);
+  input.save=()=>{events.push(record.status);throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});};
+  await assert.rejects(submitListing(input),/模拟写盘失败/);
+  assert.deepEqual(events,['upserting']);
+});
+
+test('资料已写入但提交前保存失败时保留待确认且不提交商品',async t=>{
+  const {input,events,record}=submission(t);
+  input.save=()=>{events.push(record.status);if(record.status==='submitting')throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});};
+  await assert.rejects(submitListing(input),error=>error.uncertain===true&&/资料/.test(error.message));
+  assert.deepEqual(events,['upserting','lease','upsert','submitting']);
+});
+
+test('平台已接收后进度编号保存失败时保留待确认且不重复提交',async t=>{
+  const {input,events,record}=submission(t);
+  input.save=()=>{events.push(record.status);if(record.status==='watching')throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});};
+  await assert.rejects(submitListing(input),error=>error.uncertain===true&&/提交/.test(error.message));
+  assert.equal(record.progressId,'progress');
+  assert.deepEqual(events,['upserting','lease','upsert','submitting','submit','watching']);
+});
+
+test('进度回调保存失败时不把已提交商品判定为失败',async()=>{
+  let reads=0;
+  await assert.rejects(waitForListingResult({api:{progress:async()=>{reads++;return {progressInfo:[{isEnd:false,picMsg:'处理中'}]};}},
+    progressId:'progress',shopId:'1',now:()=>0,sleep:async()=>{},
+    onProgress:()=>{throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});}}),
+    error=>error.uncertain===true&&/已提交/.test(error.message));
+  assert.equal(reads,1);
+});

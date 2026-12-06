@@ -41,7 +41,8 @@ export async function waitForListingResult({api,progressId,shopId,now,sleep,onPr
       if(log?.state==='failed')throw rejected(log.message);
     }
     if(result.state==='unresolved')throw uncertainResult('上架已结束，但未返回商品结果，请检查店铺');
-    onProgress(result.message);
+    try{onProgress(result.message);}
+    catch(error){throw uncertainResult('上架已提交，但进度记录保存失败，请检查店铺',error);}
     await sleep(3000);
   }
   throw uncertainResult('上架仍在处理，请到店铺确认结果');
