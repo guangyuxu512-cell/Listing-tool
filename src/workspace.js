@@ -20,6 +20,7 @@ import {journalRevision,retryBackupJobs,carrierPendingInAccount,readAccountJobs}
 import {completionText, loginFailureText, verificationFailureText, queueFeishuNotice, validFeishuWebhook} from './feishu.js';
 import {createVendorPacer,validVendorConcurrency,VENDOR_REQUEST_CONCURRENCY} from './vendor-pacer.js';
 import {createWorkspaceRemoteAgent} from './workspace-remote.js';
+import {SessionObserver} from './session-observer.js';
 import {createWorkspaceRemoteJobs} from './workspace-remote-jobs.js';
 import {DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {checkReports,publishReports} from './listing-feedback.js';
@@ -50,7 +51,8 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
-  remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer}) {
+  remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
+  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null}) {
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -66,7 +68,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   const shopDirectory=new ShopDirectory();
   const handlers = new Map();
-  const register = (name, fn) => { handlers.set(name, fn); };
+  const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start']);
+  const register = (name, fn) => {
+    if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
+    handlers.set(name,async (...args)=>{
+      const finishActivity=watchdogActivity?.begin();let uncertain=false;
+      try{return await fn(...args);}
+      catch(error){uncertain=!!error?.requiresReview;throw error;}
+      finally{finishActivity?.(uncertain);}
+    });
+  };
   function requireIdle(){
     if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     if(runner||starting||preflightRunning)throw new Error('任务进行中，请先停止或等待完成');
@@ -108,17 +119,34 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const receiptDelivery=new ReceiptDelivery({store,directoryFor});
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
+  let sessionObserver=null;
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,
     onStatus:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:login-state',{status});
-      if(status==='登录已恢复')setTimeout(()=>{retryResumeNow();startCarrierPreparation();},0);
+      const expected={profileId:loginRecovery.pendingProfile,accountKey:loginRecovery.pendingAccount};
+      if(status==='登录已恢复'){
+        void sessionObserver?.observe('valid',expected).catch(()=>{});
+        setTimeout(()=>{retryResumeNow();startCarrierPreparation();},0);
+      }else if(['等待聚水潭登录验证','聚水潭要求安全验证，等待确认',
+        '聚水潭登录验证未通过，需要处理','聚水潭出现多次登录验证，需要处理'].includes(status)){
+        void sessionObserver?.observe('needs_verification',expected).catch(()=>{});
+      }
     },
     notify:notifyLoginFailure});
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port),
     recoverLogin:auth=>loginRecovery.recover(auth),
     activeRecovery:auth=>loginRecovery.pendingAccount===auth.accountKey?loginRecovery.pending:null});
+  if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,
+    isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending||loginRecovery.pending||
+      localTasks.busy||remoteAgent?.executions?.size)});
+  function observeVerification(state,auth){
+    const expected={accountKey:auth?.accountKey};
+    if(state==='waiting'||state==='automatic')void sessionObserver?.observe('needs_verification',expected).catch(()=>{});
+    else if(state==='resolved')void sessionObserver?.observe('valid',expected).catch(()=>{});
+  }
   const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
-    recoverLogin:auth=>loginRecovery.recover(auth),currentLogin:()=>loginRecovery.current});
+    recoverLogin:auth=>loginRecovery.recover(auth),currentLogin:()=>loginRecovery.current,
+    onSessionStatus:(status,auth)=>sessionObserver?.observe(status,{accountKey:auth?.accountKey})});
   const vendorFetcher=async (...args)=>{await vendorPacerReady;return openVendorFetcher(...args);};
   const carrierPreparation=new CarrierPreparation({directoryFor,
     getAuth:async signal=>{
@@ -212,6 +240,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
     };
     const onVerification=state=>{
+      observeVerification(state,auth);
       for(const target of [sender,...[...extraJobs.values()].map(item=>item.sender)])
         if(!target.isDestroyed())target.send('publisher:verification',{state});
     };
@@ -280,7 +309,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     stopBootstrap:()=>handlers.get('stop')(),
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
     canAppend:()=>!!(accountContext&&runner&&typeof runner.add==='function'),
-    onTask:item=>storeProgress.local(item),onProgress:(id,value,item)=>storeProgress.progress(id,value,item),
+    onTask:item=>storeProgress.local(item),onProgress:(id,value,item)=>storeProgress.progress(id,value,item),activity:watchdogActivity,
     send:(sender,channel,value)=>{if(sender&&!sender.isDestroyed())sender.send(channel,value);},
     bootstrap:async(task,sender,signal,onLaunching)=>{
       try{
@@ -362,7 +391,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         shopIds:chosen.plan.map(target=>target.shop.id)});
       if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
       transport=await vendorFetcher(auth,{verification:{},isCancelled:()=>resumeCancelled||startCancelled||!!runner?.stopRequested,
-        onVerification:value=>{if(!sender.isDestroyed())sender.send('publisher:verification',{state:value});}});
+        onVerification:value=>{observeVerification(value,auth);if(!sender.isDestroyed())sender.send('publisher:verification',{state:value});}});
       const api=new VendorApi(auth,transport.fetcher);
       job=await recoverPrevious({directory,api,accountKey:auth.accountKey});cancelled();
       chosen=restoreResumePlan(job,vendor.profileId);
@@ -512,6 +541,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         delete state.selected.shopId;
       });
       loginRecovery.reset(auth);
+      void sessionObserver?.observe('valid',{profileId:id,accountKey:auth.accountKey}).catch(()=>{});
       prepared=null;
       connected=true;
       return {shops,profileName:name,config:await config()};
@@ -613,7 +643,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:targets.map(t=>String(t.shopId))});
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
-        onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+        onVerification:state=>{observeVerification(state,auth);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,[shops,groups]=await Promise.all([listShops(auth,fetcher),cloud.groups()]);
       const pools=new Map();
       const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
@@ -680,7 +710,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
       ensureRunning();
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
-        onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+        onVerification:state=>{observeVerification(state,auth);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
       const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
@@ -762,7 +792,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(localTaskId&&fs.existsSync(path.join(directory,'publisher-job.json')))
         throw Object.assign(new Error('店铺任务已有记录，结果待确认'),{requiresReview:true});
       transport=await vendorFetcher(auth,{verification:prepared.verification,isCancelled:()=>startCancelled||!!runner?.stopRequested,
-        onVerification:state=>{if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+        onVerification:state=>{observeVerification(state,auth);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
       const carrierCandidates=carrierPreparationEnabled?
@@ -836,7 +866,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
-    options:{...remoteAgentOptions,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
+    options:{...remoteAgentOptions,activity:watchdogActivity,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
       }}:{})}});
@@ -856,13 +886,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
+      sessionObserver?.start();
       loginRecovery.start();
       receiptDelivery.start();
       storeProgress.start();
-      void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender);});
+      void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender).catch(()=>{});});
       if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
     },
-    closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
+    closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       receiptDelivery.close();const drained=storeProgress.close();remoteAgent.stopAllByUi();remoteAgent.close();
       if(carrierTimer)clearInterval(carrierTimer);carrierTimer=null;void carrierPreparation.close();return drained;}};
 }

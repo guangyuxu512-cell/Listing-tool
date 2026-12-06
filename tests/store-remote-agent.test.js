@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {StoreRemoteAgent} from '../src/store-remote-agent.js';
+import {WatchdogActivity} from '../src/watchdog-activity.js';
+import path from 'node:path';
 
 const profile='a'.repeat(32),worker='b'.repeat(32),ids=['c'.repeat(32),'d'.repeat(32)];
 const token='lst_worker_'+'w'.repeat(43),lease='lst_lease_'+'l'.repeat(43),pair='lst_pair_'+'p'.repeat(43);
@@ -28,6 +30,37 @@ function fixture(){
   agent.start=()=>{};
   return {store,states,updates,releases,agent};
 }
+
+test('远程领取前先标记忙碌；结果未获确认时不能标记安全空闲',async()=>{
+  const f=fixture();f.agent.busy=()=>false;let snapshot;
+  f.agent.activity=new WatchdogActivity({directory:path.resolve('synthetic-watchdog'),processId:123,
+    processStartedAt:1700000000,executablePath:path.resolve('test-app.exe'),appVersion:'0.3.44',
+    executableSha256:'a'.repeat(64),appTreeSha256:'b'.repeat(64),read:()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});},
+    write:(_file,data)=>{snapshot=JSON.parse(data);}});
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  const client=f.agent.clientFactory(),claim=client.claim;
+  client.claim=async(...args)=>{assert.ok(snapshot.activeCount>0);return claim(...args);};
+  f.states.get(ids[1]).status='completed';
+  await f.agent.tick();await settle();
+  assert.ok(snapshot.activeCount>0);
+  client.update=async()=>{throw new Error('结果回传断线');};
+  f.releases.get(ids[0])({status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'success'}]});
+  await f.agent.executions.get(ids[0]);
+  assert.equal(snapshot.activeCount,0);assert.equal(snapshot.uncertain,true);
+});
+
+test('明确拒绝领取不会留下待确认，领取回包丢失则必须保留',async()=>{
+  for(const [status,uncertain] of [[401,false],[undefined,true]]){
+    const f=fixture();f.agent.busy=()=>false;let snapshot;
+    f.agent.activity=new WatchdogActivity({directory:path.resolve('synthetic-watchdog'),processId:123,
+      processStartedAt:1700000000,executablePath:path.resolve('test-app.exe'),appVersion:'0.3.44',
+      executableSha256:'a'.repeat(64),appTreeSha256:'b'.repeat(64),read:()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});},
+      write:(_file,data)=>{snapshot=JSON.parse(data);}});
+    await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+    f.agent.clientFactory().claim=async()=>{throw Object.assign(new Error('claim failed'),{status});};
+    await f.agent.tick();assert.equal(snapshot.activeCount,0);assert.equal(snapshot.uncertain,uncertain);
+  }
+});
 
 test('领取任务后进度携带原窗口和账号，遥测失败不阻塞任务',async()=>{
   const f=fixture(),origins=[],tasks=[];f.agent.busy=()=>false;

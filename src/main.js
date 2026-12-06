@@ -1,5 +1,6 @@
 import {app, BrowserWindow, WebContentsView, ipcMain, safeStorage, dialog, shell, Menu} from 'electron';
 import {closeWorkspaces} from './close-workspaces.js';
+import fs from 'node:fs';
 import path from 'node:path';
 import {StateStore} from './state.js';
 import {createWorkspace, safeMessage} from './workspace.js';
@@ -12,6 +13,10 @@ import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {startupWindows} from './resume-windows.js';
 import {AutoEnrollment} from './auto-enrollment.js';
+import PQueue from 'p-queue';
+import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.js';
+import {WatchdogWindows} from './watchdog-windows.js';
+import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
 import designTokens from '../ui/theme-tokens.cjs';
 
 app.setName('jushuitan-douyin-publisher');
@@ -21,7 +26,9 @@ if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
   app.setPath('userData',path.resolve(process.env.JST_TEST_USER_DATA));
 if(!app.requestSingleInstanceLock())app.exit(0);
 
-const workspaces=new Map(),profileClaims=new Set(),publishCoordinator=new PublishingCoordinator();
+const workspaces=new Map(),profileClaims=new Set();
+let publishCoordinator,watchdogActivity,watchdogWindows;
+const sessionProbeQueue=new PQueue({concurrency:1,interval:1000,intervalCap:1});
 const tabs=new WorkspaceTabs(snapshot=>{
   for(const {view} of tabs.items.values())if(!view.webContents.isDestroyed())view.webContents.send('publisher:tabs',snapshot);
 });
@@ -118,6 +125,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
     openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
     directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,buildPayload,
+    watchdogActivity,watchdogWindows,sessionProbeQueue,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
     carrierPreparationEnabled:true,autoEnrollment,
@@ -125,6 +133,8 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   workspaces.set(view.webContents.id,workspace);
   tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,
     title:boundProfile?.name||store.data.vendor.profileName||'聚水潭账号'});
+  try{watchdogWindows?.register(boundProfile?.id||store.data.vendor.profileId,
+    store.data.vendor.profileName||boundProfile?.name);}catch{}
   registerIpc(workspace);
   view.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   view.webContents.on('will-navigate',event=>event.preventDefault());
@@ -166,9 +176,30 @@ app.on('second-instance',()=>{if(rootWindow)showWindow();else if(rootStore)creat
 app.whenReady().then(async()=>{
   Menu.setApplicationMenu(null);
   dataRoot=app.getPath('userData');rootStore=new StateStore(dataRoot,safeStorage);
-  autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
   const old=await rootStore.read();
   try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}
+  const processStartedAt=Date.now()/1000-process.uptime();
+  const processIdentity={directory:dataRoot,processId:process.pid,processStartedAt,executablePath:process.execPath};
+  try {
+    const appRoot=app.getAppPath();
+    const expectedRoot=path.join(path.dirname(process.execPath),'resources','app');
+    if(fs.realpathSync.native(appRoot).toLowerCase()!==fs.realpathSync.native(expectedRoot).toLowerCase())throw new Error('发行目录无效');
+    const appPackage=JSON.parse(fs.readFileSync(path.join(appRoot,'package.json'),'utf8'));
+    if(appPackage.name!=='jushuitan-douyin-publisher'||appPackage.version!==app.getVersion()||appPackage.main!=='dist/main.cjs')
+      throw new Error('发行版本无效');
+    watchdogActivity=new WatchdogActivity({...processIdentity,appVersion:app.getVersion(),
+      executableSha256:executableHash(process.execPath),appTreeSha256:appTreeHash(appRoot),
+      pendingWork:()=>hasUnresolvedWork(dataRoot,undefined,{legacyOwner})});
+    const activityTimer=setInterval(()=>{try{watchdogActivity.refresh();}catch{}},30000);
+    activityTimer.unref?.();
+  } catch {
+    console.error('看门狗活动状态不可用，暂不启动上架任务');
+    watchdogActivity={begin(){throw Object.assign(new Error('看门狗状态无法保存，任务未启动'),{code:'WATCHDOG_UNAVAILABLE'});}};
+  }
+  try {watchdogWindows=new WatchdogWindows(processIdentity);}
+  catch {watchdogWindows=null;console.error('窗口状态暂无法上报看门狗');}
+  publishCoordinator=new PublishingCoordinator({activity:watchdogActivity});
+  autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
   createWindow();
   for(const profile of savedTabProfiles(old.tabLayout)){
     try{await openProfile(profile,old,{background:true,persist:false});}

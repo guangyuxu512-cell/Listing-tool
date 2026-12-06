@@ -9,6 +9,19 @@ const detailRead={method:'POST',body:JSON.stringify({itemSpuId:'item-a',itemCoId
 const challenge=()=>Response.json({success:false,code:10209998});
 const success=()=>Response.json({success:true,data:{}});
 
+test('运行中的明确登录失效和网络错误分别上报，状态回调故障不影响原请求',async()=>{
+  const seen=[];let call=0;
+  const create=createVendorFetcher({store,vendorPacer:pacer,onSessionStatus:(status,auth)=>{
+    seen.push([status,auth.accountKey]);throw new Error('status sink unavailable');},
+    fetchDirect:async()=>{call++;if(call===1)return new Response('',{status:401});
+      if(call===2)return new Response('',{status:403});throw new Error('network');}});
+  const transport=await create({accountKey:'account'});
+  assert.equal((await transport.fetcher(detail,detailRead)).status,401);
+  assert.equal((await transport.fetcher(detail,detailRead)).status,403);
+  await assert.rejects(transport.fetcher(detail,detailRead),/network/);
+  assert.deepEqual(seen,[['expired','account'],['unknown','account'],['unknown','account']]);
+});
+
 test('普通请求及提交始终直连，详情普通报错和后台校验也不会接触比特',async()=>{
   let bitCalls=0,requests=0;
   const create=createVendorFetcher({store,vendorPacer:pacer,

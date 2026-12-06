@@ -11,8 +11,8 @@ const taskKey=()=>randomUUID().replaceAll('-','');
 // only owns local task identities and routes each store to that worker.
 export class LocalStoreTasks {
   constructor({store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend=()=>true,send,wait=delay,
-    onTask=()=>{},onProgress=()=>{}}){
-    Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait,onTask,onProgress});
+    onTask=()=>{},onProgress=()=>{},activity=null}){
+    Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait,onTask,onProgress,activity});
     this.controllers=new Map();this.executions=new Map();this.bootstrapTail=Promise.resolve();this.bootstrapId='';
   }
 
@@ -26,6 +26,9 @@ export class LocalStoreTasks {
   }
 
   async start({targets,saleType,allowRepeat=false},sender){
+    // The marker must precede the durable queued tasks and any platform work.
+    const finishPreparation=this.activity?.begin();
+    try {
     const {accountKey,profileId}=await this.identity();
     const accepted=[],rejected=[];
     await this.store.update(state=>{
@@ -46,6 +49,7 @@ export class LocalStoreTasks {
     });
     for(const item of accepted)this.launch(item,sender,false);
     return {tasks:accepted.map(({id,shopId,shopName,status,createdAt})=>({id,shopId,shopName,status,createdAt})),rejected};
+    } finally { finishPreparation?.(); }
   }
 
   async update(id,patch,sender){
@@ -63,10 +67,13 @@ export class LocalStoreTasks {
 
   launch(item,sender,recovering,stopRequested=false){
     if(this.executions.has(item.id))return this.executions.get(item.id);
+    const finishActivity=this.activity?.begin();
     const controller=new AbortController();this.controllers.set(item.id,controller);
     if(stopRequested)controller.abort();
-    const run=this.execute(item,sender,controller.signal,recovering).catch(()=>{}).finally(()=>{
+    let uncertain=true;
+    const run=this.execute(item,sender,controller.signal,recovering).then(value=>{uncertain=!!value;},()=>{}).finally(()=>{
       this.controllers.delete(item.id);this.executions.delete(item.id);
+      finishActivity?.(uncertain);
     });
     this.executions.set(item.id,run);return run;
   }
@@ -174,11 +181,13 @@ export class LocalStoreTasks {
       await this.update(item.id,{status,message:(outcome?.error||outcome?.stopReason?.message)?safeMessage(outcome?.error||outcome?.stopReason?.message):'',counts,
         finishedAt:new Date().toISOString()},sender);
       this.send(sender,'publisher:store-finished',{...outcome,taskId:item.id,shopId:item.shopId});
+      return status==='attention'||rows.some(row=>['uncertain','watching','submitting','upserting'].includes(row.status));
     }catch(error){
       const status=error?.requiresReview?'attention':signal.aborted||error?.code==='STOPPED'?'stopped':'error';
       const message=status==='stopped'?'已停止':safeMessage(error||new Error('任务失败'));
       await this.update(item.id,{status,message,finishedAt:new Date().toISOString()},sender);
       this.send(sender,'publisher:store-finished',{taskId:item.id,shopId:item.shopId,status,error:message,tasks:[]});
+      return status==='attention'||(status==='error'&&error?.beforeRequest!==true);
     }
   }
 }

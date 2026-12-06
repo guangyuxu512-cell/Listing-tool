@@ -23,7 +23,7 @@ async function needsDetailBrowser(url,options,response) {
 // Normal requests use the saved account. Specific detail failures fall back to
 // the same account's browser, which can read the current product context.
 export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
-  openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin}){
+  openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin,onSessionStatus}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
     const canVerify=typeof onVerification==='function';
     const vendor=canVerify?(await store.read()).vendor:null;
@@ -55,10 +55,16 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       const known=currentLogin?.();
       const use=known?.accountKey===auth.accountKey?known:null;
       const selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;
-      let response=await fetchDirect(url,selected);
       let vendorOrigin=false;
       try{vendorOrigin=new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com';}catch{}
-      if(vendorOrigin&&recoverLogin&&!closed&&!isCancelled?.()&&!options.signal?.aborted&&await loginExpired(response)){
+      const notice=status=>{try{Promise.resolve(onSessionStatus?.(status,use||auth)).catch(()=>{});}catch{}};
+      let response;
+      try{response=await fetchDirect(url,selected);}
+      catch(error){if(vendorOrigin&&!closed&&!isCancelled?.()&&!options.signal?.aborted)notice('unknown');throw error;}
+      const expired=vendorOrigin&&(recoverLogin||onSessionStatus)&&await loginExpired(response);
+      if(expired)notice('expired');
+      else if(vendorOrigin&&response.status===403)notice('unknown');
+      if(expired&&recoverLogin&&!closed&&!isCancelled?.()&&!options.signal?.aborted){
         const recovery=recoverLogin(use||auth);
         if(retryableRead(url,options)){
           const updated=await withSignal(recovery,options.signal);

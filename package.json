@@ -1,6 +1,6 @@
 {
   "name": "jushuitan-douyin-publisher",
-  "version": "0.3.43",
+  "version": "0.3.44",
   "private": true,
   "type": "module",
   "main": "dist/main.cjs",
