@@ -10,6 +10,7 @@ import {RETRY_DELAY_MS} from './verification-auto.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
 const profilePattern=/^[a-f0-9]{32}$/i;
+const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
 
 function stopped(){
@@ -470,20 +471,40 @@ export class LoginRecovery {
           const idleSubmitted=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&!view.submitting&&
             submitted&&!candidate&&!readSlot&&!waitingReason;
           if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
+          const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
             (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
-          const reopenDue=!loginReopened&&failedChallenge&&!candidate&&!readSlot&&
+          const reopenDue=!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
             this.now()>=nextCookieCheckAt;
           if(reopenDue){
             nextCookieCheckAt=this.now()+5000;
             const currentCookie=await this.loginCookie(cdp,auth);
             if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id)){
+              check();
+              const current=await this.store.read();
+              if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret)
+                throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
               loginReopened=true;submitted=false;challengeAttempted=false;challengePassed=false;challengeHidden=false;
               challengeKey='';challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReloaded=false;challengeReloadedAt=0;
               await this.remember(profileId,setting.secret,{loginReopened,submitted,challengeAttempted,challengePassed,
                 challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,
                 challengeReloaded,challengeReloadedAt});
-              this.setStatus('登录验证已失效，正在重新登录');
+              check();
+              const afterReserve=await this.store.read();
+              if(afterReserve.vendor?.profileId!==profileId||afterReserve.vendor.secret!==state.vendor.secret)
+                throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+              const activeSetting=await this.settings(profileId);
+              if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
+              const latestChallenge=await this.probeChallenge(cdp,{origin});
+              const latestCookie=await this.loginCookie(cdp,auth);
+              const expiredSameChallenge=failedChallenge&&latestChallenge.expired&&!!snapshot.key&&latestChallenge.key===snapshot.key;
+              if(!latestChallenge.observed||(latestChallenge.visible&&!expiredSameChallenge)||latestCookie.state!=='absent'||
+                !await this.otherChallengesClear(port,pages,page.id)){
+                submitted=true;await this.remember(profileId,setting.secret,{submitted:true});
+                this.setStatus('验证结果待确认，正在检查登录');
+                continue;
+              }
+              this.setStatus('正在恢复聚水潭登录');
               try{await cdp.send('Page.reload',{},8000);}catch{
                 this.setStatus('登录页面刷新失败，需要处理');
                 await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
@@ -492,10 +513,9 @@ export class LoginRecovery {
             }
             this.setStatus('验证结果待确认，正在检查登录');
           }
-          // A form and absent cookie are not proof that the previous submit
-          // failed. Release activity after bounded observation, retaining the
-          // marker so later checks cannot submit again without a clear result.
-          if(idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
+          // No further login submission follows the one persisted retry.
+          // Keep its marker so later checks can observe completion safely.
+          if(loginReopened&&idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
             const currentCookie=await this.loginCookie(cdp,auth);
             if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
               throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});
@@ -504,16 +524,34 @@ export class LoginRecovery {
             this.setStatus('聚水潭登录失败，请检查账号密码');
             if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
           }
-          if(view?.kind==='form'&&!submitted&&!challenge&&!waitingReason&&!readSlot){
+          if(view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
+            let canSubmit=true;
+            if(loginReopened){
+              // Recheck other pages and the account immediately before the
+              // single bounded retry. An unknown/new session is not absence.
+              const retryCookie=await this.loginCookie(cdp,auth);
+              if(retryCookie.state!=='absent'||!await this.otherChallengesClear(port,pages,page.id)){
+                this.setStatus('验证结果待确认，正在检查登录');
+                canSubmit=false;
+              }
+            }
+            if(canSubmit){
             // Mark before clicking. Restarting cannot submit the same form twice.
             await this.remember(profileId,setting.secret,{submitted:true});
             submitted=true;
+            check();
+            const current=await this.store.read();
+            if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret)
+              throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+            const activeSetting=await this.settings(profileId);
+            if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
             const result=await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')');
             if(result==='page_changed'){
               submitted=false;await this.remember(profileId,setting.secret,{submitted:false});
             }else if(result!=='submitted'){
               this.setStatus('聚水潭登录页需要处理');
               if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+            }
             }
           }
           let attemptedNow=false,retry=false,cookie=null;

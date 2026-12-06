@@ -36,7 +36,7 @@ function fixture(){
   service.connectPage=async()=>({evaluate:async expression=>{
     if(expression.includes('function loginPageState'))return {kind:'form'};
     if(expression.includes('function submitLoginForm')){submits++;return 'submitted';}
-    if(expression.includes('aliyunCaptcha-window-popup'))return false;
+    if(expression.includes('aliyunCaptcha-window-popup'))return {visible:false};
     throw new Error('unexpected expression');
   },send:async()=>{},close(){}});
   service.createPage=async()=>{opens++;return 'new-tab';};
@@ -133,7 +133,7 @@ test('过期观察绑定变化后不能启动登录',async()=>{
   assert.equal(ran,false);
 });
 
-test('登录提交后等待真实会话，不重新提交或新建标签',async()=>{
+test('登录长时间无会话时仅重试原登录页一次，确认真实会话后恢复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
   let clock=1000,reloads=0,submits=0,ready=false,waits=0;
@@ -143,13 +143,13 @@ test('登录提交后等待真实会话，不重新提交或新建标签',async(
   f.service.loginCookie=async()=>({state:'absent'});
   f.service.connectPage=async()=>({evaluate:async expr=>{
     if(expr.includes('function loginPageState'))return {kind:'form',submitting:false};
-    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    if(expr.includes('function submitLoginForm')){submits++;ready=true;return 'submitted';}
     throw new Error('unexpected expression');
   },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
   f.service.closeOwned=async()=>{};
-  f.service.wait=async()=>{if(++waits>50)throw new Error('模拟登录等待过久');clock+=10000;if(waits===4)ready=true;await tick();};
+  f.service.wait=async()=>{if(++waits>50)throw new Error('模拟登录等待过久');clock+=10000;await tick();};
   const value=await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key});
-  assert.equal(value.token,f.newToken);assert.equal(reloads,0);assert.equal(submits,0);
+  assert.equal(value.token,f.newToken);assert.equal(reloads,1);assert.equal(submits,1);
   assert.equal(f.counts().opens,0);
   assert.deepEqual((await f.store.read()).selected,{shopIds:['1','2'],freightByShop:{'1':'3'}});
 });
@@ -169,10 +169,95 @@ test('其他标签出现验证时不刷新或重复提交登录',async()=>{
   assert.equal(reloads,0);assert.equal(f.counts().submits,0);
 });
 
-test('登录结果未确认时释放活动占用并保留已提交记录',async()=>{
+test('准备重试时账号变化或重试标记无法持久保存，不操作登录页',async()=>{
+  for(const failure of ['binding','disk']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+    let clock=1000,reloads=0,checks=0;
+    f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+    f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+    f.service.wait=async()=>{clock+=10000;await tick();};
+    f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+    f.service.otherChallengesClear=async()=>{
+      if(failure==='binding'&&++checks===1)await f.store.update(s=>{s.vendor.secret='changed-binding';});
+      return true;
+    };
+    if(failure==='disk'){
+      const remember=f.service.remember.bind(f.service);
+      f.service.remember=async(id,secret,change)=>{
+        if(change.loginReopened)throw new Error('模拟存储不可用');
+        return remember(id,secret,change);
+      };
+    }
+    await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),
+      failure==='binding'?/账号设置已变化/:/模拟存储不可用/);
+    assert.equal(reloads,0);assert.equal(f.counts().submits,0);
+    assert.equal((await f.credentialsStore.read()).autoLogin[profile].submitted,true);
+  }
+});
+
+test('预留重试后崩溃及登录响应丢失，重启不会多次提交',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.wait=async()=>{clock+=10000;await tick();};
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  const remember=f.service.remember.bind(f.service);
+  f.service.remember=async(id,secret,change)=>{await remember(id,secret,change);if(change.loginReopened)throw new Error('模拟进程中断');};
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  await assert.rejects(f.service.recover(auth),/模拟进程中断/);
+  let setting=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(setting.loginReopened,true);assert.equal(setting.submitted,false);assert.equal(reloads,0);
+  const restored=()=>{
+    const service=new LoginRecovery({store:f.store,credentialsStore:f.credentialsStore,bitService:f.service.bitService,
+      now:()=>clock,wait:async()=>{clock+=10000;await tick();}});
+    service.pages=f.service.pages;service.readCandidate=async()=>null;service.loginCookie=async()=>({state:'absent'});
+    service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+    service.connectPage=async()=>({evaluate:async expr=>{
+      if(expr.includes('function loginPageState'))return {kind:'form'};
+      if(expr.includes('function submitLoginForm')){submits++;throw new Error('模拟响应丢失');}
+      throw new Error('unexpected');
+    },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+    return service;
+  };
+  await assert.rejects(restored().recover(auth),/模拟响应丢失/);
+  setting=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(setting.submitted,true);assert.equal(setting.loginReopened,true);assert.equal(submits,1);
+  await assert.rejects(restored().recover(auth),/登录未完成/);
+  assert.equal(submits,1);assert.equal(reloads,0);
+});
+
+test('预留重试后出现新验证，不刷新或再次提交登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,waits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:!!(await f.credentialsStore.read()).autoLogin[profile].loginReopened,key:'new'});
+  f.service.wait=async()=>{clock+=10000;if(++waits>15)f.service.close();await tick();};
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),error=>error.code==='STOPPED');
+  assert.equal(reloads,0);assert.equal(f.counts().submits,0);
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.loginReopened,true);assert.equal(saved.submitted,true);
+});
+
+test('提交前自动登录被停用时不填写或提交',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  const remember=f.service.remember.bind(f.service);
+  f.service.remember=async(id,secret,change)=>{
+    await remember(id,secret,change);
+    if(change.submitted===true)await f.credentialsStore.update(s=>{s.autoLogin[profile].enabled=false;});
+  };
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),error=>error.code==='STOPPED');
+  assert.equal(f.counts().submits,0);
+});
+
+test('一次登录重试后仍未确认时释放活动占用并保留已提交记录',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],
-    {submitted:true,owned:true,tabId:'tab',loginReopened:false}));
+    {submitted:true,owned:true,tabId:'tab',loginReopened:true}));
   let clock=1000,reloads=0,submits=0;const actions=[];
   f.service.activity={begin(){actions.push('begin');return ()=>actions.push('end');}};
   f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
@@ -185,7 +270,7 @@ test('登录结果未确认时释放活动占用并保留已提交记录',async(
   await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),/登录未完成/);
   assert.deepEqual(actions,['begin','end']);assert.equal(reloads,0);assert.equal(submits,0);
   const settings=(await f.credentialsStore.read()).autoLogin[profile];
-  assert.equal(settings.submitted,true);assert.equal(settings.loginReopened,false);
+  assert.equal(settings.submitted,true);assert.equal(settings.loginReopened,true);
 });
 
 test('登录页关闭后不会新开页面或再次提交，直到实际登录生效',async()=>{
