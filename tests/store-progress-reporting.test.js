@@ -180,7 +180,64 @@ test('进度持续写入失败时保留其他店结果，并在后续巡检恢�
   assert.equal((await read('11')).last.status,'completed');
   assert.equal((await read('12')).last.status,'working');
   fail=false;now+=12000;await reporter.tick();
-  assert.equal((await read('12')).last.status,'paused');
+  const recovered=await read('12');
+  assert.equal(recovered.last.status,'paused');assert.equal(reporter.active.size,0);
+  now+=12000;await reporter.tick();
+  assert.equal((await read('12')).sequence,recovered.sequence);
+  await reporter.close();
+});
+
+test('终态补写期间收到新的运行进度，不会误删新状态',async t=>{
+  const root=await temp(t),store=memoryStore();let fail=true,block=false,now=Date.now(),release,started;
+  const waiting=new Promise(resolve=>{release=resolve;});
+  const called=new Promise(resolve=>{started=resolve;});
+  const reporter=new StoreProgressReporting({store,directoryFor:key=>path.join(root,key),now:()=>now,waitBeforeRetry:async()=>{},
+    clientFactory:()=>({async storeProgress(){throw new Error('offline');}}),
+    writeAtomic:async(file,data,options)=>{
+      if(JSON.parse(data).last.status==='paused'){
+        if(fail)throw Object.assign(new Error('文件暂时被占用'),{code:'EPERM'});
+        if(block){block=false;started();await waiting;}
+      }
+      return writeFileAtomic(file,data,options);
+    }});
+  await reporter.progress(task,{shopId:'12',phase:'publish',completed:1,total:3});
+  await assert.rejects(reporter.task({taskId:task,targets:[{shopId:'12'}],outcome:{status:'stopped',tasks:[{shopId:'12',status:'uncertain'}]}}),{code:'EPERM'});
+  fail=false;block=true;now+=12000;
+  const ticking=reporter.tick();await called;
+  await reporter.progress(task,{shopId:'12',phase:'publish',completed:2,total:3});
+  release();await ticking;
+  assert.equal(reporter.active.size,1);
+  now+=12000;await reporter.tick();
+  const saved=await readOnlyFile(root);
+  assert.equal(saved.last.status,'working');assert.equal(saved.last.completedCount,2);
+  await reporter.close();
+});
+
+test('终态补写期间同店新终态写入失败，仍保留后续重试',async t=>{
+  const root=await temp(t),store=memoryStore();let phase='fail',now=Date.now(),release,started;
+  const waiting=new Promise(resolve=>{release=resolve;});
+  const called=new Promise(resolve=>{started=resolve;});
+  const reporter=new StoreProgressReporting({store,directoryFor:key=>path.join(root,key),now:()=>now,waitBeforeRetry:async()=>{},
+    clientFactory:()=>({async storeProgress(){throw new Error('offline');}}),
+    writeAtomic:async(file,data,options)=>{
+      if(JSON.parse(data).last.status==='paused'){
+        if(phase==='fail')throw Object.assign(new Error('文件暂时被占用'),{code:'EPERM'});
+        if(phase==='block'){phase='fail';started();await waiting;}
+      }
+      return writeFileAtomic(file,data,options);
+    }});
+  await reporter.progress(task,{shopId:'12',phase:'publish',completed:1,total:3});
+  await assert.rejects(reporter.task({taskId:task,targets:[{shopId:'12'}],outcome:{status:'stopped',tasks:[{shopId:'12',status:'uncertain'}]}}),{code:'EPERM'});
+  phase='block';now+=12000;const ticking=reporter.tick();await called;
+  const active=[...reporter.active.values()][0],revision=active.revision;
+  const next=reporter.local({id:task,shopId:'12',shopName:'更新后的名称',status:'attention'}).then(()=>null,error=>error);
+  for(let i=0;i<100&&active.revision===revision;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(active.revision>revision);
+  release();await ticking;
+  assert.equal((await next).code,'EPERM');assert.equal(reporter.active.size,1);
+  phase='ok';now+=12000;await reporter.tick();
+  const saved=await readOnlyFile(root);
+  assert.equal(saved.last.status,'paused');assert.equal(saved.last.shopName,'更新后的名称');assert.equal(reporter.active.size,0);
   await reporter.close();
 });
 
