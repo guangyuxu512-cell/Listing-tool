@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {createRequire,Module} from 'node:module';
 import {identity} from '../src/live-fetch.js';
 import {PublishingCoordinator} from '../src/coordinator.js';
@@ -24,14 +25,14 @@ jobModule._compile(jobOutput,jobModule.filename);const {createWorkspaceRemoteJob
 const profile='a'.repeat(32),worker='b'.repeat(32),token='lst_worker_'+'w'.repeat(43);
 const jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
 const owner=identity(jwt).key;
-function fixture(options={}){
+function fixture(options={},directoryFor=()=>path.join(os.tmpdir(),'listing-empty-'+randomUUID())){
   const store={data:{bit:{port:54345,key:''},cloud:{base:'https://old.example',secret:'enc:token'},
     vendor:{profileId:profile,profileName:'窗口',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'x'})},
     remote:{base:'https://remote.example/listing-api/v1',workerId:worker,profileId:profile,accountKey:owner,
       workerToken:'enc:'+token,enabled:true},selected:{shopIds:[],shopSettings:{},freightByShop:{}}},
     encrypt:v=>'enc:'+v,decrypt:v=>String(v||'').replace(/^enc:/,''),
     async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
-  const workspace=createWorkspace({store,notificationStore:store,directoryFor:()=>path.join(os.tmpdir(),'listing-empty-'+randomUUID()),
+  const workspace=createWorkspace({store,notificationStore:store,directoryFor,
     boundProfile:{id:profile,name:'窗口'},openProfile:async()=>{},openExternal:async()=>{},claimProfile:async()=>()=>{},
     publishCoordinator:new PublishingCoordinator(),templatePath:'unused',buildPayload:()=>{},carrierPending:()=>false,
     remoteAgentOptions:options});
@@ -51,6 +52,64 @@ test('连接商品库期间不能启动预检或并发切库',async()=>{
     assert.equal(f.store.data.cloud.base,'https://old.example');
     release();await connecting;assert.equal(f.store.data.cloud.base,'https://new.example');
   }finally{release();f.workspace.closeRemote();globalThis.fetch=oldFetch;}
+});
+
+test('旧商品库反馈在途时不能切换账号或商品库，完成后可切换',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-watchdog-feedback-'));
+  const folder=path.join(dir,'feedback-'+createHash('sha256').update('https://old.example').digest('hex').slice(0,16));
+  fs.mkdirSync(folder,{recursive:true});
+  fs.writeFileSync(path.join(folder,'listing-feedback-outbox.json'),JSON.stringify([
+    {productId:'manual:12345678',shopId:'101',stage:'check',observedAt:'2026-12-06T00:00:00Z'}]));
+  const f=fixture({},()=>dir),oldFetch=globalThis.fetch,sender={isDestroyed:()=>false,send:()=>{}};
+  let release,entered,delivered=0;
+  const pending=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+  globalThis.fetch=async url=>{
+    const target=String(url);
+    if(target.includes('/listing-readiness/reports')){entered();await pending;delivered++;
+      return new Response(JSON.stringify({saved:1,stale:[],unavailable:[]}),{status:200});}
+    if(target.includes('/queryUserAuthShops'))return new Response(JSON.stringify({success:true,data:[]}),{status:200});
+    if(target.includes('/api/v1/product-groups'))return new Response(JSON.stringify({groups:[]}),{status:200});
+    throw new Error('unexpected request');
+  };
+  try{
+    const shops=f.workspace.handlers.get('shops')({}, {sender});await started;
+    await assert.rejects(()=>f.workspace.handlers.get('cloud-connect')({base:'https://new.example',token:'test'}),/反馈同步中/);
+    release();await shops;
+    const deadline=Date.now()+3000;
+    while(!delivered&&Date.now()<deadline)await wait(10);
+    await wait(20);
+    await f.workspace.handlers.get('cloud-connect')({base:'https://new.example',token:'test'});
+    assert.equal(f.store.data.cloud.base,'https://new.example');assert.equal(delivered,1);
+  }finally{release();await f.workspace.closeRemote();globalThis.fetch=oldFetch;}
+});
+
+test('实际分组检查遇到双重落盘失败时保留反馈并阻止后续任务',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-watchdog-feedback-'));
+  const notDirectory=path.join(dir,'not-a-directory');fs.writeFileSync(notDirectory,'test');
+  const f=fixture({},()=>notDirectory),oldFetch=globalThis.fetch,events=[],calls=[];
+  const sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};
+  const group='12345678-1234-1234-1234-123456789012',product='manual:12345678',version='d'.repeat(64);
+  globalThis.fetch=async(url,options={})=>{
+    const target=String(url);calls.push({target,method:options.method||'GET'});
+    let data;
+    if(target.includes('/queryUserAuthShops'))data={success:true,data:[{shopType:'TouTiaoFXG',shopId:'101',shopName:'测试店'}]};
+    else if(target.includes('/api/v1/product-groups'))data={groups:[{groupId:group,name:'测试分组',count:1}]};
+    else if(target.includes('/listing-readiness/query'))data={reports:[]};
+    else if(target.includes('/api/v1/products?'))data={items:[{product_id:product,title:'测试商品'}],total:1};
+    else if(target.includes('/api/v1/products/')&&target.endsWith('/edit'))data={version,specGroups:[],skus:[]};
+    else if(target.includes('/api/v1/products/'))data={product:{product_id:product,group_id:group,title:'测试商品',source_platform:'douyin'},images:[]};
+    else if(target.includes('/getCategory'))data={success:true,data:[]};
+    else throw new Error('unexpected request');
+    return new Response(JSON.stringify(data),{status:200});
+  };
+  try{
+    await assert.rejects(()=>f.workspace.handlers.get('check-group')({targets:[{shopId:'101',groupId:group}]},{sender}),
+      error=>error.code==='FEEDBACK_UNSAVED');
+    assert.equal(f.workspace.hasUnstagedFeedback,true);assert.equal(f.workspace.busy,false);
+    assert.ok(events.some(x=>x.name==='publisher:feedback'&&/请勿关闭/.test(x.value.message)));
+    assert.equal(calls.some(x=>/upsertPlatformData|singleShelvesDouDian/.test(x.target)),false);
+    await assert.rejects(()=>f.workspace.handlers.get('preflight')({targets:[]},{sender}),error=>error.code==='FEEDBACK_UNSAVED');
+  }finally{await f.workspace.closeRemote();globalThis.fetch=oldFetch;}
 });
 
 test('远程预检以派单时的商品库为准',async()=>{

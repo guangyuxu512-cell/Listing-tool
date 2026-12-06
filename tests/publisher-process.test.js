@@ -41,6 +41,27 @@ test('进程退出且 IPC 已断开时，即使没有 close 事件也能收尾',
   assert.equal((await worker.run({})).tasks[0].status,'success');
 });
 
+test('店铺工作进程等反馈持久保存确认，保存失败返回明确错误',async()=>{
+  for(const failed of [false,true]){
+    const child=new EventEmitter();child.connected=true;child.pid=42;
+    let ack=null,release;const pending=new Promise(resolve=>{release=resolve});
+    child.send=message=>{
+      if(message.type==='start')queueMicrotask(()=>child.emit('message',{type:'check',id:17,jobKey:'x',row:{}}));
+      if(message.type==='response'&&message.id===17){
+        ack=message;
+        queueMicrotask(()=>{child.emit('message',{type:'result',job:{status:'finished',tasks:[]}});child.connected=false;child.emit('close',0);});
+      }
+    };
+    const worker=new PublisherProcess({script,directory:directory(),forkChild:()=>child,onCheck:async()=>{
+      await pending;if(failed)throw Object.assign(new Error('上架反馈无法保存'),{code:'FEEDBACK_UNSAVED'});
+    }});
+    const result=worker.run({});await new Promise(resolve=>setImmediate(resolve));assert.equal(ack,null);
+    release();await result;
+    if(failed){assert.equal(ack.error.code,'FEEDBACK_UNSAVED');assert.equal(ack.error.beforeRequest,true);}
+    else assert.equal(ack.value,true);
+  }
+});
+
 test('连续多次传送大型最终结果后正常关闭工作进程',async t=>{
   const dir=directory();t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   for(let index=0;index<12;index++){

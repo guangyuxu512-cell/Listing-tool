@@ -1,9 +1,9 @@
 import {makePlans,availableSelection} from './sampling.js';
 import {excludedProducts} from './pending.js';
 import {readListingPackage} from './listing-package.js';
+import {validListingShopId,validListingProductId} from './listing-identifiers.js';
 
-const groupPattern=/^[a-f0-9-]{36}$/i;
-const productPattern=/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i;
+const groupPattern=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const versionPattern=/^[a-f0-9]{64}$/;
 
 export function assertClosureSource(closure,cloud){
@@ -21,7 +21,7 @@ export function streamListingResults(plan){
 
 export function validateListingTargets(targets,{freight=false}={}){
   if(!Array.isArray(targets)||!targets.length||targets.length>100||targets.some(target=>
-    !/^\d+$/.test(String(target.shopId||''))||!groupPattern.test(String(target.groupId||''))||
+    !validListingShopId(target.shopId)||!groupPattern.test(String(target.groupId||''))||
     (freight&&!/^\d+$/.test(String(target.freightId??'')))))
     throw new Error(freight?'请为每家店选择商品库分组和运费模板':'请为每家店选择商品库分组');
   if(new Set(targets.map(target=>String(target.shopId))).size!==targets.length)throw new Error('店铺重复');
@@ -37,7 +37,7 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
     if(Object.hasOwn(candidates,groupId)){
       if(!Array.isArray(candidates[groupId])||!candidates[groupId].length)throw new Error('选择的候选商品为空');
       pool=[...new Set(candidates[groupId].map(String))];
-      if(pool.length!==candidates[groupId].length||pool.some(id=>!productPattern.test(id)))throw new Error('选择的商品 ID 无效');
+      if(pool.length!==candidates[groupId].length||pool.some(id=>!validListingProductId(id)))throw new Error('选择的商品 ID 无效');
     }else{
       pool=[];let offset=0,total=null;
       for(;;){
@@ -50,6 +50,7 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
       if(new Set(pool).size!==total)throw new Error('商品库分组内容发生变化，请重新检查');
     }
     if(!pool.length)throw new Error('商品库分组没有商品');
+    if(pool.some(id=>!validListingProductId(id)))throw new Error('商品库分组包含无法记录回执的商品 ID，请核查');
     pools.set(groupId,pool);return pool;
   }
   const rows=[];let sharedUncertain=false;
@@ -66,7 +67,7 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
     const excluded=excludedProducts(completed,relatedPending,shop.id,repeat);
     const selected=target.products;
     if(closure&&(!Array.isArray(selected)||!selected.length||selected.length>1000||selected.some(item=>
-      !productPattern.test(item?.productId||'')||!versionPattern.test(item?.productVersion||''))||
+      !validListingProductId(item?.productId)||!versionPattern.test(item?.productVersion||''))||
       new Set(selected.map(item=>item.productId)).size!==selected.length))throw new Error('闭环派单商品或版本无效');
     const groupProducts=closure?selected.map(item=>item.productId):await groupPool(groupId);
     if(remoteHistory){

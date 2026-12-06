@@ -10,6 +10,8 @@ import {RETRY_DELAY_MS} from './verification-auto.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
 const profilePattern=/^[a-f0-9]{32}$/i;
+const IDLE_LOGIN_RETRY_MS=60000;
+const IDLE_LOGIN_WAIT_MS=120000;
 
 function stopped(){
   return Object.assign(new Error('自动登录已停止'),{code:'STOPPED',beforeRequest:true});
@@ -104,15 +106,20 @@ export class LoginRecovery {
     }catch{}
   }
 
-  async recover(auth){
+  async recover(auth,expectedBinding=null){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
     if(!profilePattern.test(profileId)||!auth?.accountKey)throw Object.assign(new Error('聚水潭登录不可用'),{code:'AUTH'});
+    if(expectedBinding&&(expectedBinding.profileId!==profileId||expectedBinding.secret!==state.vendor.secret))
+      throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       return this.pending;
     }
     const setting=await this.settings(profileId);
+    const latest=await this.store.read();
+    if(latest.vendor?.profileId!==profileId||latest.vendor?.secret!==state.vendor.secret)
+      throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
@@ -235,6 +242,39 @@ export class LoginRecovery {
     return CdpConnection.connect(page.webSocketDebuggerUrl,port);
   }
 
+  // A different tab may contain a verification already in progress. Do not
+  // reload or resubmit while any relevant tab cannot be inspected safely.
+  async otherChallengesClear(port,pages,currentId){
+    for(const page of pages){
+      if(page.id===currentId)continue;
+      let origin;try{origin=new URL(page.url).origin;}catch{continue;}
+      if(!['https://account.scm121.com','https://gyl.scm121.com'].includes(origin))continue;
+      let cdp;
+      try{
+        cdp=await this.connectPage(port,page);
+        const snapshot=await this.probeChallenge(cdp,{origin});
+        if(!snapshot.observed||snapshot.visible)return false;
+      }catch{return false;}
+      finally{cdp?.close();}
+    }
+    return true;
+  }
+
+  async retryPageReady(port,page,cdp,auth,{expiredKey=''}={}){
+    try{
+      const first=await this.pages(port),current=first.find(item=>item.id===page.id);
+      const origin=new URL(page.url).origin;
+      if(!current||new URL(current.url).origin!==origin||
+        !['https://account.scm121.com','https://gyl.scm121.com'].includes(origin))return false;
+      const snapshot=await this.probeChallenge(cdp,{origin});
+      const expired=snapshot.expired&&!!expiredKey&&snapshot.key===expiredKey;
+      if(!snapshot.observed||(snapshot.visible&&!expired)||(await this.loginCookie(cdp,auth)).state!=='absent'||
+        !await this.otherChallengesClear(port,first,page.id))return false;
+      const signature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
+      return signature(first)===signature(await this.pages(port));
+    }catch{return false;}
+  }
+
   async createPage(port,profileId,secret){
     const info=await browserJson(port,'/json/version');
     const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
@@ -298,7 +338,7 @@ export class LoginRecovery {
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
-      emptyFormSince=0,
+      emptyFormSince=0,idleSubmittedSince=0,
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null;
     // A legacy in-progress login has already used one challenge, even if it
     // was saved before the round counter existed.
@@ -443,19 +483,40 @@ export class LoginRecovery {
           const idleFailedForm=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&challengeAttempted&&
             !challengePassed&&['blocked','not_attempted'].includes(challengeOutcome);
           if(idleFailedForm){if(!emptyFormSince)emptyFormSince=this.now();}else emptyFormSince=0;
-          const reopenDue=!loginReopened&&challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
-            (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000)&&!candidate&&!readSlot&&
+          const idleSubmitted=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&!view.submitting&&
+            submitted&&!candidate&&!readSlot&&!waitingReason;
+          if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
+          const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
+          const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
+            (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
+          const reopenDue=!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
             this.now()>=nextCookieCheckAt;
           if(reopenDue){
             nextCookieCheckAt=this.now()+5000;
             const currentCookie=await this.loginCookie(cdp,auth);
-            if(currentCookie.state==='absent'){
+            if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id)){
+              check();
+              const current=await this.store.read();
+              if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret)
+                throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
               loginReopened=true;submitted=false;challengeAttempted=false;challengePassed=false;challengeHidden=false;
               challengeKey='';challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReloaded=false;challengeReloadedAt=0;
               await this.remember(profileId,setting.secret,{loginReopened,submitted,challengeAttempted,challengePassed,
                 challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,
                 challengeReloaded,challengeReloadedAt});
-              this.setStatus('登录验证已失效，正在重新登录');
+              check();
+              const afterReserve=await this.store.read();
+              if(afterReserve.vendor?.profileId!==profileId||afterReserve.vendor.secret!==state.vendor.secret)
+                throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+              const activeSetting=await this.settings(profileId);
+              if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
+              if(!await this.retryPageReady(port,page,cdp,auth,
+                {expiredKey:failedChallenge&&snapshot.expired?snapshot.key:''})){
+                submitted=true;await this.remember(profileId,setting.secret,{submitted:true});
+                this.setStatus('验证结果待确认，正在检查登录');
+                continue;
+              }
+              this.setStatus('正在恢复聚水潭登录');
               try{await cdp.send('Page.reload',{},8000);}catch{
                 this.setStatus('登录页面刷新失败，需要处理');
                 await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
@@ -464,20 +525,53 @@ export class LoginRecovery {
             }
             this.setStatus('验证结果待确认，正在检查登录');
           }
+          // No further login submission follows the one persisted retry.
+          // Keep its marker so later checks can observe completion safely.
+          if(loginReopened&&idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
+            const currentCookie=await this.loginCookie(cdp,auth);
+            if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
+              throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});
+          }
           if(view?.kind==='rejected'){
             this.setStatus('聚水潭登录失败，请检查账号密码');
             if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
           }
-          if(view?.kind==='form'&&!submitted&&!challenge&&!waitingReason&&!readSlot){
+          if(view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
+            let canSubmit=true;
+            if(loginReopened){
+              // Recheck other pages and the account immediately before the
+              // single bounded retry. An unknown/new session is not absence.
+              if(!await this.retryPageReady(port,page,cdp,auth)){
+                this.setStatus('验证结果待确认，正在检查登录');
+                canSubmit=false;
+              }
+            }
+            if(canSubmit){
             // Mark before clicking. Restarting cannot submit the same form twice.
             await this.remember(profileId,setting.secret,{submitted:true});
             submitted=true;
-            const result=await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')');
+            check();
+            const current=await this.store.read();
+            if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret)
+              throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+            const activeSetting=await this.settings(profileId);
+            if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
+            // The page list is read again after reserving submission; if a
+            // new page or verification appeared, consume the retry safely.
+            let ready=!loginReopened||await this.retryPageReady(port,page,cdp,auth);
+            if(ready&&loginReopened){
+              const finalState=await this.store.read(),finalSetting=await this.settings(profileId);
+              if(finalState.vendor?.profileId!==profileId||finalState.vendor.secret!==state.vendor.secret||
+                !finalSetting?.enabled||finalSetting.secret!==setting.secret||finalSetting.accountKey!==auth.accountKey)throw stopped();
+              ready=await this.retryPageReady(port,page,cdp,auth);
+            }
+            const result=ready?await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')'):'verification_active';
             if(result==='page_changed'){
               submitted=false;await this.remember(profileId,setting.secret,{submitted:false});
             }else if(result!=='submitted'){
               this.setStatus('聚水潭登录页需要处理');
               if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+            }
             }
           }
           let attemptedNow=false,retry=false,cookie=null;

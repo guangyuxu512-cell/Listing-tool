@@ -16,6 +16,7 @@ import {AutoEnrollment} from './auto-enrollment.js';
 import PQueue from 'p-queue';
 import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.js';
 import {WatchdogWindows} from './watchdog-windows.js';
+import {writeDiagnosticMarker} from './watchdog-diagnostic.js';
 import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
 import designTokens from '../ui/theme-tokens.cjs';
 
@@ -24,7 +25,9 @@ app.setName('jushuitan-douyin-publisher');
 // existing userData path and never inherit test accounts or settings.
 if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
   app.setPath('userData',path.resolve(process.env.JST_TEST_USER_DATA));
-if(!app.requestSingleInstanceLock())app.exit(0);
+const singleInstance=app.requestSingleInstanceLock();
+if(!singleInstance)app.exit(0);
+const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
 
 const workspaces=new Map(),profileClaims=new Set();
 let publishCoordinator,watchdogActivity,watchdogWindows;
@@ -160,7 +163,11 @@ function createWindow(){
       }});
       if(!closed)return;
       confirmed=true;win.close();
-    }).catch(error=>console.error(safeMessage(error))).finally(()=>{closing=false;});
+    }).catch(async error=>{
+      if(error?.code==='FEEDBACK_UNSAVED')await dialog.showMessageBox(win,{type:'warning',buttons:['知道了'],
+        message:'上架反馈尚未保存，请恢复存储后再关闭软件。'});
+      else console.error(safeMessage(error));
+    }).finally(()=>{closing=false;});
   });
   win.on('closed',()=>{
     for(const item of tabs.items.values()){
@@ -172,9 +179,29 @@ function createWindow(){
   createWorkspaceView(rootStore);
 }
 
-app.on('second-instance',()=>{if(rootWindow)showWindow();else if(rootStore)createWindow();});
+app.on('second-instance',()=>{
+  if(process.env.JST_PUBLISHER_TEST==='1')return;
+  if(rootWindow)showWindow();else if(rootStore)createWindow();
+});
 app.whenReady().then(async()=>{
+  if(!singleInstance)return;
   Menu.setApplicationMenu(null);
+  if(diagnosticOnly){
+    // This branch deliberately does not instantiate the normal application.
+    // No task recovery, remote claim, login or platform request can run here.
+    writeDiagnosticMarker({directory:app.getPath('userData'),appRoot:app.getAppPath(),
+      executablePath:process.execPath,appVersion:app.getVersion(),processId:process.pid,
+      processStartedAt:Date.now()/1000-process.uptime()});
+    const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8">'+
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'+
+      '<title>聚水潭抖音上架</title><body style="font-family:Microsoft YaHei,sans-serif;margin:48px;color:#24324b">'+
+      '<h2>上架结果待核查</h2><p>当前处于诊断模式，暂不执行上架任务。</p></body></html>';
+    rootWindow=new BrowserWindow({show:process.env.JST_PUBLISHER_TEST!=='1',width:560,height:280,
+      backgroundColor:'#ffffff',webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
+    rootWindow.on('closed',()=>{rootWindow=null;});
+    await rootWindow.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent(html));
+    return;
+  }
   dataRoot=app.getPath('userData');rootStore=new StateStore(dataRoot,safeStorage);
   const old=await rootStore.read();
   try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}

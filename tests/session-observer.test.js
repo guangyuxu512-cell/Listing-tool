@@ -31,6 +31,29 @@ test('platform authentication and verification failures are distinguished from n
   }
 });
 
+test('only a confirmed expired session requests recovery for the same window and binding',async()=>{
+  const calls=[];
+  for(const code of ['1006','401','403','10209998','VENDOR_NETWORK']){
+    const f=fixture(async()=>{throw Object.assign(new Error('probe'),{code});});
+    f.monitor.vendorAuth=async()=>({accountKey:'account-a'});
+    f.monitor.onExpired=(auth,binding)=>calls.push({auth,binding});
+    await f.monitor.check();
+  }
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(item=>item.auth.accountKey==='account-a'&&item.binding.profileId===a&&
+    item.binding.secret==='encrypted-test-a'));
+});
+
+test('an expired response from a prior binding does not start login for the new account',async()=>{
+  let reject,called=0;
+  const f=fixture(()=>new Promise((_,fail)=>{reject=fail;}));
+  f.monitor.onExpired=()=>called++;
+  const checking=f.monitor.check();await new Promise(resolve=>setImmediate(resolve));
+  f.set({vendor:{profileId:b,profileName:'15 号',secret:'encrypted-test-b'}});
+  reject(Object.assign(new Error('expired'),{code:'1006'}));await checking;
+  assert.equal(called,0);assert.equal(f.rows.get(b).status,'unknown');
+});
+
 test('an observation from an old login never overwrites a changed account or a newer event', async () => {
   let done; const f=fixture(()=>new Promise(resolve=>{done=resolve;}));
   const pending=f.monitor.check(); await new Promise(resolve=>setImmediate(resolve));
