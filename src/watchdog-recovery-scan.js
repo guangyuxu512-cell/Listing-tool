@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
+import {unattributedLegacyRisk} from './legacy-identity.js';
 
 const profile = /^[a-f0-9]{32}$/;
 const account = /^[a-f0-9]{64}$/;
@@ -165,7 +166,8 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
     const legacy=read(io,path.join(root,'publisher-job.json'));
     if (legacy) {
       if (!Array.isArray(legacy.tasks) || (legacy.pendingTasks!==undefined && !Array.isArray(legacy.pendingTasks))) return true;
-      const owner=legacy.accountKey||legacyOwner;
+      if(unattributedLegacyRisk(legacy))return true;
+      const owner=legacy.accountKey||'';
       const view=completedMigration(legacy,accountJobs.get(owner),owner)?{...legacy,status:'finished'}:legacy;
       if (unresolvedJob(view)) return true;
     }

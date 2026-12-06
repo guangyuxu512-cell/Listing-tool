@@ -142,6 +142,21 @@ test('an unreadable live record is never treated as idle', () => {
   assert.equal(hasUnresolvedWork(path.resolve('synthetic-profile'),io),true);
 });
 
+test('当前账号不能证明旧记录的归属，也不能据此解除待确认保护',()=>{
+  const root=path.resolve('synthetic-legacy-owner'),owner='a'.repeat(64),files=new Map(),dirs=new Map();
+  const dir=name=>({name,isDirectory:()=>true});
+  const at=(...items)=>path.join(root,...items);
+  const missing=()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});};
+  const io={readFileSync:file=>files.has(file)?JSON.stringify(files.get(file)):missing(),
+    readdirSync:folder=>dirs.has(folder)?dirs.get(folder):missing()};
+  files.set(at('publisher-state.json'),{version:1,vendor:{}});
+  dirs.set(at('account-jobs'),[dir(owner)]);
+  const legacy={id:'same-job',status:'finished',tasks:[{shopId:'1',productId:'manual:12345678',status:'success'}]};
+  files.set(at('publisher-job.json'),legacy);
+  files.set(at('account-jobs',owner,'publisher-job.json'),{...legacy,accountKey:owner});
+  assert.equal(hasUnresolvedWork(root,io,{legacyOwner:owner}),true);
+});
+
 test('current child worker evidence cannot be hidden by a finished parent',()=>{
   const root=path.resolve('synthetic-workers'),account='a'.repeat(64),jobId='12345678-1234-1234-1234-123456789abc';
   const files=new Map(),dirs=new Map(),at=(...parts)=>path.join(root,...parts);

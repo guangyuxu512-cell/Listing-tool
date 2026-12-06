@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {unattributedLegacyRisk} from './legacy-identity.js';
 
 export const JOB_FILENAME = 'publisher-job.json';
 const PENDING_STATES=new Set(['upserting','submitting','watching','uncertain']);
@@ -59,6 +60,13 @@ export function accountJournal(root, accountKey, legacyOwner = '') {
   const directory = path.join(accounts, accountKey);
   const destination = path.join(directory, JOB_FILENAME);
   const source = path.join(root, JOB_FILENAME);
+  let legacy=null;
+  if(fs.existsSync(source)){
+    try { legacy = JSON.parse(fs.readFileSync(source, 'utf8')); }
+    catch { throw new Error('旧版上架记录无法读取'); }
+    if (!Array.isArray(legacy?.tasks)) throw new Error('旧版上架记录格式无效');
+    if(unattributedLegacyRisk(legacy))throw Object.assign(new Error('旧上架记录的账号归属无法确认，请核查后再继续'),{requiresReview:true});
+  }
   // Never migrate journals or stage feedback through an account directory
   // that was replaced by a link to another location.
   fs.mkdirSync(accounts, {recursive:true});
@@ -67,17 +75,16 @@ export function accountJournal(root, accountKey, legacyOwner = '') {
   fs.mkdirSync(directory, {recursive:true});
   const account=fs.lstatSync(directory);
   if(!account.isDirectory()||account.isSymbolicLink())throw new Error('上架账号记录目录异常，请核查');
-  if (fs.existsSync(destination) || !fs.existsSync(source)) return directory;
+  if (fs.existsSync(destination) || !legacy) return directory;
 
-  let legacy;
-  try { legacy = JSON.parse(fs.readFileSync(source, 'utf8')); }
-  catch { throw new Error('旧版上架记录无法读取'); }
-  if (!Array.isArray(legacy?.tasks)) throw new Error('旧版上架记录格式无效');
-  const owner = legacy.accountKey || legacyOwner;
+  const owner = legacy.accountKey || '';
   const pendingTasks = (Array.isArray(legacy.pendingTasks) ? legacy.pendingTasks : [])
     .filter(task => (task.accountKey || owner) === accountKey);
-  if (owner === accountKey || pendingTasks.length) {
-    const job = {...legacy, accountKey, tasks:owner === accountKey ? legacy.tasks : [], pendingTasks};
+  const tasks=owner===accountKey?legacy.tasks:!owner?legacy.tasks.filter(task=>task.accountKey===accountKey):[];
+  const completedTasks=owner===accountKey?(legacy.completedTasks||[]):!owner?
+    (legacy.completedTasks||[]).filter(task=>task.accountKey===accountKey):[];
+  if (owner === accountKey || pendingTasks.length || tasks.length || completedTasks.length) {
+    const job = {...legacy, accountKey, tasks, pendingTasks, ...(legacy.completedTasks?{completedTasks}:{})};
     fs.writeFileSync(destination, JSON.stringify(job, null, 2), {encoding:'utf8', mode:0o600, flag:'wx'});
   }
   return directory;
@@ -130,7 +137,8 @@ export function carrierPendingElsewhere(root, accountKey, carrierKey, legacyOwne
   const source = path.join(root, JOB_FILENAME);
   if (!fs.existsSync(source)) return false;
   const legacy = read(source);
-  const owner = legacy.accountKey || legacyOwner;
+  if(unattributedLegacyRisk(legacy))throw new Error('旧上架记录的账号归属无法确认，请核查后再继续');
+  const owner = legacy.accountKey || '';
   const holds = (task, key) => key !== accountKey && !migrated.has(key) && matches(task);
   return (legacy.tasks || []).some(task => holds(task, owner)) ||
     (legacy.pendingTasks || []).some(task => holds(task, task.accountKey || owner));

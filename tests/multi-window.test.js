@@ -92,6 +92,35 @@ test('迁移旧记录时按账号复制，另一个账号的待确认货源会�
   assert.equal(carrierPendingElsewhere(dir,owner,key),false);
 });
 
+test('无账号归属的旧成功或待确认记录不会被填成当前账号',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-legacy-owner-'));
+  const account='a'.repeat(64),source=path.join(dir,JOB_FILENAME),
+    destination=path.join(dir,'account-jobs',account,JOB_FILENAME);
+  fs.mkdirSync(path.dirname(destination),{recursive:true});
+  const legacy={id:'same-job',status:'finished',tasks:[{shopId:'1',productId:'12345678',status:'success'}]};
+  const copied={...legacy,accountKey:account};
+  fs.writeFileSync(source,JSON.stringify(legacy));fs.writeFileSync(destination,JSON.stringify(copied));
+  const before=fs.readFileSync(destination,'utf8');
+  assert.throws(()=>accountJournal(dir,account,account),/账号归属无法确认/);
+  assert.equal(fs.readFileSync(source,'utf8'),JSON.stringify(legacy));
+  assert.equal(fs.readFileSync(destination,'utf8'),before,'已存在的推断副本也不能当作可信账号记录');
+  legacy.tasks[0].status='uncertain';fs.writeFileSync(source,JSON.stringify(legacy));
+  assert.throws(()=>accountJournal(dir,account,account),/账号归属无法确认/);
+});
+
+test('无父账号的旧记录只有逐行明确账号时才能按行迁移',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-legacy-per-row-'));
+  const a='a'.repeat(64),b='b'.repeat(64);
+  const legacy={status:'finished',tasks:[{accountKey:a,shopId:'1',productId:'12345678',status:'success'},
+    {accountKey:b,shopId:'2',productId:'87654321',status:'success'}]};
+  fs.writeFileSync(path.join(dir,JOB_FILENAME),JSON.stringify(legacy));
+  const one=JSON.parse(fs.readFileSync(path.join(accountJournal(dir,a),JOB_FILENAME),'utf8'));
+  const two=JSON.parse(fs.readFileSync(path.join(accountJournal(dir,b),JOB_FILENAME),'utf8'));
+  assert.deepEqual(one.tasks.map(row=>row.productId),['12345678']);
+  assert.deepEqual(two.tasks.map(row=>row.productId),['87654321']);
+  assert.equal(fs.readFileSync(path.join(dir,JOB_FILENAME),'utf8'),JSON.stringify(legacy));
+});
+
 test('只导入明确属于当前账号的已备份重试记录',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'jst-backup-test-'));
   const owner='a'.repeat(64),other='b'.repeat(64);
