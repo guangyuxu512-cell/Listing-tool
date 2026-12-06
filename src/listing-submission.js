@@ -33,10 +33,12 @@ export async function submitListing({api,directory,target,record,carrier,lease,s
   payload.product.id=safeId(refreshed.id,'商品资料 ID');payload.upsertDouYinData.id=payload.product.id;
   record.receiptSku=receiptSku;
   record.receiptSubmittedAt=new Date(now()).toISOString();
-  record.status='submitting';save();
+  record.status='submitting';
+  try{save();}catch(error){throw uncertainResult('商品资料已更新，但上架记录保存失败，请检查聚水潭',error);}
   const response=await api.submit(payload),rawProgressId=response?.progressId;
   const progressId=typeof rawProgressId==='number'&&!Number.isSafeInteger(rawProgressId)?'':text(rawProgressId);
   if(!progressId)throw uncertainResult('上架请求已提交，但未返回进度编号，请检查店铺');
-  record.status='watching';record.progressId=progressId;save();
+  record.status='watching';record.progressId=progressId;
+  try{save();}catch(error){throw uncertainResult('上架已提交，但进度记录保存失败，请检查店铺',error);}
   return waitForListingResult({api,progressId,shopId:target.shop.id,now,sleep,onProgress});
 }

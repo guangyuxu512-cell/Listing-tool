@@ -3,6 +3,7 @@ import path from 'node:path';
 import writeFileAtomic from 'write-file-atomic';
 import {RemoteClient,normalizeRemoteBase,DEFAULT_REMOTE_BASE} from './remote-client.js';
 import {identity} from './live-fetch.js';
+import {writeRetryDelay} from './write-retry.js';
 
 const taskId=/^[a-f0-9]{32}$/;
 const accountId=/^[a-f0-9]{64}$/;
@@ -12,7 +13,6 @@ const terminal=new Set(['completed','failed','paused']);
 const safeName=value=>typeof value==='string'&&value.length<=200&&!/[\u0000-\u001f\u007f]/.test(value)?value:'';
 const count=value=>Number.isInteger(value)&&value>=0&&value<=100000?value:null;
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const transientWriteErrors=new Set(['EPERM','EBUSY','EACCES']);
 
 // Each window keeps one latest, durable snapshot per store task. Retries send
 // the frozen snapshot, while a newer sequence can safely replace an older one.
@@ -47,8 +47,9 @@ export class StoreProgressReporting {
     for(let attempt=0;;attempt++){
       try{return await this.writeAtomic(file,data,{mode:0o600});}
       catch(error){
-        if(!transientWriteErrors.has(error?.code)||attempt>=3)throw error;
-        await this.waitBeforeRetry(20*(attempt+1));
+        const delay=writeRetryDelay(error,attempt);
+        if(delay===null)throw error;
+        await this.waitBeforeRetry(delay);
       }
     }
   }

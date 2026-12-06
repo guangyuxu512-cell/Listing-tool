@@ -60,6 +60,60 @@ function fixture({uncertain=false,wrongShop=false,wrongSale=false,wrongVideo=fal
   return {runner,prepared,progress,stats:()=>({writes,submits,updated}),sentModes,directory};
 }
 
+test('资料已更新或商品已提交后写盘失败，任务保留待确认并占住原资料',async()=>{
+  for(const phase of ['submitting','watching','progress']){
+    const f=fixture(),holds=[];let failed=false;
+    f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+    f.runner.acquireCarrier=async()=>async({hold})=>holds.push(hold);
+    if(phase==='progress')f.runner.api.progress=async()=>({progressInfo:[{isEnd:false,picMsg:'处理中'}]});
+    const save=f.runner.save.bind(f.runner);
+    f.runner.save=()=>{
+      const row=f.runner.job?.tasks?.[0];
+      if(!failed&&(phase==='progress'?row?.status==='watching'&&row.progressMessage:row?.status===phase)){
+        failed=true;throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});
+      }
+      return save();
+    };
+    const job=await f.runner.run(f.prepared);
+    assert.equal(failed,true,phase);assert.equal(job.tasks[0].status,'uncertain',phase);
+    assert.equal(f.stats().writes,1,phase);assert.equal(f.stats().submits,phase==='submitting'?0:1,phase);
+    assert.deepEqual(holds,[true],phase);
+    if(phase!=='submitting')assert.equal(job.tasks[0].progressId,'p1',phase);
+  }
+});
+
+test('最终结果落盘失败不重提商品，旧进度仍可恢复且资料未释放',async()=>{
+  const f=fixture(),holds=[];let failed=false;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.acquireCarrier=async()=>async({hold})=>holds.push(hold);
+  const save=f.runner.save.bind(f.runner);
+  f.runner.save=()=>{
+    if(!failed&&f.runner.job?.tasks?.[0]?.status==='success'){
+      failed=true;throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});
+    }
+    return save();
+  };
+  await assert.rejects(f.runner.run(f.prepared),/模拟写盘失败/);
+  const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8'));
+  assert.equal(saved.tasks[0].status,'watching');assert.equal(saved.tasks[0].progressId,'p1');
+  assert.equal(f.stats().submits,1);assert.deepEqual(holds,[]);
+});
+
+test('释放资料后记录保存失败，已经保存的明确成功结果仍可核对',async()=>{
+  const f=fixture(),holds=[];let released=false,failed=false;
+  f.prepared.plan=f.prepared.plan.slice(0,1);f.prepared.results=f.prepared.results.slice(0,1);
+  f.runner.acquireCarrier=async()=>async({hold})=>{holds.push(hold);released=true;};
+  const save=f.runner.save.bind(f.runner);
+  f.runner.save=()=>{
+    if(released&&!failed){failed=true;throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});}
+    return save();
+  };
+  await assert.rejects(f.runner.run(f.prepared),/模拟写盘失败/);
+  const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'publisher-job.json'),'utf8'));
+  assert.equal(saved.tasks[0].status,'success');assert.equal(saved.tasks[0].result.productId,'posted');
+  assert.equal(f.stats().submits,1);assert.deepEqual(holds,[false]);
+});
+
 test('重新检查的反馈无法保存时停止，未提交商品不得自动重试',async()=>{
   const f=fixture();
   f.prepared.results[0].reports[0].version='old-version';

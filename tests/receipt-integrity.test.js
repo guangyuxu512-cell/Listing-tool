@@ -54,6 +54,21 @@ test('matching receipt preserves the originally staged timestamp across replay',
   assert.equal(fs.readFileSync(f.out,'utf8'),original);
 });
 
+test('回执暂存后记录持续写盘失败时，保留旧任务和已暂存的回执',()=>{
+  const f=fixture(),pending=structuredClone(f.job);
+  pending.status='running';pending.tasks[0].status='watching';delete pending.tasks[0].result;
+  writeJournal(f.file,pending);
+  const original=fs.readFileSync(f.file,'utf8');let attempts=0;
+  assert.throws(()=>writeJournal(f.file,f.job,{sleep:()=>{},write:()=>{
+    attempts++;throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});
+  }}),{code:'EPERM'});
+  assert.equal(attempts,4);assert.equal(fs.readFileSync(f.file,'utf8'),original);
+  const saved=JSON.parse(original),receipt=JSON.parse(fs.readFileSync(f.out,'utf8'));
+  assert.equal(saved.tasks[0].status,'watching');assert.ok(saved.tasks[0].receiptSku);
+  assert.equal(unresolvedJob(saved),true);assert.equal(receipt.data.status,'vendor_success');
+  assert.equal(receipt.data.skuInputs[0].librarySkuId,'sku-1');
+});
+
 test('an unrepresentable terminal receipt keeps the full task and blocks idle',()=>{
   for(const alter of [job=>{job.tasks[0].shopId='0123';},job=>{job.tasks[0].productId='manual:'+'1'.repeat(129);},
     job=>{delete job.tasks[0].progressId;}]){
