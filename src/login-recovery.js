@@ -23,6 +23,7 @@ const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
 const REJECTED_LOGIN_MESSAGES={password:'聚水潭账号或密码错误，请更新已保存的账号密码',
   account:'聚水潭账号不存在，请检查已保存的账号',locked:'聚水潭账号已锁定，请检查账号状态'};
+const pageSignature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
 
 function stopped(){
   return Object.assign(new Error('自动登录已停止'),{code:'STOPPED',beforeRequest:true});
@@ -48,6 +49,7 @@ export class LoginRecovery {
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
+    this.rejectedProbe=null;
   }
 
   setStatus(status){
@@ -85,7 +87,7 @@ export class LoginRecovery {
       shared.autoLogin ||= {};
       shared.autoLogin[profileId]={secret,accountKey,enabled:true};
     });
-    this.failedSecret='';this.controller?.abort();this.setStatus('已启用');
+    this.failedSecret='';this.rejectedProbe=null;this.controller?.abort();this.setStatus('已启用');
   }
 
   start(){
@@ -112,7 +114,7 @@ export class LoginRecovery {
       if(!setting?.enabled||!setting.secret||!state.vendor?.secret||this.pending)return;
       const saved=JSON.parse(this.store.decrypt(state.vendor.secret));
       const account=identity(saved.token);
-      if(Number.isFinite(account.expires)&&account.expires<=Date.now()/1000)
+      if(REJECTED_LOGIN_MESSAGES[setting.loginRejected]||Number.isFinite(account.expires)&&account.expires<=Date.now()/1000)
         void this.recover({...saved,accountKey:account.key,companyKey:account.companyKey}).catch(()=>{});
     }catch{}
   }
@@ -138,10 +140,7 @@ export class LoginRecovery {
     }
     if(!setting?.enabled||!setting.secret)throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
     if(setting.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请重新设置自动登录'),{code:'AUTH'});
-    if(REJECTED_LOGIN_MESSAGES[setting.loginRejected]){
-      const message=REJECTED_LOGIN_MESSAGES[setting.loginRejected];this.setStatus(message);
-      throw Object.assign(new Error(message),{code:'AUTH'});
-    }
+    if(REJECTED_LOGIN_MESSAGES[setting.loginRejected])return this.recoverRejected({state,auth,profileId,setting});
     if(setting.secret===this.failedSecret&&Date.now()<this.failedUntil)
       throw Object.assign(new Error(this.status||'自动登录需要处理'),{code:'AUTH'});
     if(this.closed)throw stopped();
@@ -173,12 +172,79 @@ export class LoginRecovery {
     }
   }
 
-  async remember(profileId,secret,change){
+  async remember(profileId,secret,change,accountKey=''){
     await this.credentialsStore.update(shared=>{
       const setting=shared.autoLogin?.[profileId];
-      if(!setting||setting.secret!==secret||!setting.enabled)throw stopped();
+      if(!setting||setting.secret!==secret||!setting.enabled||(accountKey&&setting.accountKey!==accountKey))throw stopped();
       Object.assign(setting,change);
     });
+  }
+
+  // A rejected password forbids another submission, but the same window may
+  // acquire a valid session later. Probe it at a bounded rate without opening
+  // pages or sending login requests; only an authenticated shop read can clear it.
+  async recoverRejected({state,auth,profileId,setting}){
+    const message=REJECTED_LOGIN_MESSAGES[setting.loginRejected];
+    if(this.closed)throw stopped();
+    if(this.rejectedProbe?.secret===setting.secret&&this.now()<this.rejectedProbe.nextAt){
+      this.setStatus(message);throw Object.assign(new Error(message),{code:'AUTH'});
+    }
+    this.rejectedProbe={secret:setting.secret,nextAt:this.now()+30000};
+    const controller=new AbortController();this.controller=controller;
+    this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
+    let work;
+    try{
+      work=(async()=>{
+        let port,candidate,timer;
+        try{
+          const bit=await this.bitService();port=(await bit.ports())[profileId];
+          if(port)candidate=await Promise.race([this.readCandidate(port,auth),
+            new Promise(resolve=>{timer=setTimeout(()=>resolve(null),25000);})]);
+        }catch(error){
+          if(error?.code==='AUTH'&&/账号已变化/.test(error.message))throw error;
+        }finally{clearTimeout(timer);}
+        if(controller.signal.aborted||this.closed)throw stopped();
+        if(!candidate?.token||candidate.waitReason){
+          this.setStatus(message);throw Object.assign(new Error(message),{code:'AUTH'});
+        }
+        if(candidate.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
+        if(!await this.windowChallengesClear(port)){
+          this.setStatus(message);throw Object.assign(new Error(message),{code:'AUTH'});
+        }
+        const latest=await this.store.read(),active=await this.settings(profileId);
+        if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+          !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||
+          controller.signal.aborted||this.closed)throw stopped();
+        return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false});
+      })();
+      this.pending=work;
+      return await work;
+    }finally{
+      if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
+      if(this.controller===controller)this.controller=null;
+    }
+  }
+
+  async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true}){
+    if(candidate.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
+    const encrypted=this.store.encrypt(JSON.stringify(candidate));
+    await this.store.update(next=>{
+      if(next.vendor.profileId!==profileId||next.vendor.secret!==state.vendor.secret)
+        throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+      next.vendor.secret=encrypted;
+    });
+    if(!closeLoginPage){
+      // A read-only recovery must not close or refresh a page. If the local
+      // marker cannot be saved, keep the error visible for a later retry.
+      await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+    }else try{
+      const latest=await this.settings(profileId);
+      await this.closeOwned(port,profileId,setting.secret,latest);
+      if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+    }catch{}
+    this.current=candidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
+    this.setStatus('登录已恢复');
+    return candidate;
   }
 
   // A login page can remain open after the platform has issued a new cookie.
@@ -280,6 +346,14 @@ export class LoginRecovery {
     return true;
   }
 
+  async windowChallengesClear(port){
+    try{
+      const first=await this.pages(port);
+      const relevant=first.some(page=>{try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}catch{return false;}});
+      return relevant&&await this.otherChallengesClear(port,first,'')&&pageSignature(first)===pageSignature(await this.pages(port));
+    }catch{return false;}
+  }
+
   async retryPageReady(port,page,cdp,auth,{expiredKey=''}={}){
     try{
       const first=await this.pages(port),current=first.find(item=>item.id===page.id);
@@ -290,8 +364,7 @@ export class LoginRecovery {
       const expired=snapshot.expired&&!!expiredKey&&snapshot.key===expiredKey;
       if(!snapshot.observed||(snapshot.visible&&!expired)||(await this.loginCookie(cdp,auth)).state!=='absent'||
         !await this.otherChallengesClear(port,first,page.id))return false;
-      const signature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
-      return signature(first)===signature(await this.pages(port));
+      return pageSignature(first)===pageSignature(await this.pages(port));
     }catch{return false;}
   }
 
@@ -386,22 +459,7 @@ export class LoginRecovery {
       challengeAt=this.now();
       await this.remember(profileId,setting.secret,{challengeAttempts,challengeAt,challengeOutcome});
     }
-    const finish=async candidate=>{
-      const encrypted=this.store.encrypt(JSON.stringify(candidate));
-      await this.store.update(next=>{
-        if(next.vendor.profileId!==profileId||next.vendor.secret!==state.vendor.secret)
-          throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
-        next.vendor.secret=encrypted;
-      });
-      this.current=candidate;this.failedSecret='';this.lastNotice='';
-      try{
-        const latest=await this.settings(profileId);
-        await this.closeOwned(port,profileId,setting.secret,latest);
-        if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
-      }catch{}
-      this.setStatus('登录已恢复');
-      return candidate;
-    };
+    const finish=candidate=>this.acceptCandidate({candidate,state,auth,profileId,setting,port});
     const challengeState=snapshot=>({visible:snapshot.visible,key:snapshot.key,attempted:challengeAttempted,
       passed:challengePassed,hidden:challengeHidden,lastKey:challengeKey,rounds:challengeRounds});
     const canAttempt=snapshot=>shouldAttemptLoginChallenge(challengeState(snapshot));

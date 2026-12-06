@@ -293,6 +293,75 @@ test('明确错误状态只绑定旧凭据，重新保存凭据后可以恢复',
   assert.equal((await f.service.recover(auth)).token,f.newToken);assert.equal(runs,1);
 });
 
+test('密码错误后迟到的同账号会话可只读确认并自动恢复，多个调用共享查询',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',loginRejected:'password',loginSubmissionVersion:1}));
+  let clock=1000,reads=0,ready=false,closed=0;const entered=deferred(),gate=deferred();
+  f.service.now=()=>clock;f.service.closeOwned=async()=>{closed++;};
+  f.service.readCandidate=async()=>{reads++;if(!ready)return null;entered.resolve();await gate.promise;
+    return {token:f.newToken,accountKey:identity(f.oldToken).key};};
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH');
+  await assert.rejects(f.service.recover(auth),error=>error.code==='AUTH');assert.equal(reads,1);
+  clock+=30001;ready=true;
+  const jobs=Array.from({length:20},()=>f.service.recover(auth));await entered.promise;gate.resolve();
+  const answers=await Promise.all(jobs);assert.equal(reads,2);assert.ok(answers.every(value=>value.token===f.newToken));
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,'');
+  const state=await f.store.read();assert.equal(JSON.parse(f.store.decrypt(state.vendor.secret)).token,f.newToken);
+  assert.deepEqual(state.selected,{shopIds:['1','2'],freightByShop:{'1':'3'}});assert.equal(f.counts().submits,0);assert.equal(closed,0);
+});
+
+test('迟到会话查询期间任一页面出现验证或页面变化时不清除错误',async()=>{
+  for(const scenario of ['original','other','new-page']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',loginRejected:'password'}));
+    let pages=0,closed=0;f.service.closeOwned=async()=>{closed++;};
+    f.service.readCandidate=async()=>({token:f.newToken,accountKey:identity(f.oldToken).key});
+    f.service.pages=async()=>{pages++;return [{id:'tab',type:'page',url:'https://account.scm121.com/user/login'},
+      {id:'other',type:'page',url:'https://gyl.scm121.com/'},...(scenario==='new-page'&&pages>1?[{id:'new',type:'page',url:'https://gyl.scm121.com/'}]:[])];};
+    f.service.connectPage=async(port,page)=>({page:page.id,close(){}});
+    f.service.probeChallenge=async cdp=>({observed:true,visible:scenario==='original'&&cdp.page==='tab'||scenario==='other'&&cdp.page==='other'});
+    await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),error=>error.code==='AUTH');
+    assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,'password');
+    assert.equal(JSON.parse(f.store.decrypt((await f.store.read()).vendor.secret)).token,f.oldToken);
+    assert.equal(closed,0);assert.equal(f.counts().submits,0);
+  }
+});
+
+test('迟到会话已核实但错误标记写入失败时报告错误，不关闭登录页',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',loginRejected:'password'}));
+  let clock=1000,closed=0;f.service.now=()=>clock;f.service.closeOwned=async()=>{closed++;};
+  f.service.readCandidate=async()=>({token:f.newToken,accountKey:identity(f.oldToken).key});
+  const update=f.credentialsStore.update;
+  f.credentialsStore.update=async()=>{throw new Error('模拟标记写盘失败');};
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),/模拟标记写盘失败/);
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,'password');
+  assert.equal(f.events.includes('登录已恢复'),false);assert.equal(closed,0);assert.equal(f.counts().submits,0);
+  // The vendor session was saved first; the marker is retried even if its
+  // token is no longer expired, and is only cleared after another real read.
+  f.credentialsStore.update=update;clock+=30001;await f.service.checkExpired();
+  await until(()=>f.events.includes('登录已恢复'));
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,'');assert.equal(closed,0);
+});
+
+test('密码错误后的只读会话查询遇到账号切换或凭据变更，不清除错误或写新会话',async()=>{
+  for(const scenario of ['account','binding','credentials']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',loginRejected:'password'}));
+    const entered=deferred(),gate=deferred(),auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+    f.service.readCandidate=async()=>{entered.resolve();await gate.promise;return {token:f.newToken,
+      accountKey:scenario==='account'?identity(jwt('other',100)).key:auth.accountKey};};
+    const work=f.service.recover(auth);await entered.promise;
+    if(scenario==='binding')await f.store.update(s=>{s.vendor.profileId='b'.repeat(32);});
+    if(scenario==='credentials')await f.credentialsStore.update(s=>{s.autoLogin[profile].enabled=false;});
+    gate.resolve();await assert.rejects(work,error=>['AUTH','STOPPED'].includes(error.code));
+    assert.equal((await f.credentialsStore.read()).autoLogin[profile].loginRejected,'password');
+    assert.equal(JSON.parse(f.store.decrypt((await f.store.read()).vendor.secret)).token,f.oldToken);
+    assert.equal(f.counts().submits,0);
+  }
+});
+
 test('旧错误页面的会话迟到时先确认会话，不重复登录',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
