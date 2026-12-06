@@ -49,7 +49,7 @@ test('暂时占用时只重试同一本地记录的原子写入',()=>{
 
 test('真实原子替换暂时被拒绝后保留并写入同一份任务',t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'listing-journal-retry-'));
-  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  t.diagnostic('临时测试目录待交 Dot: '+directory);
   const file=path.join(directory,'publisher-job.json');
   writeJournal(file,{tasks:[{status:'submitting',progressId:'p1'}]});
   const resolved=fs.realpathSync(file),original=fs.renameSync;let attempts=0;

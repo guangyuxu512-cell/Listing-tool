@@ -6,9 +6,10 @@ import path from 'node:path';
 import {submitListing} from '../src/listing-submission.js';
 import {waitForListingResult} from '../src/listing-outcome.js';
 
-function submission(t,overrides={}){
+function submission(t,overrides={},retain=false){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'listing-boundary-'));
-  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  if(retain)t.diagnostic('临时测试目录待交 Dot: '+directory);
+  else t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
   const events=[],record={},carrier={spu:'spu',co:'co',id:'old'};
   const api={upsert:async()=>events.push('upsert'),
     platform:async()=>({id:'new',itemSpuId:'spu',itemCoId:'co',categoryData:['11']}),
@@ -48,21 +49,21 @@ test('已提交任务轮询失败时保留待确认，不触发任何写入',asy
 });
 
 test('资料写入前本地保存失败时不请求平台',async t=>{
-  const {input,events,record}=submission(t);
+  const {input,events,record}=submission(t,{},true);
   input.save=()=>{events.push(record.status);throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});};
   await assert.rejects(submitListing(input),/模拟写盘失败/);
   assert.deepEqual(events,['upserting']);
 });
 
 test('资料已写入但提交前保存失败时保留待确认且不提交商品',async t=>{
-  const {input,events,record}=submission(t);
+  const {input,events,record}=submission(t,{},true);
   input.save=()=>{events.push(record.status);if(record.status==='submitting')throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});};
   await assert.rejects(submitListing(input),error=>error.uncertain===true&&/资料/.test(error.message));
   assert.deepEqual(events,['upserting','lease','upsert','submitting']);
 });
 
 test('平台已接收后进度编号保存失败时保留待确认且不重复提交',async t=>{
-  const {input,events,record}=submission(t);
+  const {input,events,record}=submission(t,{},true);
   input.save=()=>{events.push(record.status);if(record.status==='watching')throw Object.assign(new Error('模拟写盘失败'),{code:'EPERM'});};
   await assert.rejects(submitListing(input),error=>error.uncertain===true&&/提交/.test(error.message));
   assert.equal(record.progressId,'progress');
