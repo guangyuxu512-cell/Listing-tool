@@ -55,10 +55,18 @@ function pendingKeys(file){
 // Import relevant 0.2.x records once, at the first use of each account.
 export function accountJournal(root, accountKey, legacyOwner = '') {
   if (!/^[a-f0-9]{64}$/.test(accountKey)) throw new Error('无法确认聚水潭账号，请重新读取登录');
-  const directory = path.join(root, 'account-jobs', accountKey);
+  const accounts = path.join(root, 'account-jobs');
+  const directory = path.join(accounts, accountKey);
   const destination = path.join(directory, JOB_FILENAME);
   const source = path.join(root, JOB_FILENAME);
+  // Never migrate journals or stage feedback through an account directory
+  // that was replaced by a link to another location.
+  fs.mkdirSync(accounts, {recursive:true});
+  const parent=fs.lstatSync(accounts);
+  if(!parent.isDirectory()||parent.isSymbolicLink())throw new Error('上架账号记录目录异常，请核查');
   fs.mkdirSync(directory, {recursive:true});
+  const account=fs.lstatSync(directory);
+  if(!account.isDirectory()||account.isSymbolicLink())throw new Error('上架账号记录目录异常，请核查');
   if (fs.existsSync(destination) || !fs.existsSync(source)) return directory;
 
   let legacy;

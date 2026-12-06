@@ -9,6 +9,7 @@ import {FeedbackOutbox} from '../src/listing-feedback.js';
 import {quarantineFeedback} from '../src/feedback-quarantine.js';
 import {ReceiptDelivery} from '../src/receipt-delivery.js';
 import {stageJournalReceipts} from '../src/listing-receipts.js';
+import {accountJournal} from '../src/account-journal.js';
 import {WatchdogActivity} from '../src/watchdog-activity.js';
 import {hasUnresolvedWork,unresolvedJob} from '../src/watchdog-recovery-scan.js';
 
@@ -59,6 +60,20 @@ test('文件系统替身模拟反馈文件链接和失效暂存链接',t=>{
   });
   assert.throws(()=>outbox.read(),/反馈文件无效/);
   scenario='temporary';assert.throws(()=>outbox.read(),/暂存文件待核查/);
+});
+
+test('账号目录被链接到其他位置时，反馈保留待核查而不写入目标',()=>{
+  for(const linkedParent of [true,false]){
+    const dir=root(),target=path.join(dir,'other');fs.mkdirSync(target);
+    const accounts=path.join(dir,'account-jobs');
+    if(linkedParent)fs.symlinkSync(target,accounts,'junction');
+    else{fs.mkdirSync(accounts);fs.symlinkSync(target,path.join(accounts,account),'junction');}
+    let requests=0;const sink=sender(),cloud={base,request:async()=>{requests++;}};
+    const delivery=new FeedbackDelivery({directoryFor:key=>accountJournal(dir,key),cloudClient:async()=>cloud,retryMs:600000});
+    assert.throws(()=>delivery.queue(cloud,account,[report],sink),error=>error.code==='FEEDBACK_UNSAVED');
+    assert.equal(delivery.unstaged.size,1);assert.equal(requests,0);
+    assert.deepEqual(fs.readdirSync(target),[],'不能写入链接指向的目录');
+  }
 });
 
 test('旧反馈目录缺文件或残留暂存时，新反馈持久隔离且不覆盖旧证据',()=>{
