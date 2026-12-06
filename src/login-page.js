@@ -20,6 +20,11 @@ export function submitLoginForm(input) {
   const form = username?.closest('form');
   const submit = form?.querySelector('button[type="submit"]');
   if (!username || !password || !form || !submit || !form.contains(password)) return 'page_changed';
+  const popup=document.querySelector('#aliyunCaptcha-window-popup');
+  const bounds=popup?.getBoundingClientRect();
+  if((bounds&&bounds.width>1&&bounds.height>1&&getComputedStyle(popup).display!=='none'&&
+      getComputedStyle(popup).visibility!=='hidden')||submit.disabled||submit.classList.contains('ant-btn-loading'))
+    return 'verification_active';
   const checks = [...form.querySelectorAll('input[type="checkbox"]')];
   if (checks.length > 1) return 'agreement_unknown';
   if (checks.length === 1 && !checks[0].checked) {

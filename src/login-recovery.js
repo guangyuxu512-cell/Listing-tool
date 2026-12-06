@@ -260,6 +260,21 @@ export class LoginRecovery {
     return true;
   }
 
+  async retryPageReady(port,page,cdp,auth,{expiredKey=''}={}){
+    try{
+      const first=await this.pages(port),current=first.find(item=>item.id===page.id);
+      const origin=new URL(page.url).origin;
+      if(!current||new URL(current.url).origin!==origin||
+        !['https://account.scm121.com','https://gyl.scm121.com'].includes(origin))return false;
+      const snapshot=await this.probeChallenge(cdp,{origin});
+      const expired=snapshot.expired&&!!expiredKey&&snapshot.key===expiredKey;
+      if(!snapshot.observed||(snapshot.visible&&!expired)||(await this.loginCookie(cdp,auth)).state!=='absent'||
+        !await this.otherChallengesClear(port,first,page.id))return false;
+      const signature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
+      return signature(first)===signature(await this.pages(port));
+    }catch{return false;}
+  }
+
   async createPage(port,profileId,secret){
     const info=await browserJson(port,'/json/version');
     const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
@@ -495,11 +510,8 @@ export class LoginRecovery {
                 throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
               const activeSetting=await this.settings(profileId);
               if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
-              const latestChallenge=await this.probeChallenge(cdp,{origin});
-              const latestCookie=await this.loginCookie(cdp,auth);
-              const expiredSameChallenge=failedChallenge&&latestChallenge.expired&&!!snapshot.key&&latestChallenge.key===snapshot.key;
-              if(!latestChallenge.observed||(latestChallenge.visible&&!expiredSameChallenge)||latestCookie.state!=='absent'||
-                !await this.otherChallengesClear(port,pages,page.id)){
+              if(!await this.retryPageReady(port,page,cdp,auth,
+                {expiredKey:failedChallenge&&snapshot.expired?snapshot.key:''})){
                 submitted=true;await this.remember(profileId,setting.secret,{submitted:true});
                 this.setStatus('验证结果待确认，正在检查登录');
                 continue;
@@ -529,8 +541,7 @@ export class LoginRecovery {
             if(loginReopened){
               // Recheck other pages and the account immediately before the
               // single bounded retry. An unknown/new session is not absence.
-              const retryCookie=await this.loginCookie(cdp,auth);
-              if(retryCookie.state!=='absent'||!await this.otherChallengesClear(port,pages,page.id)){
+              if(!await this.retryPageReady(port,page,cdp,auth)){
                 this.setStatus('验证结果待确认，正在检查登录');
                 canSubmit=false;
               }
@@ -545,7 +556,16 @@ export class LoginRecovery {
               throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
             const activeSetting=await this.settings(profileId);
             if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
-            const result=await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')');
+            // The page list is read again after reserving submission; if a
+            // new page or verification appeared, consume the retry safely.
+            let ready=!loginReopened||await this.retryPageReady(port,page,cdp,auth);
+            if(ready&&loginReopened){
+              const finalState=await this.store.read(),finalSetting=await this.settings(profileId);
+              if(finalState.vendor?.profileId!==profileId||finalState.vendor.secret!==state.vendor.secret||
+                !finalSetting?.enabled||finalSetting.secret!==setting.secret||finalSetting.accountKey!==auth.accountKey)throw stopped();
+              ready=await this.retryPageReady(port,page,cdp,auth);
+            }
+            const result=ready?await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')'):'verification_active';
             if(result==='page_changed'){
               submitted=false;await this.remember(profileId,setting.secret,{submitted:false});
             }else if(result!=='submitted'){

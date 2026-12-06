@@ -55,7 +55,11 @@ test('登录页只填写当前聚水潭账号表单，并按授权勾选协议',
   assert.equal(submits,0);
   assert.equal(invoke({username:'u',password:'p',agreed:true}),'submitted');
   assert.equal(submits,1);assert.equal(w.document.querySelector('#password').value,'p');
-  assert.equal(w.document.querySelector('input[type=checkbox]').checked,true);w.close();
+  assert.equal(w.document.querySelector('input[type=checkbox]').checked,true);
+  const popup=w.document.createElement('div');popup.id='aliyunCaptcha-window-popup';
+  popup.getBoundingClientRect=()=>({width:300,height:50});w.document.body.appendChild(popup);
+  assert.equal(invoke({username:'u',password:'p',agreed:true}),'verification_active');
+  assert.equal(submits,1);w.close();
 });
 
 test('多店同时失效只登录一次，等待验证后确认真实店铺响应再恢复',async()=>{
@@ -194,6 +198,22 @@ test('准备重试时账号变化或重试标记无法持久保存，不操作�
     assert.equal(reloads,0);assert.equal(f.counts().submits,0);
     assert.equal((await f.credentialsStore.read()).autoLogin[profile].submitted,true);
   }
+});
+
+test('重试检查期间新页面出现、原页面消失或其他页面不可检查时不继续',async()=>{
+  const f=fixture(),page={id:'tab',url:'https://account.scm121.com/login'},
+    other={id:'other',url:'https://account.scm121.com/login'},auth={accountKey:identity(f.oldToken).key};
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.loginCookie=async()=>({state:'absent'});
+  const cdp={close(){}};
+  for(const [first,second] of [[[page],[page,other]],[[page],[]],
+    [[page],[{...page,url:'https://gyl.scm121.com/other'}]]]){
+    let calls=0;f.service.pages=async()=>++calls===1?first:second;
+    assert.equal(await f.service.retryPageReady(1234,page,cdp,auth),false);
+  }
+  f.service.pages=async()=>[page,other];
+  f.service.connectPage=async()=>{throw new Error('页面断连');};
+  assert.equal(await f.service.retryPageReady(1234,page,cdp,auth),false);
 });
 
 test('预留重试后崩溃及登录响应丢失，重启不会多次提交',async()=>{
