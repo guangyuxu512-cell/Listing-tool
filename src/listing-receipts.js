@@ -1,16 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import writeFileAtomic from 'write-file-atomic';
+import {isDeepStrictEqual} from 'node:util';
 import {DEFAULT_REMOTE_BASE,normalizeRemoteBase} from './remote-client.js';
 import {validSaleType} from './sale-mode.js';
 import {classifyListingIssue} from './listing-feedback.js';
+import {validListingShopId,validListingProductId} from './listing-identifiers.js';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const rowId=/^[0-9a-f]{64}$/;
 const taskId=/^[0-9a-f]{32}$/;
 const jobId=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const productId=/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i;
 const numericId=/^[1-9]\d{0,31}$/;
 const clean=(value,max=200)=>typeof value==='string'&&value.length>0&&value.length<=max&&
   !/[\u0000-\u001f\u007f]/.test(value)?value:'';
@@ -86,14 +86,13 @@ export function captureSkuInputs(original,converted,payload){
   return {skuCount,skuInputs};
 }
 
-function snapshot(task,job,scope,executionId,kind,previous,now){
+function snapshot(task,job,scope,executionId,kind,now){
   const {libraryBase,source}=scope;
   const shop=String(task.shopId||''),product=String(task.productId||'');
   if(!validSaleType(job.saleType)||!jobId.test(executionId)||!numericId.test(shop)||
-    !productId.test(product)||product.length>128)return null;
+    !validListingProductId(product))return null;
   const receiptId=hash([executionId,libraryBase,shop,product].join('\0'));
   const rev=kind==='unconfirmed'?1:2;
-  if(previous?.receiptId===receiptId&&previous.revision>=rev)return previous;
   const sku=task.receiptSku||{skuCount:0,skuInputs:[]};
   const candidate=clean(task.result?.productId,32);
   const explicitIssue=task.issueDetails?.find(item=>typeof item?.code==='string')?.code;
@@ -108,9 +107,51 @@ function snapshot(task,job,scope,executionId,kind,previous,now){
     productId:product,productVersion:clean(task.productVersion),jstShopId:shop,
     groupId:clean(task.groupId,36),saleType:job.saleType,status:kind,
     observedAt:new Date(now()).toISOString(),submittedAt:task.receiptSubmittedAt||null,reasonCode,
-    vendorProgressId:clean(task.progressId,128),vendorProductId:kind==='vendor_success'&&numericId.test(candidate)?candidate:'',
+    vendorProgressId:clean(task.progressId,128),vendorProductId:kind==='vendor_success'&&!task.result?.verifiedByLog&&numericId.test(candidate)?candidate:'',
     vendorEvidence:kind==='vendor_success'?(task.result?.verifiedByLog?'batch_log':'progress'):'',
     ...sku};
+}
+
+// Only compact the task after the saved receipt is suitable for the relay.
+// Keep all original task evidence if a field cannot be established.
+function completeReceipt(data){
+  if(!data||!rowId.test(data.receiptId)||!jobId.test(data.executionId)||!validListingShopId(data.jstShopId)||
+    !validListingProductId(data.productId)||!validSaleType(data.saleType)||
+    !['desktop','remote'].includes(data.source)||
+    (data.listingTaskId!==''&&!taskId.test(data.listingTaskId))||
+    (data.source==='remote'&&!taskId.test(data.listingTaskId))||
+    (data.groupId!==''&&!jobId.test(data.groupId))||
+    (data.productVersion!==''&&!/^[a-zA-Z0-9._-]{1,200}$/.test(data.productVersion))||
+    (data.reasonCode!==''&&!/^[a-z][a-z0-9_.-]{0,63}$/.test(data.reasonCode))||
+    !['unconfirmed','failed','vendor_success'].includes(data.status)||
+    data.revision!==(data.status==='unconfirmed'?1:2))return false;
+  try{
+    const url=new URL(data.libraryBase);
+    if(url.protocol!=='https:'||!url.hostname||url.username||url.password||url.search||url.hash||
+      data.libraryBase.endsWith('/')||data.libraryBase.length>300||/[^\x21-\x7e]|\\/.test(data.libraryBase))return false;
+  }catch{return false;}
+  const stamp=value=>typeof value==='string'&&/(?:Z|[+-]\d\d:\d\d)$/.test(value)&&Number.isFinite(Date.parse(value));
+  if(!stamp(data.observedAt)||(data.submittedAt!==null&&(!stamp(data.submittedAt)||
+      Date.parse(data.submittedAt)>Date.parse(data.observedAt))))return false;
+  if(data.vendorProgressId!==''&&!/^[A-Za-z0-9_.:-]{1,128}$/.test(data.vendorProgressId))return false;
+  if(data.vendorProductId!==''&&!numericId.test(data.vendorProductId))return false;
+  if(data.status==='vendor_success'){
+    if(!data.submittedAt||!data.vendorProgressId||!['progress','batch_log'].includes(data.vendorEvidence)||
+      (data.vendorEvidence==='batch_log'&&data.vendorProductId))return false;
+  }else if(data.vendorEvidence||data.vendorProductId)return false;
+  if(!Number.isInteger(data.skuCount)||data.skuCount<0||data.skuCount>1000||!Array.isArray(data.skuInputs)||
+    data.skuInputs.length>data.skuCount)return false;
+  const specs=new Set(),codes=new Set(),skus=new Set();
+  for(const row of data.skuInputs){
+    if(!row||!isDeepStrictEqual(Object.keys(row).sort(),['librarySkuId','merchantCodeDigest','specIds'])||
+      !Array.isArray(row.specIds)||row.specIds.length<1||row.specIds.length>3||
+      row.specIds.some(id=>!clean(id))||new Set(row.specIds).size!==row.specIds.length||
+      !(row.librarySkuId===''||clean(row.librarySkuId))||!rowId.test(row.merchantCodeDigest))return false;
+    const key=JSON.stringify(row.specIds);
+    if(specs.has(key)||codes.has(row.merchantCodeDigest)||(row.librarySkuId&&skus.has(row.librarySkuId)))return false;
+    specs.add(key);codes.add(row.merchantCodeDigest);if(row.librarySkuId)skus.add(row.librarySkuId);
+  }
+  return true;
 }
 
 function stage(directory,task,job,scope,executionId,now){
@@ -119,14 +160,26 @@ function stage(directory,task,job,scope,executionId,now){
   if(!kind)return;
   const revision=kind==='unconfirmed'?1:2;
   if(task.receipt?.staged>=revision)return;
-  const data=snapshot(task,job,scope,executionId,kind,task.receipt?.data,now);
+  const data=snapshot(task,job,scope,executionId,kind,now);
   if(!data)return;
   task.receipt={scope,data,staged:task.receipt?.staged||0};
   const file=path.join(directory,data.receiptId+'-'+data.revision+'.json');
   try{
+    if(!completeReceipt(data))throw new Error('回执资料不完整');
     fs.mkdirSync(directory,{recursive:true});
-    if(!fs.existsSync(file))writeFileAtomic.sync(file,JSON.stringify({scope,data}),{mode:0o600});
-    else task.receipt.data=JSON.parse(fs.readFileSync(file,'utf8')).data;
+    // Exclusive creation prevents a second worker from replacing evidence
+    // that it has not yet compared. A partial write remains for review.
+    try{
+      const fd=fs.openSync(file,'wx',0o600);
+      try{fs.writeFileSync(fd,JSON.stringify({scope,data}),{encoding:'utf8'});fs.fsyncSync(fd);}
+      finally{fs.closeSync(fd);}
+    }catch(error){if(error?.code!=='EEXIST')throw error;}
+    const stat=fs.lstatSync(file);
+    if(!stat.isFile()||stat.isSymbolicLink())throw new Error('回执文件无效');
+    const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(!completeReceipt(saved?.data)||!isDeepStrictEqual(saved.scope,scope)||
+      !isDeepStrictEqual({...saved.data,observedAt:data.observedAt},data))throw new Error('回执内容不一致');
+    task.receipt.data=saved.data;
     if(revision===2){
       task.receipt={staged:revision};
       delete task.receiptSku;

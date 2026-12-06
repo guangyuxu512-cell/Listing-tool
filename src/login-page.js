@@ -10,7 +10,7 @@ export function loginPageState() {
     .map(node=>node.innerText||node.textContent||'').join(' ');
   const text = ((form.innerText || '')+' '+notices).replace(/\s+/g,' ');
   if (/密码错误|账号不存在|账号或密码错误|账户已锁定|登录失败/.test(text)) return {kind:'rejected'};
-  return {kind:'form'};
+  return {kind:'form',submitting:!!(submit.disabled || submit.classList.contains('ant-btn-loading'))};
 }
 
 export function submitLoginForm(input) {

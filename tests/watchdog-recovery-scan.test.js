@@ -142,6 +142,35 @@ test('an unreadable live record is never treated as idle', () => {
   assert.equal(hasUnresolvedWork(path.resolve('synthetic-profile'),io),true);
 });
 
+test('current child worker evidence cannot be hidden by a finished parent',()=>{
+  const root=path.resolve('synthetic-workers'),account='a'.repeat(64),jobId='12345678-1234-1234-1234-123456789abc';
+  const files=new Map(),dirs=new Map(),at=(...parts)=>path.join(root,...parts);
+  const dir=(name,type='directory')=>({name,isDirectory:()=>type==='directory',isFile:()=>type==='file'});
+  const missing=()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'});};
+  const io={readFileSync:file=>files.has(file)?JSON.stringify(files.get(file)):missing(),
+    readdirSync:folder=>dirs.has(folder)?dirs.get(folder):missing()};
+  const accountDir=at('account-jobs',account),workerDir=at('account-jobs',account,'store-workers',jobId,'101');
+  files.set(at('publisher-state.json'),{version:1,vendor:{}});
+  dirs.set(at('account-jobs'),[dir(account)]);
+  const row={shopId:'101',productId:'manual:12345678',status:'success',attempted:true};
+  files.set(path.join(accountDir,'publisher-job.json'),{id:jobId,accountKey:account,status:'finished',workerShops:['101'],tasks:[row]});
+  dirs.set(at('account-jobs',account,'store-workers',jobId),[dir('101')]);
+  const child={parentJobId:jobId,accountKey:account,status:'running',tasks:[{...row,status:'submitting'}]};
+  files.set(path.join(workerDir,'publisher-job.json'),child);
+  assert.equal(hasUnresolvedWork(root,io),true,'child may still have an unknown write');
+  child.status='finished';child.tasks=[{...row}];
+  dirs.set(workerDir,[dir('publisher-job.json.123','file')]);
+  assert.equal(hasUnresolvedWork(root,io),true,'interrupted child write is evidence');
+  dirs.set(workerDir,[]);
+  assert.equal(hasUnresolvedWork(root,io),false,'matching terminal child is safe');
+  child.tasks[0].productId='manual:87654321';
+  assert.equal(hasUnresolvedWork(root,io),true,'other product is not the parent result');
+  child.tasks[0].productId=row.productId;child.accountKey='b'.repeat(64);
+  assert.equal(hasUnresolvedWork(root,io),true,'other account cannot satisfy this parent');
+  dirs.set(at('account-jobs',account,'store-workers',jobId),[]);
+  assert.equal(hasUnresolvedWork(root,io),true,'a missing worker cannot prove its submitted row completed');
+});
+
 test('a rejected receipt and unsent or unreadable feedback block the account across restarts', () => {
   const root=path.resolve('synthetic-delivery'), owner='a'.repeat(64), other='b'.repeat(64);
   const files=new Map(),dirs=new Map();

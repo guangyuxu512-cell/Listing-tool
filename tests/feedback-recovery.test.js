@@ -26,7 +26,8 @@ test('真实终态回执只保存阶段号，仍扫描未送达文件',()=>{
   fs.writeFileSync(path.join(dir,'publisher-state.json'),JSON.stringify({version:1,vendor:{}}));
   const job={id:'12345678-1234-1234-1234-123456789abc',accountKey:account,status:'finished',saleType:0,
     receiptScope:{libraryBase:base,source:'desktop'},tasks:[{status:'success',shopId:'101',
-      productId:'manual:12345678',result:{productId:'3800000000000000001'}}]};
+      productId:'manual:12345678',receiptSubmittedAt:'2026-12-06T00:00:00Z',progressId:'progress-1',
+      result:{productId:'3800000000000000001'}}]};
   stageJournalReceipts(path.join(accountDir,'publisher-job.json'),job);
   assert.deepEqual(job.tasks[0].receipt,{staged:2});
   assert.equal(unresolvedJob(job),false,'最终回执的合法结构不能误报');
@@ -201,6 +202,32 @@ test('商品库确认格式不明或包含其他商品时保留原反馈',async(
   assert.deepEqual(outbox.read(),[report]);
   await assert.rejects(outbox.flush({request:async()=>({saved:0,stale:['other'],unavailable:[]})}),/不匹配/);
   assert.deepEqual(outbox.read(),[report]);
+});
+
+test('商品库只返回保存数量不足时，必须逐条确认同店同阶段的实际记录',async()=>{
+  const dir=root(),outbox=new FeedbackOutbox(path.join(dir,'feedback'));
+  const sent={...report,version:'a'.repeat(64),groupId:'12345678-1234-1234-1234-123456789012',
+    shopName:'测试店',status:'ready',issues:[]};
+  outbox.enqueue([sent]);
+  const response={saved:0,stale:[],unavailable:[]};
+  await assert.rejects(outbox.flush({request:async route=>route.endsWith('/reports')?response:{reports:[]}}),/确认不完整/);
+  assert.equal(outbox.read().length,1);
+  await assert.rejects(outbox.flush({request:async route=>route.endsWith('/reports')?response:
+    {reports:[{...sent,shopId:'102',observedAt:'2026-12-07T00:00:00Z'}]}}),/确认不完整/);
+  assert.equal(outbox.read().length,1);
+  await outbox.flush({request:async route=>route.endsWith('/reports')?response:
+    {reports:[{...sent,observedAt:'2026-12-07T00:00:00Z'}]}});
+  assert.deepEqual(outbox.read(),[]);
+});
+
+test('相同时间但内容不同的记录不能当作反馈确认',async()=>{
+  const dir=root(),outbox=new FeedbackOutbox(path.join(dir,'feedback'));
+  const sent={...report,version:'a'.repeat(64),groupId:'12345678-1234-1234-1234-123456789012',
+    shopName:'测试店',status:'ready',issues:[]};
+  outbox.enqueue([sent]);
+  await assert.rejects(outbox.flush({request:async route=>route.endsWith('/reports')?
+    {saved:0,stale:[],unavailable:[]}:{reports:[{...sent,status:'blocked'}]}}),/确认不完整/);
+  assert.equal(outbox.read().length,1);
 });
 
 test('新建反馈目录有明确空状态，旧暂存不会被另一个工作区覆盖',()=>{

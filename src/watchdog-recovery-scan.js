@@ -55,6 +55,13 @@ export function unresolvedJob(job) {
   if (['running','waiting'].includes(job.status)) return true;
   if (!['finished','stopped','error'].includes(job.status)) return true;
   const rows = [...job.tasks,...(Array.isArray(job.pendingTasks) ? job.pendingTasks : [])];
+  // Jobs created with receipt reporting must have staged every terminal row.
+  // A legacy job without a scope never promised this additional receipt.
+  if(job.receiptScope && job.tasks.some(row=>row &&
+      (['success','failed','uncertain'].includes(row.status) ||
+       (row.status==='deferred'&&['finished','stopped'].includes(job.status))) &&
+      (!row.receipt || (row.status==='uncertain'||row.status==='deferred' ?
+        row.receipt.staged!==1 && row.receipt.staged!==2 : row.receipt.staged!==2))))return true;
   if (rows.some(row => !row || typeof row.status!=='string' ||
       !['success','failed','deferred','queued','preparing','checking',...pendingRow].includes(row.status) ||
       pendingRow.has(row.status) ||
@@ -99,6 +106,36 @@ function completedMigration(legacy,current,owner) {
   return true;
 }
 
+// Only inspect the child journals for the current parent job. Older completed
+// worker directories are historical and cannot be used to overwrite it.
+function unresolvedCurrentWorkers(io,directory,job,owner) {
+  if(job?.workerShops===undefined)return false;
+  if(!Array.isArray(job.workerShops)||!job.workerShops.length||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(String(job.id||'')))return true;
+  const shops=job.workerShops.map(String);
+  if(new Set(shops).size!==shops.length||shops.some(id=>!/^[1-9]\d{0,31}$/.test(id)))return true;
+  const root=path.join(directory,'store-workers',job.id),children=entries(io,root);
+  const present=new Set(children.map(item=>item.name));
+  if(shops.some(shop=>!present.has(shop)&&job.tasks.some(row=>String(row.shopId)===shop&&
+    (row.attempted===true||row.status!=='queued'))))return true;
+  for(const child of children){
+    if(!child.isDirectory()||!shops.includes(child.name))return true;
+    const folder=path.join(root,child.name);
+    if(entries(io,folder).some(item=>item.name.startsWith('publisher-job.json.')))return true;
+    const worker=read(io,path.join(folder,'publisher-job.json'));
+    if(!worker||worker.parentJobId!==job.id||worker.accountKey!==owner||unresolvedJob(worker))return true;
+    const parentRows=new Map(job.tasks.filter(row=>String(row.shopId)===child.name)
+      .map(row=>[String(row.productId),row]));
+    const seen=new Set();
+    for(const row of worker.tasks){
+      const id=String(row.productId||''),parent=parentRows.get(id);
+      if(String(row.shopId)!==child.name||!id||seen.has(id)||!parent||parent.status!==row.status)return true;
+      seen.add(id);
+    }
+  }
+  return false;
+}
+
 // Only live state and account journals count. Old update/backup directories are
 // intentionally not traversed. An unreadable live record is never assumed safe.
 export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
@@ -136,7 +173,8 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
       const dir=path.join(root,'account-jobs',item.name);
       if(interruptedJob(dir))return true;
       const job=accountJobs.get(item.name);
-      if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job))) return true;
+      if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job) ||
+        unresolvedCurrentWorkers(io,dir,job,item.name))) return true;
       if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
       const accountFiles=entries(io,dir);
       // Even an empty review folder can be a crash between mkdir and durable
@@ -155,7 +193,8 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
         const remoteDir=path.join(dir,'remote-jobs',child.name);
         if(interruptedJob(remoteDir))return true;
         const remote=read(io,path.join(remoteDir,'publisher-job.json'));
-        if (remote && ((remote.accountKey && remote.accountKey!==item.name) || unresolvedJob(remote))) return true;
+        if (remote && ((remote.accountKey && remote.accountKey!==item.name) || unresolvedJob(remote) ||
+          unresolvedCurrentWorkers(io,remoteDir,remote,item.name))) return true;
       }
     }
     return false;

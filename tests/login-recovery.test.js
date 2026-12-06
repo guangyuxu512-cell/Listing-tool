@@ -125,6 +125,69 @@ test('切换聚水潭账号后不会使用旧账号密码登录',async()=>{
   assert.deepEqual(f.counts(),{submits:0,opens:0,reads:0});
 });
 
+test('过期观察绑定变化后不能启动登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  const auth={accountKey:identity(f.oldToken).key};let ran=false;
+  f.service.run=async()=>{ran=true;};
+  await assert.rejects(f.service.recover(auth,{profileId:profile,secret:'old-binding'}),/账号设置已变化/);
+  assert.equal(ran,false);
+});
+
+test('登录提交后等待真实会话，不重新提交或新建标签',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,submits=0,ready=false,waits=0;
+  f.service.now=()=>clock;
+  f.service.readCandidate=async()=>ready?{token:f.newToken,accountKey:identity(f.oldToken).key}:null;
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))return {kind:'form',submitting:false};
+    if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+    throw new Error('unexpected expression');
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.closeOwned=async()=>{};
+  f.service.wait=async()=>{if(++waits>50)throw new Error('模拟登录等待过久');clock+=10000;if(waits===4)ready=true;await tick();};
+  const value=await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key});
+  assert.equal(value.token,f.newToken);assert.equal(reloads,0);assert.equal(submits,0);
+  assert.equal(f.counts().opens,0);
+  assert.deepEqual((await f.store.read()).selected,{shopIds:['1','2'],freightByShop:{'1':'3'}});
+});
+
+test('其他标签出现验证时不刷新或重复提交登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let clock=1000,reloads=0,waits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.pages=async()=>[{id:'tab',type:'page',url:'https://account.scm121.com/login'},
+    {id:'other',type:'page',url:'https://account.scm121.com/login'}];
+  f.service.connectPage=async(_port,page)=>({evaluate:async()=>({kind:'form'}),send:async method=>{
+    if(method==='Page.reload')reloads++;},close(){},page:page.id});
+  f.service.probeChallenge=async cdp=>({observed:true,visible:cdp.page==='other',key:''});
+  f.service.wait=async()=>{clock+=10000;if(++waits>20)throw new Error('结束模拟');await tick();};
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),/等待聚水潭登录失败/);
+  assert.equal(reloads,0);assert.equal(f.counts().submits,0);
+});
+
+test('登录结果未确认时释放活动占用并保留已提交记录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],
+    {submitted:true,owned:true,tabId:'tab',loginReopened:false}));
+  let clock=1000,reloads=0,submits=0;const actions=[];
+  f.service.activity={begin(){actions.push('begin');return ()=>actions.push('end');}};
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function submitLoginForm'))submits++;
+    return {kind:'form'};
+  },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.wait=async()=>{clock+=10000;await tick();};
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),/登录未完成/);
+  assert.deepEqual(actions,['begin','end']);assert.equal(reloads,0);assert.equal(submits,0);
+  const settings=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(settings.submitted,true);assert.equal(settings.loginReopened,false);
+});
+
 test('登录页关闭后不会新开页面或再次提交，直到实际登录生效',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   const auth={accountKey:identity(f.oldToken).key};

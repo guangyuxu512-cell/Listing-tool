@@ -144,7 +144,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     activeRecovery:auth=>loginRecovery.pendingAccount===auth.accountKey?loginRecovery.pending:null});
   if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending||loginRecovery.pending||
-      localTasks.busy||remoteAgent?.executions?.size)});
+      localTasks.busy||remoteAgent?.executions?.size),
+    onExpired:(auth,binding)=>loginRecovery.recover(auth,binding)});
   function observeVerification(state,auth){
     const expected={accountKey:auth?.accountKey};
     if(state==='waiting'||state==='automatic')void sessionObserver?.observe('needs_verification',expected).catch(()=>{});

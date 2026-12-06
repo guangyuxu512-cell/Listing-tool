@@ -11,13 +11,13 @@ export function sessionObservation(error) {
   return 'unknown';
 }
 
-// Per-window session monitoring never opens a tab or starts login. A successful
-// authenticated read is required before saying valid; all inconclusive errors
-// are unknown. The shared queue limits concurrent probes across windows.
+// A successful authenticated read is required before saying valid; all
+// inconclusive errors are unknown. Recovery is requested only after the
+// observation is rechecked against the same window and stored login.
 export class SessionObserver {
   constructor({store, vendorAuth, windows, queue, boundProfile = null, isBusy = () => false, readShops = listShops,
-    now = () => Date.now(), intervalMs = PROBE_INTERVAL, busyRetryMs = BUSY_RETRY}) {
-    Object.assign(this, {store, vendorAuth, windows, queue, boundProfile, isBusy, readShops, now, intervalMs, busyRetryMs});
+    onExpired = () => {}, now = () => Date.now(), intervalMs = PROBE_INTERVAL, busyRetryMs = BUSY_RETRY}) {
+    Object.assign(this, {store, vendorAuth, windows, queue, boundProfile, isBusy, readShops, onExpired, now, intervalMs, busyRetryMs});
     this.closed = false; this.timer = null; this.pending = null; this.profileId = ''; this.secret = ''; this.generation = 0;
     this.refreshRequested = false;
     this.observationTail = Promise.resolve();
@@ -73,11 +73,12 @@ export class SessionObserver {
     const generation = this.generation;
     const run = async () => {
       if (this.closed || this.isBusy()) return {busy:true};
+      let auth;
       try {
-        const auth = await this.vendorAuth({refresh:false});
+        auth = await this.vendorAuth({refresh:false});
         await this.readShops(auth);
         return {status:'valid'};
-      } catch (error) { return {status:sessionObservation(error)}; }
+      } catch (error) { return {status:sessionObservation(error), auth}; }
     };
     const result = this.queue ? await this.queue.add(run) : await run();
     if (result?.busy) return 'busy';
@@ -89,6 +90,12 @@ export class SessionObserver {
       return 'busy';
     }
     this.windows.observe(after.id, result?.status || 'unknown', new Date(this.now()).toISOString());
+    if(result?.status==='expired' && result.auth && !this.isBusy()) {
+      // Do not hold the shared probe queue while a user verifies a login.
+      // The encrypted binding is rechecked again by the recovery service.
+      try { Promise.resolve(this.onExpired(result.auth, {profileId:after.id, secret:after.secret})).catch(()=>{}); }
+      catch { /* a later probe can retry */ }
+    }
   }
 
   // Event observations supersede older in-flight probes for this workspace.

@@ -10,6 +10,7 @@ import {RETRY_DELAY_MS} from './verification-auto.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
 const profilePattern=/^[a-f0-9]{32}$/i;
+const IDLE_LOGIN_WAIT_MS=120000;
 
 function stopped(){
   return Object.assign(new Error('自动登录已停止'),{code:'STOPPED',beforeRequest:true});
@@ -104,15 +105,20 @@ export class LoginRecovery {
     }catch{}
   }
 
-  async recover(auth){
+  async recover(auth,expectedBinding=null){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
     if(!profilePattern.test(profileId)||!auth?.accountKey)throw Object.assign(new Error('聚水潭登录不可用'),{code:'AUTH'});
+    if(expectedBinding&&(expectedBinding.profileId!==profileId||expectedBinding.secret!==state.vendor.secret))
+      throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       return this.pending;
     }
     const setting=await this.settings(profileId);
+    const latest=await this.store.read();
+    if(latest.vendor?.profileId!==profileId||latest.vendor?.secret!==state.vendor.secret)
+      throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
@@ -235,6 +241,24 @@ export class LoginRecovery {
     return CdpConnection.connect(page.webSocketDebuggerUrl,port);
   }
 
+  // A different tab may contain a verification already in progress. Do not
+  // reload or resubmit while any relevant tab cannot be inspected safely.
+  async otherChallengesClear(port,pages,currentId){
+    for(const page of pages){
+      if(page.id===currentId)continue;
+      let origin;try{origin=new URL(page.url).origin;}catch{continue;}
+      if(!['https://account.scm121.com','https://gyl.scm121.com'].includes(origin))continue;
+      let cdp;
+      try{
+        cdp=await this.connectPage(port,page);
+        const snapshot=await this.probeChallenge(cdp,{origin});
+        if(!snapshot.observed||snapshot.visible)return false;
+      }catch{return false;}
+      finally{cdp?.close();}
+    }
+    return true;
+  }
+
   async createPage(port,profileId,secret){
     const info=await browserJson(port,'/json/version');
     const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
@@ -298,7 +322,7 @@ export class LoginRecovery {
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
-      emptyFormSince=0,
+      emptyFormSince=0,idleSubmittedSince=0,
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null;
     // A legacy in-progress login has already used one challenge, even if it
     // was saved before the round counter existed.
@@ -443,13 +467,17 @@ export class LoginRecovery {
           const idleFailedForm=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&challengeAttempted&&
             !challengePassed&&['blocked','not_attempted'].includes(challengeOutcome);
           if(idleFailedForm){if(!emptyFormSince)emptyFormSince=this.now();}else emptyFormSince=0;
-          const reopenDue=!loginReopened&&challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
-            (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000)&&!candidate&&!readSlot&&
+          const idleSubmitted=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&!view.submitting&&
+            submitted&&!candidate&&!readSlot&&!waitingReason;
+          if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
+          const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
+            (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
+          const reopenDue=!loginReopened&&failedChallenge&&!candidate&&!readSlot&&
             this.now()>=nextCookieCheckAt;
           if(reopenDue){
             nextCookieCheckAt=this.now()+5000;
             const currentCookie=await this.loginCookie(cdp,auth);
-            if(currentCookie.state==='absent'){
+            if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id)){
               loginReopened=true;submitted=false;challengeAttempted=false;challengePassed=false;challengeHidden=false;
               challengeKey='';challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReloaded=false;challengeReloadedAt=0;
               await this.remember(profileId,setting.secret,{loginReopened,submitted,challengeAttempted,challengePassed,
@@ -463,6 +491,14 @@ export class LoginRecovery {
               continue;
             }
             this.setStatus('验证结果待确认，正在检查登录');
+          }
+          // A form and absent cookie are not proof that the previous submit
+          // failed. Release activity after bounded observation, retaining the
+          // marker so later checks cannot submit again without a clear result.
+          if(idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
+            const currentCookie=await this.loginCookie(cdp,auth);
+            if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
+              throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});
           }
           if(view?.kind==='rejected'){
             this.setStatus('聚水潭登录失败，请检查账号密码');

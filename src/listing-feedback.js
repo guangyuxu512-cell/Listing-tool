@@ -83,6 +83,31 @@ function base(productId,version,groupId,shopId,shopName,stage,observedAt){
     shopName:clean(shopName).slice(0,100)||'店铺 '+shopId,stage,observedAt};
 }
 
+// The older product-library acknowledgement is a count, not an item list.
+// If fewer rows were changed, only a matching or newer stored record proves
+// that an individual feedback item is already covered.
+function containsReport(actual,expected){
+  if(expected===null||typeof expected!=='object')return actual===expected;
+  if(Array.isArray(expected))return Array.isArray(actual)&&actual.length===expected.length&&
+    expected.every((item,index)=>containsReport(actual[index],item));
+  return !!actual&&typeof actual==='object'&&!Array.isArray(actual)&&
+    Object.keys(expected).every(key=>key==='observedAt'||containsReport(actual[key],expected[key]));
+}
+
+async function confirmCovered(cloud,reports){
+  const productIds=[...new Set(reports.map(item=>String(item.productId)))];
+  const result=await cloud.request('/api/v1/listing-readiness/query',{productIds});
+  if(!Array.isArray(result?.reports))throw new Error('商品库反馈确认不完整');
+  for(const sent of reports){
+    const matches=result.reports.filter(row=>row?.productId===sent.productId&&row.shopId===sent.shopId&&
+      row.stage===sent.stage&&row.version===sent.version&&row.groupId===sent.groupId&&row.stale!==true);
+    if(matches.length!==1)throw new Error('商品库反馈确认不完整');
+    const observed=Date.parse(matches[0].observedAt),original=Date.parse(sent.observedAt);
+    if(!Number.isFinite(observed)||!Number.isFinite(original)||observed<original||
+      (observed===original&&!containsReport(matches[0],sent)))throw new Error('商品库反馈确认不完整');
+  }
+}
+
 export function checkReports(results,observedAt=new Date().toISOString(),{accountKey}={}){
   return (results||[]).flatMap(row=>(row.reports||[]).flatMap(report=>{
     // Reused results remain attached to the shop that actually checked them.
@@ -159,14 +184,14 @@ export class FeedbackOutbox{
     let items=this.read(),stale=0,unavailable=0,clockAdjusted=0,cacheUnsupported=0;
     while(items.length){
       const batch=items.slice(0,100);
-      let response;
+      let response,sentBatch=batch;
       try{response=await cloud.request('/api/v1/listing-readiness/reports',{reports:batch});}
       catch(error){
         // Older product-library servers reject unknown fields. Keep reporting
         // statuses even when they cannot yet store reusable check details.
         if(error?.status!==422||!batch.some(item=>item.checkCache||item.skuCheck))throw error;
-        response=await cloud.request('/api/v1/listing-readiness/reports',{
-          reports:batch.map(({checkCache,skuCheck,...item})=>item)});
+        sentBatch=batch.map(({checkCache,skuCheck,...item})=>item);
+        response=await cloud.request('/api/v1/listing-readiness/reports',{reports:sentBatch});
         cacheUnsupported+=batch.filter(item=>item.checkCache||item.skuCheck).length;
       }
       if(!Number.isSafeInteger(response?.saved)||response.saved<0||response.saved>batch.length||
@@ -174,6 +199,12 @@ export class FeedbackOutbox{
       const ids=new Set(batch.map(item=>String(item.productId)));
       for(const [reason,values] of [['stale',response.stale],['unavailable',response.unavailable]]){
         if(values.some(id=>typeof id!=='string'||!ids.has(id)))throw new Error('商品库反馈确认与任务不匹配');
+      }
+      const rejected=new Set([...response.stale,...response.unavailable]);
+      const accepted=sentBatch.filter(item=>!rejected.has(String(item.productId)));
+      if(response.saved>accepted.length)throw new Error('商品库反馈确认与任务不匹配');
+      if(response.saved<accepted.length)await confirmCovered(cloud,accepted);
+      for(const [reason,values] of [['stale',response.stale],['unavailable',response.unavailable]]){
         if(values.length){
           if(typeof onRejected!=='function')throw new Error('商品库拒收的反馈待核查');
           const rejected=new Set(values);
