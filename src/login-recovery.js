@@ -10,6 +10,15 @@ import {RETRY_DELAY_MS} from './verification-auto.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
 const profilePattern=/^[a-f0-9]{32}$/i;
+const isLoginPage=page=>{
+  try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}
+  catch{return false;}
+};
+const isOwnedLoginForm=page=>{
+  try{const url=new URL(page.url);return url.origin==='https://account.scm121.com'&&
+    /^\/(?:user\/)?login\/?$/.test(url.pathname);}
+  catch{return false;}
+};
 const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
 
@@ -242,6 +251,11 @@ export class LoginRecovery {
     return CdpConnection.connect(page.webSocketDebuggerUrl,port);
   }
 
+  async connectBrowser(port){
+    const info=await browserJson(port,'/json/version');
+    return CdpConnection.connect(info.webSocketDebuggerUrl,port);
+  }
+
   // A different tab may contain a verification already in progress. Do not
   // reload or resubmit while any relevant tab cannot be inspected safely.
   async otherChallengesClear(port,pages,currentId){
@@ -307,14 +321,26 @@ export class LoginRecovery {
 
   async closeOwned(port,profileId,secret,setting){
     if(!setting?.owned||!setting.tabId)return;
-    let closed=false;
+    // The user may have navigated the once-owned tab elsewhere. Never close a
+    // page after it leaves the platform, even if a later session read succeeds.
+    let page;
+    try{page=(await this.pages(port)).find(item=>item.id===setting.tabId);}
+    catch{return;}
+    if(!page||!isOwnedLoginForm(page)){
+      await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
+      return;
+    }
+    let closed=false,changed=false;
     try{
-      const info=await browserJson(port,'/json/version');
-      const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
-      try{const result=await browser.send('Target.closeTarget',{targetId:setting.tabId},3000);closed=result?.success!==false;}
+      const browser=await this.connectBrowser(port);
+      try{
+        const current=await browser.send('Target.getTargetInfo',{targetId:setting.tabId},3000);
+        if(current?.targetInfo?.targetId!==setting.tabId||!isOwnedLoginForm(current.targetInfo))changed=true;
+        else{const result=await browser.send('Target.closeTarget',{targetId:setting.tabId},3000);closed=result?.success!==false;}
+      }
       finally{browser.close();}
     }catch{}
-    if(closed)await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
+    if(closed||changed)await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
   }
 
   async run({state,auth,profileId,setting,signal}){
@@ -407,6 +433,18 @@ export class LoginRecovery {
       }
       if(waitingReason?.security&&!submitted)this.setStatus(waitingReason.waitReason);
       let pages=await this.pages(port),page=pages.find(item=>item.id===tabId);
+      if(page&&!isLoginPage(page))page=null;
+      // Once a login has a recorded tab, another pre-existing tab is not a
+      // replacement. Observe the account while the original is unavailable,
+      // including after restart; never refresh or submit someone else's page.
+      if(!page&&(tabId||submitted||loginReopened||challengeAttempted)){
+        if(candidate)return finish(candidate);
+        if(++loops>=(challengePassed?60:12)&&!notified){
+          notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
+          await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+        try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
+        continue;
+      }
       if(!page){
         page=pages.find(item=>{try{return new URL(item.url).origin==='https://account.scm121.com';}catch{return false;}});
         if(!page&&candidate)return finish(candidate);
@@ -483,8 +521,12 @@ export class LoginRecovery {
           const idleFailedForm=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&challengeAttempted&&
             !challengePassed&&['blocked','not_attempted'].includes(challengeOutcome);
           if(idleFailedForm){if(!emptyFormSince)emptyFormSince=this.now();}else emptyFormSince=0;
+          // A read may take longer than the 200 ms observation window. Keep
+          // measuring the same idle form during that read; otherwise every
+          // slow probe resets the timer before a completed probe can recover.
+          // Starting a retry still requires the read to have finished below.
           const idleSubmitted=snapshot.observed&&!snapshot.visible&&view?.kind==='form'&&!view.submitting&&
-            submitted&&!candidate&&!readSlot&&!waitingReason;
+            submitted&&!candidate&&!waitingReason;
           if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
           const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
@@ -527,7 +569,7 @@ export class LoginRecovery {
           }
           // No further login submission follows the one persisted retry.
           // Keep its marker so later checks can observe completion safely.
-          if(loginReopened&&idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
+          if(loginReopened&&idleSubmitted&&!readSlot&&this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS){
             const currentCookie=await this.loginCookie(cdp,auth);
             if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
               throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});
