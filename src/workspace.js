@@ -120,7 +120,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
-  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,
+  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,
     onStatus:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:login-state',{status});
       const expected={profileId:loginRecovery.pendingProfile,accountKey:loginRecovery.pendingAccount};

@@ -76,6 +76,48 @@ test('多店同时失效只登录一次，等待验证后确认真实店铺响�
   assert.equal((await f.credentialsStore.read()).autoLogin[profile].tabId,'');
 });
 
+test('后台自动登录在操作浏览器前写活动记录，多店共享并在完成后释放',async()=>{
+  const f=fixture(),actions=[],gate=deferred();
+  await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.activity={begin(){actions.push('begin');return ()=>actions.push('end');}};
+  f.service.run=async()=>{actions.push('run');await gate.promise;return {token:f.newToken};};
+  const auth={accountKey:identity(f.oldToken).key};
+  const jobs=Array.from({length:20},()=>f.service.recover(auth));
+  await until(()=>actions.includes('run'));
+  assert.deepEqual(actions,['begin','run']);
+  gate.resolve();await Promise.all(jobs);
+  assert.deepEqual(actions,['begin','run','end']);
+});
+
+test('定时检测到失效时，验证等待期间始终保持活动记录',async()=>{
+  const f=fixture(),actions=[],gate=deferred();
+  await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.activity={begin(){actions.push('begin');return ()=>actions.push('end');}};
+  f.service.run=async()=>{actions.push('run');await gate.promise;return {token:f.newToken};};
+  await f.service.checkExpired();await until(()=>actions.includes('run'));
+  assert.deepEqual(actions,['begin','run']);
+  gate.resolve();await until(()=>actions.includes('end'));
+  assert.deepEqual(actions,['begin','run','end']);
+});
+
+test('活动记录无法保存时，不触发自动登录或验证',async()=>{
+  const f=fixture();let ran=false;
+  await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.activity={begin(){throw Object.assign(new Error('写盘失败'),{code:'WATCHDOG_UNAVAILABLE'});}};
+  f.service.run=async()=>{ran=true;};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key}),error=>error.code==='WATCHDOG_UNAVAILABLE');
+  assert.equal(ran,false);assert.equal(f.service.status,'看门狗状态无法保存，自动登录未启动');
+});
+
+test('自动登录失败后释放活动记录，仍保留原有错误',async()=>{
+  const f=fixture(),actions=[];
+  await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.activity={begin(){actions.push('begin');return ()=>actions.push('end');}};
+  f.service.run=async()=>{throw new Error('模拟登录失败');};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key}),/模拟登录失败/);
+  assert.deepEqual(actions,['begin','end']);
+});
+
 test('切换聚水潭账号后不会使用旧账号密码登录',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   const other={accountKey:identity(jwt('other',100)).key};

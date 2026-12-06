@@ -7,6 +7,7 @@ import {spawn,execFile} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {promisify} from 'node:util';
+import writeFileAtomic from 'write-file-atomic';
 import {identity} from '../src/live-fetch.js';
 import {RemoteClient} from '../src/remote-client.js';
 import {StoreProgressReporting} from '../src/store-progress-reporting.js';
@@ -141,6 +142,46 @@ test('a partially processed or uncertain store is never reported as completed',a
   const second=JSON.parse(await fs.readFile(path.join(folder,profile+'-'+task+'-12.json'),'utf8'));
   assert.equal(first.last.status,'completed');assert.equal(second.last.status,'paused');
   assert.equal(second.last.completedCount,1);assert.equal(second.last.totalCount,2);reporter.close();
+});
+
+test('Windows 临时占用进度文件时，重试后保存店铺终态',async t=>{
+  const root=await temp(t),store=memoryStore();let remaining=2,attempts=0;
+  const reporter=new StoreProgressReporting({store,directoryFor:key=>path.join(root,key),waitBeforeRetry:async()=>{},
+    clientFactory:()=>({async storeProgress(){throw new Error('offline');}}),
+    writeAtomic:async(file,data,options)=>{
+      if(JSON.parse(data).last.status==='paused'){
+        attempts++;
+        if(remaining-->0)throw Object.assign(new Error('文件暂时被占用'),{code:'EPERM'});
+      }
+      return writeFileAtomic(file,data,options);
+    }});
+  await reporter.progress(task,{shopId:'12',shopName:'待确认的店',phase:'publish',completed:1,total:2,uncertain:1,deferred:0});
+  await reporter.task({taskId:task,targets:[{shopId:'12'}],outcome:{status:'stopped',tasks:[{shopId:'12',status:'uncertain'}]}});
+  const saved=await readOnlyFile(root);
+  assert.equal(attempts,3);assert.equal(saved.last.status,'paused');assert.equal(saved.pending.status,'paused');
+  await reporter.close();
+});
+
+test('进度持续写入失败时保留其他店结果，并在后续巡检恢复后补写',async t=>{
+  const root=await temp(t),store=memoryStore();let fail=true,now=Date.now();
+  const reporter=new StoreProgressReporting({store,directoryFor:key=>path.join(root,key),now:()=>now,waitBeforeRetry:async()=>{},
+    clientFactory:()=>({async storeProgress(){throw new Error('offline');}}),
+    writeAtomic:async(file,data,options)=>{
+      if(fail&&file.endsWith('-12.json')&&JSON.parse(data).last.status==='paused')
+        throw Object.assign(new Error('文件仍被占用'),{code:'EPERM'});
+      return writeFileAtomic(file,data,options);
+    }});
+  await reporter.progress(task,{shopId:'11',phase:'publish',completed:2,total:2});
+  await reporter.progress(task,{shopId:'12',phase:'publish',completed:1,total:2,uncertain:1,deferred:0});
+  const outcome={status:'stopped',tasks:[{shopId:'11',status:'success'},{shopId:'12',status:'uncertain'}]};
+  await assert.rejects(reporter.task({taskId:task,targets:[{shopId:'11'},{shopId:'12'}],outcome}),{code:'EPERM'});
+  const folder=path.join(root,accountKey,'store-progress');
+  const read=async shop=>JSON.parse(await fs.readFile(path.join(folder,profile+'-'+task+'-'+shop+'.json'),'utf8'));
+  assert.equal((await read('11')).last.status,'completed');
+  assert.equal((await read('12')).last.status,'working');
+  fail=false;now+=12000;await reporter.tick();
+  assert.equal((await read('12')).last.status,'paused');
+  await reporter.close();
 });
 
 test('fifty independent stores survive outages, stopping one and adding another',async t=>{
