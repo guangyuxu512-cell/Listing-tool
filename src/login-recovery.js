@@ -10,6 +10,10 @@ import {RETRY_DELAY_MS} from './verification-auto.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
 const profilePattern=/^[a-f0-9]{32}$/i;
+const isLoginPage=page=>{
+  try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}
+  catch{return false;}
+};
 const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
 
@@ -307,6 +311,15 @@ export class LoginRecovery {
 
   async closeOwned(port,profileId,secret,setting){
     if(!setting?.owned||!setting.tabId)return;
+    // The user may have navigated the once-owned tab elsewhere. Never close a
+    // page after it leaves the platform, even if a later session read succeeds.
+    let page;
+    try{page=(await this.pages(port)).find(item=>item.id===setting.tabId);}
+    catch{return;}
+    if(!page||!isLoginPage(page)){
+      await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
+      return;
+    }
     let closed=false;
     try{
       const info=await browserJson(port,'/json/version');
@@ -407,6 +420,18 @@ export class LoginRecovery {
       }
       if(waitingReason?.security&&!submitted)this.setStatus(waitingReason.waitReason);
       let pages=await this.pages(port),page=pages.find(item=>item.id===tabId);
+      if(page&&!isLoginPage(page))page=null;
+      // Once a login has a recorded tab, another pre-existing tab is not a
+      // replacement. Observe the account while the original is unavailable,
+      // including after restart; never refresh or submit someone else's page.
+      if(!page&&(tabId||submitted||loginReopened||challengeAttempted)){
+        if(candidate)return finish(candidate);
+        if(++loops>=(challengePassed?60:12)&&!notified){
+          notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
+          await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
+        try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
+        continue;
+      }
       if(!page){
         page=pages.find(item=>{try{return new URL(item.url).origin==='https://account.scm121.com';}catch{return false;}});
         if(!page&&candidate)return finish(candidate);

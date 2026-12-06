@@ -203,6 +203,63 @@ test('登录状态读取尚未返回时不刷新或再次提交，即使空闲�
   assert.equal(value.token,f.newToken);assert.equal(reloads,0);assert.equal(submits,0);
 });
 
+test('原登录标签消失后不会接管其他标签，进程重启后仍保持原归属',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'original-tab'}));
+  let clock=1000,reloads=0,submits=0,opens=0;
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  const restored=()=>{
+    const service=new LoginRecovery({store:f.store,credentialsStore:f.credentialsStore,bitService:f.service.bitService,now:()=>clock});
+    let waits=0;
+    service.wait=async()=>{clock+=10000;if(++waits>14)service.close();await tick();};
+    service.pages=async()=>[{id:'other-tab',url:'https://account.scm121.com/login'}];
+    service.readCandidate=async()=>null;service.loginCookie=async()=>({state:'absent'});
+    service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+    service.connectPage=async()=>({evaluate:async expr=>{
+      if(expr.includes('function loginPageState'))return {kind:'form',submitting:false};
+      if(expr.includes('function submitLoginForm')){submits++;return 'submitted';}
+      throw new Error('unexpected expression');
+    },send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+    service.createPage=async()=>{opens++;return 'new-tab';};
+    return service;
+  };
+  for(let i=0;i<2;i++){
+    await assert.rejects(restored().recover(auth),error=>error.code==='STOPPED');
+    const saved=(await f.credentialsStore.read()).autoLogin[profile];
+    assert.equal(saved.tabId,'original-tab');assert.equal(saved.owned,true);assert.equal(saved.submitted,true);
+  }
+  assert.equal(reloads,0);assert.equal(submits,0);assert.equal(opens,0);
+});
+
+test('旧登录已提交但未记录原标签时，不推测其他标签属于该登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:false,tabId:''}));
+  let waits=0,connects=0,opens=0;
+  f.service.pages=async()=>[{id:'other-tab',url:'https://account.scm121.com/login'}];
+  f.service.readCandidate=async()=>null;
+  f.service.connectPage=async()=>{connects++;throw new Error('不应接管其他标签');};
+  f.service.createPage=async()=>{opens++;return 'new-tab';};
+  f.service.wait=async()=>{if(++waits>14)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key}),error=>error.code==='STOPPED');
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.tabId,'');assert.equal(saved.submitted,true);assert.equal(connects,0);assert.equal(opens,0);
+});
+
+test('原登录标签导航到其他网站后，只确认会话且不操作或关闭该标签',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
+  let checks=0,connects=0,opens=0;
+  f.service.pages=async()=>[{id:'tab',url:'https://example.org/'}];
+  f.service.readCandidate=async()=>++checks>=3?{token:f.newToken,accountKey:identity(f.oldToken).key}:null;
+  f.service.connectPage=async()=>{connects++;throw new Error('不应操作其他网站');};
+  f.service.createPage=async()=>{opens++;return 'new-tab';};
+  f.service.wait=async()=>tick();
+  const value=await f.service.recover({token:f.oldToken,accountKey:identity(f.oldToken).key});
+  assert.equal(value.token,f.newToken);assert.equal(connects,0);assert.equal(opens,0);
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.owned,false);assert.equal(saved.tabId,'');assert.equal(saved.submitted,false);
+});
+
 test('其他标签出现验证时不刷新或重复提交登录',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab'}));
