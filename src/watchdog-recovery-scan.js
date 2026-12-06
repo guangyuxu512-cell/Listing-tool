@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 
 const profile = /^[a-f0-9]{32}$/;
 const account = /^[a-f0-9]{64}$/;
@@ -61,6 +62,36 @@ export function unresolvedJob(job) {
   return !!job.autoResume && rows.some(row => row.status === 'queued');
 }
 
+// A migrated journal may supersede an old *job status* only when every old
+// product is already terminal and the same task is present, unchanged, in
+// the same account's completed journal. It never erases old pending rows.
+function completedMigration(legacy,current,owner) {
+  if(typeof legacy.id!=='string'||!legacy.id||current?.id!==legacy.id||current?.accountKey!==owner||
+    !['finished','stopped','error'].includes(current.status)||!Array.isArray(current.tasks)||
+    !legacy.tasks.length||legacy.tasks.length!==current.tasks.length)return false;
+  if(unresolvedJob({...legacy,status:'finished',autoResume:false,pendingTasks:[]}) ||
+    unresolvedJob({...current,pendingTasks:[]}))return false;
+  const key=row=>{
+    if(!row||!['success','failed'].includes(row.status)||(row.accountKey&&row.accountKey!==owner)||
+      !String(row.shopId||'')||!String(row.productId||''))return '';
+    return JSON.stringify([String(row.shopId),String(row.productId)]);
+  };
+  const present=new Map();
+  for(const row of current.tasks){const id=key(row);if(!id||present.has(id))return false;present.set(id,row);}
+  const evidence=row=>({status:row.status,attempted:row.attempted??null,progressId:String(row.progressId||''),
+    groupId:String(row.groupId||''),productVersion:String(row.productVersion||''),message:String(row.message||''),
+    result:row.result??null,carrier:row.carrier??null,receipt:row.receipt??null,
+    receiptSubmittedAt:row.receiptSubmittedAt??null,receiptProblemCode:row.receiptProblemCode??null,
+    issueDetails:row.issueDetails??null});
+  const seen=new Set();
+  for(const row of legacy.tasks){
+    const id=key(row),match=present.get(id);
+    if(!id||seen.has(id)||!match||!isDeepStrictEqual(evidence(row),evidence(match)))return false;
+    seen.add(id);
+  }
+  return true;
+}
+
 // Only live state and account journals count. Old update/backup directories are
 // intentionally not traversed. An unreadable live record is never assumed safe.
 export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
@@ -86,16 +117,8 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
     if (legacy) {
       if (!Array.isArray(legacy.tasks) || (legacy.pendingTasks!==undefined && !Array.isArray(legacy.pendingTasks))) return true;
       const owner=legacy.accountKey||legacyOwner;
-      // An unrelated newer journal is not proof that a legacy task was copied
-      // or resolved. Only a matching job and account can supersede that copy.
-      const migrated=key=>{
-        const current=accountJobs.get(key);
-        return typeof legacy.id==='string' && !!legacy.id && current?.id===legacy.id && current?.accountKey===key;
-      };
-      const remaining=(legacy.pendingTasks||[]).filter(row=>!migrated(row?.accountKey||owner));
-      const current=migrated(owner)?{...legacy,status:'finished',autoResume:false,tasks:[],pendingTasks:remaining}:
-        {...legacy,pendingTasks:remaining};
-      if (unresolvedJob(current)) return true;
+      const view=completedMigration(legacy,accountJobs.get(owner),owner)?{...legacy,status:'finished'}:legacy;
+      if (unresolvedJob(view)) return true;
     }
     for (const item of accounts) {
       const dir=path.join(root,'account-jobs',item.name);
