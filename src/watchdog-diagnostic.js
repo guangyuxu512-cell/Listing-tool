@@ -10,7 +10,8 @@ export function writeDiagnosticMarker({directory,appRoot,executablePath,appVersi
   if(fs.realpathSync.native(appRoot).toLowerCase()!==fs.realpathSync.native(expectedRoot).toLowerCase())
     throw new Error('发行目录无效');
   const pkg=JSON.parse(fs.readFileSync(path.join(appRoot,'package.json'),'utf8'));
-  if(pkg.name!=='jushuitan-douyin-publisher'||pkg.version!==appVersion||pkg.main!=='dist/main.cjs')
+  if(pkg.name!=='jushuitan-douyin-publisher'||pkg.version!==appVersion||pkg.main!=='dist/main.cjs'||
+    pkg.siyuWatchdogDiagnostic!==1)
     throw new Error('发行版本无效');
   if(!Number.isSafeInteger(processId)||processId<=0||!Number.isFinite(processStartedAt)||processStartedAt<=0)
     throw new Error('进程身份无效');
