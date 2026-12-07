@@ -44,10 +44,10 @@ async function browserJson(port,path){
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
-    allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',
+    allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
     openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -536,7 +536,8 @@ export class LoginRecovery {
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
       emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
-      challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0;
+      challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0,
+      maintenanceReady=!this.requireLegacyReservation,maintenanceReservationMade=false;
     const reportChallenge=(status,observedAt)=>{
       if(status==='unknown'){riskObserved=false;lastRiskObservation=0;}
       const expected={profileId,accountKey:auth.accountKey,secret:state.vendor.secret};
@@ -692,6 +693,12 @@ export class LoginRecovery {
           // successful login: the new challenge still has to be completed.
           const advancedPrompt=challenge&&challengeAttempted&&!challengePassed&&differentPrompt&&
             (freshAccount||waitingReason?.security&&waitingReason.freshSession);
+          // A new risk challenge on an authenticated newer session can be
+          // the provider's next step even when the previous verdict was lost.
+          // Do not allow that transition before this maintenance run has
+          // reserved the original attempt or without a different image.
+          if(!maintenanceReady&&maintenanceReservationMade&&advancedPrompt&&waitingReason?.security&&
+            waitingReason.freshSession&&snapshot.key&&challengeKey&&snapshot.key!==challengeKey)maintenanceReady=true;
           const unresolvedPrompt=challengeAttempted&&!challengePassed&&!(freshAccount&&unchangedPrompt);
           if(candidate&&!(challenge&&(isNewChallenge(snapshot)||unresolvedPrompt||advancedPrompt)))return finish(candidate);
           // An explicitly expired challenge, or a blocked challenge that has
@@ -712,7 +719,7 @@ export class LoginRecovery {
           const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
             (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
-          const reopenDue=!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
+          const reopenDue=maintenanceReady&&!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
             this.now()>=nextCookieCheckAt;
           if(reopenDue){
             nextCookieCheckAt=this.now()+5000;
@@ -771,7 +778,7 @@ export class LoginRecovery {
             this.setStatus('聚水潭登录失败，请检查账号密码');
             if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
           }
-          if(view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
+          if(maintenanceReady&&view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
             let canSubmit=true;
             if(loginReopened){
               // Recheck other pages and the account immediately before the
@@ -811,9 +818,9 @@ export class LoginRecovery {
           }
           let attemptedNow=false,retry=false,cookie=null;
           const retryWait=['blocked','not_attempted'].includes(challengeOutcome)?RETRY_DELAY_MS:LOGIN_UNKNOWN_RETRY_MS;
-          const retryDue=challenge&&challengeAttempted&&!challengePassed&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&
+          const retryDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&
             this.now()-challengeAt>=retryWait&&!candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
-          const reloadDue=challenge&&challengeAttempted&&!challengePassed&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&
+          const reloadDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&
             challengeOutcome==='blocked'&&!challengeReloaded&&this.now()-challengeAt>=RETRY_DELAY_MS&&
             !candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
           if(retryDue||reloadDue){
@@ -831,7 +838,7 @@ export class LoginRecovery {
             }
             if(cookie.state!=='absent')this.setStatus('验证结果待确认，正在检查登录');
           }
-          const newChallenge=canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES);
+          const newChallenge=maintenanceReady&&(canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES));
           let legacyRetry=false;
           // Older builds did not retain why the last attempt was not executed.
           // Permit one additional attempt only for this same hidden challenge;
@@ -849,6 +856,7 @@ export class LoginRecovery {
                 !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
               await this.remember(profileId,setting.secret,{legacyRenderRetryUsed:true},auth.accountKey);
               legacyRenderRetryUsed=true;legacyRetry=this.consumeLegacyRenderRetry(profileId)===true;
+              maintenanceReservationMade=legacyRetry;
             }
           }
           if(this.runSliderAttempt&&(newChallenge||retry||legacyRetry)){
@@ -870,6 +878,7 @@ export class LoginRecovery {
             challengeReason=result.status==='not_attempted'&&typeof result.reason==='string'?result.reason.slice(0,120):'';
             await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason});
             if(result.status==='passed'){
+              maintenanceReady=true;
               challengePassed=true;loops=0;nextReadAt=0;waitingReason=null;readSlot=null;
               this.lastInvalidToken='';this.lastInvalidUntil=0;
               await this.remember(profileId,setting.secret,{challengePassed:true});

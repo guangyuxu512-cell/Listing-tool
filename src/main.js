@@ -18,7 +18,10 @@ import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.j
 import {WatchdogWindows} from './watchdog-windows.js';
 import {writeDiagnosticMarker} from './watchdog-diagnostic.js';
 import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
-import {legacyRenderRetryProfile} from './login-retry-option.js';
+import {legacyRenderRetryProfile,loginMaintenanceRequested} from './login-retry-option.js';
+import {runLoginMaintenance} from './login-maintenance.js';
+import {LoginRecovery} from './login-recovery.js';
+import {BitBrowserService} from './bitbrowser-service.ts';
 import designTokens from '../ui/theme-tokens.cjs';
 
 app.setName('jushuitan-douyin-publisher');
@@ -30,6 +33,7 @@ const singleInstance=app.requestSingleInstanceLock();
 if(!singleInstance)app.exit(0);
 const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
 const legacyRetryPermit={profileId:legacyRenderRetryProfile(process.argv),consumed:false};
+const loginMaintenance=loginMaintenanceRequested(process.argv);
 
 const workspaces=new Map(),profileClaims=new Set();
 let publishCoordinator,watchdogActivity,watchdogWindows;
@@ -204,7 +208,11 @@ app.whenReady().then(async()=>{
     await rootWindow.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent(html));
     return;
   }
-  dataRoot=app.getPath('userData');rootStore=new StateStore(dataRoot,safeStorage);
+  if(loginMaintenance&&!legacyRetryPermit.profileId)throw new Error('登录维护参数无效');
+  dataRoot=app.getPath('userData');
+  if(loginMaintenance&&!fs.existsSync(path.join(dataRoot,'publisher-state.json')))
+    throw new Error('登录维护配置不存在');
+  rootStore=new StateStore(dataRoot,safeStorage);
   const old=await rootStore.read();
   try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}
   const processStartedAt=Date.now()/1000-process.uptime();
@@ -224,6 +232,30 @@ app.whenReady().then(async()=>{
   } catch {
     console.error('看门狗活动状态不可用，暂不启动上架任务');
     watchdogActivity={begin(){throw Object.assign(new Error('看门狗状态无法保存，任务未启动'),{code:'WATCHDOG_UNAVAILABLE'});}};
+  }
+  if(loginMaintenance){
+    // Keep the one-off recovery separate from all task, remote and UI startup.
+    // No renderer means it cannot accidentally dispatch work while testing.
+    const keepAlive=setInterval(()=>{},30000);
+    try{
+      await runLoginMaintenance({profileId:legacyRetryPermit.profileId,rootStore,activity:watchdogActivity,
+        openProfile:async(id,connections)=>{
+          const directory=path.join(dataRoot,'browser-profiles',id),file=path.join(directory,'publisher-state.json');
+          const folder=fs.lstatSync(directory),saved=fs.lstatSync(file);
+          const expected=path.join(fs.realpathSync.native(dataRoot),'browser-profiles',id);
+          if(!folder.isDirectory()||folder.isSymbolicLink()||!saved.isFile()||saved.isSymbolicLink()||
+            fs.realpathSync.native(directory).toLowerCase()!==expected.toLowerCase())
+            throw new Error('维护窗口配置路径无效');
+          return new StateStore(directory,safeStorage,{bit:connections.bit,cloud:connections.cloud});
+        },
+        makeBitService:store=>async()=>{const state=await store.read();
+          return new BitBrowserService(()=>({port:state.bit.port,token:state.bit.key?store.decrypt(state.bit.key):null}));},
+        makeRecovery:options=>new LoginRecovery(options),
+        runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
+        onStatus:status=>console.log('LOGIN_MAINTENANCE_STATUS='+safeMessage(status))});
+      console.log('LOGIN_MAINTENANCE_RESULT=authenticated');
+    }finally{clearInterval(keepAlive);}
+    app.quit();return;
   }
   try {watchdogWindows=new WatchdogWindows(processIdentity);}
   catch {watchdogWindows=null;console.error('窗口状态暂无法上报看门狗');}
