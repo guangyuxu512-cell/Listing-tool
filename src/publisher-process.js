@@ -10,8 +10,8 @@ import {stopReason as describeStop} from './job-stop-reason.js';
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
 export class PublisherProcess {
-  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
-    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
+  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,mayAutoVerify,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
+    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,mayAutoVerify,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
     this.stopRequested=false;this.job=null;this.child=null;
     this.pending=new Map();this.leases=new Map();this.extraJobs=new Map();
   }
@@ -121,13 +121,16 @@ export class PublisherProcess {
           if(extra){this.extraJobs.delete(message.jobKey);if(error)extra.reject(error);else extra.resolve(message.job);}
         }
         else if(message?.type==='verification')this.onVerification?.(message.state);
+        else if(message?.type==='verification-permission'){
+          Promise.resolve().then(()=>this.mayAutoVerify?.()).then(value=>reply(message.id,value===true),()=>reply(message.id,false));
+        }
         else if(message?.type==='vendor-rate-limited')this.onRateLimited?.();
         else if(message?.type==='verification-failed'){
           Promise.resolve().then(()=>this.onVerificationFailure?.(message.reason)).catch(()=>{}).finally(()=>reply(message.id,true));
         } else if(message?.type==='vendor-fetch'){
           const controller=new AbortController();this.pending.set(message.id,controller);
           Promise.resolve().then(async()=>{
-            if(typeof this.vendorFetch!=='function')throw new Error('聚水潭连接不可用');
+            if(typeof this.vendorFetch!=='function')throw Object.assign(new Error('聚水潭连接不可用'),{code:'AUTH',beforeRequest:true});
             const response=await this.vendorFetch(message.url,{...message.options,signal:controller.signal});
             let body,invalid=false;try{body=await response.json();}catch{invalid=true;}
             const status=Number(response.status)||(response.ok?200:500);

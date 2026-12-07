@@ -24,6 +24,12 @@ function fixture({matching=true,success=true,status=200}={}){
   return {session,commands,notices,stats:()=>({opens,closed})};
 }
 
+test('同窗口登录验证结果待确认时，不打开详情验证页',async()=>{
+  const f=fixture();f.session.canAutomateVerification=async()=>false;
+  await assert.rejects(waitForVerifiedDetail(f.session,body),error=>error.code==='10209998'&&error.beforeRequest===true);
+  assert.deepEqual(f.stats(),{opens:0,closed:0});assert.deepEqual(f.commands,[]);
+});
+
 test('返回平台验证页成功读取的同一商品详情',async()=>{
   const f=fixture();
   const response=await waitForVerifiedDetail(f.session,body);

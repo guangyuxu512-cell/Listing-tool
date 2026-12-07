@@ -1,3 +1,4 @@
+import {setTimeout as delay} from 'node:timers/promises';
 import {listShops} from './shops.js';
 
 const profilePattern = /^[a-f0-9]{32}$/;
@@ -16,28 +17,52 @@ export function sessionObservation(error) {
 // observation is rechecked against the same window and stored login.
 export class SessionObserver {
   constructor({store, vendorAuth, windows, queue, boundProfile = null, isBusy = () => false, readShops = listShops,
-    onExpired = () => {}, now = () => Date.now(), intervalMs = PROBE_INTERVAL, busyRetryMs = BUSY_RETRY}) {
-    Object.assign(this, {store, vendorAuth, windows, queue, boundProfile, isBusy, readShops, onExpired, now, intervalMs, busyRetryMs});
+    onExpired = () => {}, onValidated = () => {}, observationEpoch = () => 0, hasPendingVerification = () => false,
+    reserveExpiredObservation = () => () => {}, onExpiredObserved = () => true, onExpiredObservationUnknown = () => false,
+    now = () => Date.now(), intervalMs = PROBE_INTERVAL, busyRetryMs = BUSY_RETRY, sleep = delay, observationWaitMs = 250,
+    observationDeadlineMs = 5000}) {
+    Object.assign(this, {store, vendorAuth, windows, queue, boundProfile, isBusy, readShops, onExpired,onValidated,
+      observationEpoch,hasPendingVerification,reserveExpiredObservation,onExpiredObserved,onExpiredObservationUnknown,
+      now, intervalMs, busyRetryMs,sleep,observationWaitMs,observationDeadlineMs});
     this.closed = false; this.timer = null; this.pending = null; this.profileId = ''; this.secret = ''; this.generation = 0;
+    this.profileGeneration = 0; this.eventGeneration = 0; this.lastEventStatus = '';
     this.refreshRequested = false;
     this.observationTail = Promise.resolve();
+    this.closeController=new AbortController();
   }
 
-  async binding() {
+  async binding({signal}={}) {
     const state = await this.store.read();
+    // A timed-out read can finish much later. It must not register a window
+    // or publish a binding after its caller has stopped waiting.
+    if(this.closed||signal?.aborted)return null;
     const configured=String(state.vendor?.profileId || '').toLowerCase();
     const bound=String(this.boundProfile?.id || '').toLowerCase();
     const id = bound || configured;
+    const changedProfile=this.profileId!==id;
     if (this.profileId && this.profileId !== id) this.windows.remove(this.profileId);
     this.profileId = profilePattern.test(id) ? id : '';
+    if(changedProfile){++this.profileGeneration;++this.generation;}
     if (!this.profileId) { this.secret = ''; return null; }
     this.windows.register(id, configured===id ? state.vendor?.profileName : this.boundProfile?.name);
     const secret=(!bound || configured===bound) ? (state.vendor?.secret || '') : '';
-    if (this.secret !== secret) {
+    if (this.secret !== secret || changedProfile) {
       this.secret = secret; ++this.generation;
       this.windows.observe(id,'unknown',null);
     }
     return {id, secret};
+  }
+
+  async boundedObservation(operation){
+    const controller=new AbortController(),signal=this.closeController.signal;
+    let timer,stop;
+    const timeout=new Promise((_,reject)=>{
+      stop=()=>{controller.abort();reject(new Error('session observation stopped'));};
+      if(signal.aborted)stop();else signal.addEventListener('abort',stop,{once:true});
+      timer=setTimeout(()=>{controller.abort();reject(new Error('session observation timed out'));},this.observationWaitMs);
+    });
+    try{return await Promise.race([operation(controller.signal),timeout]);}
+    finally{clearTimeout(timer);signal.removeEventListener('abort',stop);controller.abort();}
   }
 
   start() {
@@ -71,38 +96,125 @@ export class SessionObserver {
     if (!before.secret) { this.windows.observe(before.id, 'unknown', null); return; }
     if (this.isBusy()) return 'busy';
     const generation = this.generation;
+    const profileGeneration=this.profileGeneration, eventGeneration=this.eventGeneration;
+    let releaseExpired,unresolvedExpired=false,expiredAuth,expiredDeadline=0;
     const run = async () => {
       if (this.closed || this.isBusy()) return {busy:true};
       let auth;
       try {
         auth = await this.vendorAuth({refresh:false});
+        const epoch=this.observationEpoch(before.id,auth.accountKey);
         await this.readShops(auth);
-        return {status:'valid',observedAt:new Date(this.now()).toISOString()};
-      } catch (error) { return {status:sessionObservation(error),auth,observedAt:new Date(this.now()).toISOString()}; }
+        return {status:'valid',auth,epoch,observedAt:new Date(this.now()).toISOString()};
+      } catch (error) {
+        const status=sessionObservation(error);
+        // Reserve synchronously as soon as a real read reports expiration.
+        // Binding validation happens below, while writes for this window wait.
+        if(status==='expired'&&auth?.accountKey){
+          expiredAuth=auth;
+          try{
+            releaseExpired=this.reserveExpiredObservation(auth,{profileId:before.id,secret:before.secret});
+            unresolvedExpired=typeof releaseExpired==='function';
+            if(unresolvedExpired)expiredDeadline=Date.now()+this.observationDeadlineMs;
+            if(!unresolvedExpired)this.onExpiredObservationUnknown(auth,{profileId:before.id,secret:before.secret});
+          }catch{
+            // The fallback is process-local and synchronous, so no await can
+            // admit a write after the real 401 was observed.
+            try{this.onExpiredObservationUnknown(auth,{profileId:before.id,secret:before.secret});}catch{}
+          }
+        }
+        return {status,auth,observedAt:new Date(this.now()).toISOString()};
+      }
     };
+    try {
     const result = this.queue ? await this.queue.add(run) : await run();
     if (result?.busy) return 'busy';
-    let after;
+    let after, unobservable=false;
     for (;;) {
       // An event can be awaiting an account check. Give it a chance to prove
       // its binding before an older in-flight probe can publish its result.
       const observations=this.observationTail;
-      await observations;
-      if (this.closed || generation !== this.generation) return;
-      after = await this.binding();
-      if (this.closed || generation !== this.generation) return;
-      if (observations===this.observationTail) break;
+      try {
+        const bounded=fn=>unresolvedExpired?this.boundedObservation(fn):fn();
+        await bounded(()=>observations);
+        if (this.closed) return;
+        if(profileGeneration!==this.profileGeneration){unresolvedExpired=false;return;}
+        if(result?.status!=='expired'&&eventGeneration!==this.eventGeneration)return;
+        after = await bounded(signal=>this.binding({signal}));
+        if (this.closed) return;
+        if(profileGeneration!==this.profileGeneration){unresolvedExpired=false;return;}
+        if(result?.status!=='expired'&&eventGeneration!==this.eventGeneration)return;
+        if (observations!==this.observationTail) continue;
+        if (!after || before.id !== after.id) {
+          if (after) this.windows.observe(after.id, 'unknown', null);
+          unresolvedExpired=false;
+          return 'busy';
+        }
+        if(before.secret!==after.secret){
+          // Re-encryption alone does not make a 401 stale. Require the same
+          // actual account and token; a replacement token must never be fenced.
+          if(result?.status!=='expired'||!result.auth?.token||!result.auth?.accountKey){unresolvedExpired=false;return 'busy';}
+          if(!after.secret){unresolvedExpired=false;return 'busy';}
+          const saved=JSON.parse(this.store.decrypt(after.secret));
+          const current=await bounded(()=>this.vendorAuth({refresh:false}));
+          const stable=await bounded(signal=>this.binding({signal}));
+          if(this.closed)return;
+          if(profileGeneration!==this.profileGeneration){unresolvedExpired=false;return;}
+          if(!stable||stable.id!==after.id){unresolvedExpired=false;return 'busy';}
+          if(stable.secret!==after.secret||observations!==this.observationTail)continue;
+          if(saved?.token!==result.auth.token||current?.token!==result.auth.token||
+            current.accountKey!==result.auth.accountKey){unresolvedExpired=false;return 'busy';}
+          after=stable;
+        }else if(generation!==this.generation&&result?.status!=='expired')return;
+        if(result?.status==='valid'){
+          try{if(this.isBusy()||this.hasPendingVerification(after.id)!==false)return 'busy';}
+          catch{return 'busy';}
+          try{this.onValidated(result.auth,{profileId:after.id,secret:after.secret},result.epoch);}catch{}
+        }
+        if(result?.status==='expired' && result.auth){
+          // A synchronous final check and fence must complete before the
+          // reservation can be released. Throw means unknown, not stale.
+          if(this.onExpiredObserved(result.auth,{profileId:after.id,secret:after.secret})===false){unresolvedExpired=false;return 'busy';}
+          unresolvedExpired=false;
+        }
+        break;
+      } catch(error) {
+        if(this.closed)return;
+        if(result?.status!=='expired'||typeof releaseExpired!=='function')throw error;
+        if(Date.now()>=expiredDeadline)return;
+        if(!unobservable){
+          try{this.windows.observe(before.id,'unknown',null);}catch{}
+          unobservable=true;
+        }
+        // An update may be queued between read() and readCurrent(). Keep the
+        // window fenced until a subsequent check can prove its actual token.
+        try{await this.sleep(250,undefined,{signal:this.closeController.signal});}
+        catch{if(!this.closed)throw error;}
+        if(this.closed)return;
+      }
     }
-    if (!after || before.id !== after.id || before.secret !== after.secret) {
-      if (after) this.windows.observe(after.id, 'unknown', null);
-      return 'busy';
-    }
-    this.windows.observe(after.id, result?.status || 'unknown', result?.observedAt || null);
-    if(result?.status==='expired' && result.auth && !this.isBusy()) {
+    // A newer accepted observation owns the display. A valid event cannot
+    // remain visible when a real 401 for that same token has just fenced it:
+    // response order alone does not prove which authentication happened last.
+    try {
+      if(eventGeneration===this.eventGeneration)
+        this.windows.observe(after.id, result?.status || 'unknown', result?.observedAt || null);
+      else if(result?.status==='expired'&&this.lastEventStatus==='valid')
+        this.windows.observe(after.id, 'unknown', null);
+    } catch { /* status persistence must not prevent login recovery */ }
+    if(result?.status==='expired' && result.auth) {
       // Do not hold the shared probe queue while a user verifies a login.
       // The encrypted binding is rechecked again by the recovery service.
       try { Promise.resolve(this.onExpired(result.auth, {profileId:after.id, secret:after.secret})).catch(()=>{}); }
       catch { /* a later probe can retry */ }
+    }
+    } finally {
+      let canRelease=true;
+      if(unresolvedExpired&&expiredAuth){
+        try{canRelease=this.onExpiredObservationUnknown(expiredAuth,{profileId:before.id,secret:before.secret})!==false;}
+        catch{canRelease=false;}
+      }
+      try{if(canRelease&&typeof releaseExpired==='function')releaseExpired();}catch{}
     }
   }
 
@@ -120,10 +232,13 @@ export class SessionObserver {
         const current=await this.binding();
         if (!current || current.id!==binding.id || current.secret!==binding.secret || this.closed) return;
       }
+      if(status==='valid'){
+        try{if(this.hasPendingVerification(binding.id)!==false)return;}catch{return;}
+      }
       let accepted;
       try { accepted=this.windows.observe(binding.id, status, observedAt); }
       catch(error) { ++this.generation; throw error; }
-      if(accepted!==false)++this.generation;
+      if(accepted!==false){++this.generation;++this.eventGeneration;this.lastEventStatus=status;}
     });
     this.observationTail=next.catch(()=>{});
     return next;
@@ -136,7 +251,7 @@ export class SessionObserver {
   }
 
   close() {
-    this.closed = true; clearTimeout(this.timer); this.timer = null;
+    this.closed = true; this.closeController.abort(); clearTimeout(this.timer); this.timer = null;
     if (this.profileId) this.windows.remove(this.profileId);
   }
 }

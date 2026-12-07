@@ -59,7 +59,8 @@ export function shouldAttemptLoginChallenge({visible,key,attempted,passed,hidden
 // before deciding whether another bounded attempt is safe.
 export async function verifyLoginChallenge({cdp,runAttempt,isStopped=()=>false,sleep=delay,
   track=trackCaptchaAttemptVerdict,visible=sliderVisible,refresh=refreshSlider,
-  snapshot=loginChallengeSnapshot,origin='https://account.scm121.com',maxAttempts=AUTO_ATTEMPTS}){
+  snapshot=loginChallengeSnapshot,origin='https://account.scm121.com',maxAttempts=AUTO_ATTEMPTS,
+  refreshBeforeAttempt=true}){
   const tracker=track(cdp);let key='';
   const unsubscribe=cdp.onEvent(event=>tracker.observe(event));
   try{
@@ -68,12 +69,13 @@ export async function verifyLoginChallenge({cdp,runAttempt,isStopped=()=>false,s
     for(let attempt=0;attempt<limit;attempt++){
       if(isStopped())return {status:'stopped',key};
       if(!await visible(cdp,{origin}))return {status:'unconfirmed',key};
-      if(!await refresh(cdp,{origin,isStopped,sleep})){
+      if(refreshBeforeAttempt&&!await refresh(cdp,{origin,isStopped,sleep})){
         if(isStopped())return {status:'stopped',key};
         if(attempt+1<limit){await sleep(RETRY_DELAY_MS);continue;}
         return {status:'not_attempted',key,reason:'滑块刷新未完成'};
       }
-      // Refresh changes the image. Record the image actually used in this drag.
+      // Record the image actually used, including the bounded recovery path
+      // which deliberately does not refresh an already displayed challenge.
       let image;
       for(let elapsed=0;elapsed<=3000;elapsed+=100){
         image=await snapshot(cdp,{origin});
@@ -99,7 +101,7 @@ export async function verifyLoginChallenge({cdp,runAttempt,isStopped=()=>false,s
       if(outcome?.attempted===false){
         const reasons=new Set(['未发现可用的验证窗口','验证页面缩放无效','滑块轨道不可用','滑块轨道空间不足',
           '没有适合当前滑块的原始轨迹','验证轨迹无效','验证窗口已变化','验证控件位置无效',
-          '验证轨迹超出页面','验证图片或窗口无法可靠识别','验证测试组件不可用']);
+          '验证轨迹超出页面','验证图片或窗口无法可靠识别','验证测试组件不可用','同一窗口的验证组件仍在运行','登录状态已变化','登录设置已变化']);
         const reason=reasons.has(outcome.reason)?outcome.reason:'自动验证组件未能执行';
         if(attempt+1<limit){await sleep(RETRY_DELAY_MS);continue;}
         return {status:'not_attempted',key,reason};

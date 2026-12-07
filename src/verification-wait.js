@@ -27,9 +27,14 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
   onStatus = state=>session.onVerification?.(state)} = {}) {
   const ids = detailIds(body);
   if (!ids) throw verificationRequired();
+  const allowed=async()=>{
+    if(typeof session.canAutomateVerification!=='function')return true;
+    try{return await session.canAutomateVerification()===true;}catch{return false;}
+  };
   let page, unsubscribe, timer, interval, autoTask;
   try {
     checkStopped(session);
+    if(!await allowed())throw verificationRequired('登录验证结果待确认，当前窗口任务已暂停');
     page = existingPage || await session.openVerificationPage();
     checkStopped(session);
     const requests = new Map(), captcha=trackCaptchaAttemptVerdict(page.cdp);
@@ -87,8 +92,9 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
           if(visible&&!shown){shown=true;onStatus('automatic');}
           return visible;
         },
-        refresh:()=>refreshSlider(page.cdp,{isDone:()=>done,isStopped}),
-        runAttempt:()=>session.runSliderAttempt(page),verdict:captcha.verdict,
+        refresh:async()=>await allowed()&&refreshSlider(page.cdp,{isDone:()=>done,isStopped}),
+        runAttempt:async()=>{if(!await allowed())throw verificationRequired('登录验证结果待确认');
+          return session.runSliderAttempt(page);},verdict:captcha.verdict,
         beforeAttempt:()=>page.cdp.send('Runtime.evaluate',{expression:'void 0',returnByValue:true},3000),beginAttempt:captcha.beginAttempt,
         setReleaseBoundary:captcha.setReleaseBoundary,hasPending:captcha.hasPending,risks:()=>riskCount,
         reload:()=>page.cdp.send('Page.reload',{},8000),

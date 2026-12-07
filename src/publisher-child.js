@@ -6,7 +6,7 @@ import {PublisherRunner} from './publisher.js';
 import {runEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
-import {createVendorPacer} from './vendor-pacer.js';
+import {createVendorPacer,retryableRead} from './vendor-pacer.js';
 import {ParallelStoreRunner} from './parallel-store-runner.js';
 import {ConversionQueue} from './conversion-queue.js';
 import {ProductBatchCache} from './product-batch-cache.js';
@@ -77,8 +77,15 @@ async function start(input){
     session.isCancelled=()=>stopped||!!runner?.stopRequested;
     session.onVerification=state=>send({type:'verification',state});
     session.onVerificationFailure=reason=>parentRequest('verification-failed',{reason});
+    session.canAutomateVerification=()=>parentRequest('verification-permission').then(value=>value===true,()=>false);
     session.runSliderAttempt=page=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),{port:session.port,targetId:page.targetId});
-    rawFetcher=session.fetch.bind(session);
+    const direct=session.fetch.bind(session);
+    rawFetcher=async(url,options={})=>{
+      let vendor=false;try{vendor=new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com';}catch{}
+      // All platform writes pass through the parent workspace's account gate,
+      // including the legacy direct-browser worker path.
+      return vendor&&!retryableRead(url,options)?parentFetch(url,options):direct(url,options);
+    };
   }
   const pacer=createVendorPacer({lastStartedAt:input.vendorLastStartedAt,onLimited:()=>send({type:'vendor-rate-limited'})});
   const fetcher=useParentVendor?parentFetch:pacer.wrap(rawFetcher,{retryReads:true,isCancelled:()=>stopped||!!runner?.stopRequested,

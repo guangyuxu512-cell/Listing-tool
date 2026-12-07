@@ -34,7 +34,16 @@ test('单窗口登录维护不创建工作区或启动排队任务，也不操�
     },runSliderAttempt:()=>{throw new Error('unexpected slider');},
     activity:{begin:()=>{events.push('activity-begin');return ()=>events.push('activity-end');}}});
   assert.equal(result.token,token(a));assert.deepEqual(events,['open-target','activity-begin','recover-'+a,'activity-end','verify-shop']);
-  assert.equal(service.closed,true);assert.deepEqual(await first.read(),beforeFirst);assert.deepEqual(await root.read(),beforeRoot);
+  assert.equal(service.closed,true);assert.deepEqual(await first.read(),beforeFirst);
+  const afterRoot=await root.read();
+  // The shared credential store holds target A's login settings. Its durable
+  // verification fence is expected; B's account, queued work and all other
+  // settings must remain unchanged.
+  assert.equal(afterRoot.autoLogin[a].pendingLoginVerification,true);
+  assert.match(afterRoot.autoLogin[a].pendingLoginGeneration,/^[0-9a-f-]{36}$/);
+  delete afterRoot.autoLogin[a].pendingLoginVerification;
+  delete afterRoot.autoLogin[a].pendingLoginGeneration;
+  assert.deepEqual(afterRoot,beforeRoot);
 });
 
 test('目标不存在、标识不匹配或无法解密时不运行登录',async()=>{
