@@ -52,7 +52,7 @@ function profileName(window) {
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
-  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null}) {
+  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null}) {
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -126,16 +126,24 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
-  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,
-    onStatus:status=>{
+  const boundProfileId=String(boundProfile?.id||'').toLowerCase();
+  const allowedRetryProfile=id=>!boundProfileId||String(id).toLowerCase()===boundProfileId;
+  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,
+    allowLegacyRenderRetry:id=>allowedRetryProfile(id)&&!!legacyRenderRetryPermit?.profileId&&!legacyRenderRetryPermit.consumed&&
+      String(id).toLowerCase()===legacyRenderRetryPermit.profileId,
+    consumeLegacyRenderRetry:id=>{
+      if(!allowedRetryProfile(id)||!legacyRenderRetryPermit?.profileId||legacyRenderRetryPermit.consumed||
+        String(id).toLowerCase()!==legacyRenderRetryPermit.profileId)return false;
+      legacyRenderRetryPermit.consumed=true;return true;
+    },
+    onChallengeObservation:(status,expected,observedAt)=>sessionObserver?.observe(status,expected,observedAt),
+    onStatus:(status,observation)=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:login-state',{status});
       const expected={profileId:loginRecovery.pendingProfile,accountKey:loginRecovery.pendingAccount};
       if(status==='登录已恢复'){
-        void sessionObserver?.observe('valid',expected).catch(()=>{});
+        if(observation?.observedAt)void sessionObserver?.observe('valid',{...expected,secret:observation.secret},observation.observedAt).catch(()=>{});
+        else sessionObserver?.refreshSoon();
         setTimeout(()=>{retryResumeNow();startCarrierPreparation();},0);
-      }else if(['等待聚水潭登录验证','聚水潭要求安全验证，等待确认',
-        '聚水潭登录验证未通过，需要处理','聚水潭出现多次登录验证，需要处理'].includes(status)){
-        void sessionObserver?.observe('needs_verification',expected).catch(()=>{});
       }
     },
     notify:notifyLoginFailure});
@@ -146,14 +154,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending||loginRecovery.pending||
       localTasks.busy||remoteAgent?.executions?.size),
     onExpired:(auth,binding)=>loginRecovery.recover(auth,binding)});
-  function observeVerification(state,auth){
-    const expected={accountKey:auth?.accountKey};
+  function observeVerification(state,auth,profileId){
+    const expected={profileId,accountKey:auth?.accountKey,token:auth?.token};
     if(state==='waiting'||state==='automatic')void sessionObserver?.observe('needs_verification',expected).catch(()=>{});
     else if(state==='resolved')void sessionObserver?.observe('valid',expected).catch(()=>{});
   }
   const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
-    recoverLogin:auth=>loginRecovery.recover(auth),currentLogin:()=>loginRecovery.current,
-    onSessionStatus:(status,auth)=>sessionObserver?.observe(status,{accountKey:auth?.accountKey})});
+    recoverLogin:(auth,binding)=>loginRecovery.recover(auth,binding),currentLogin:()=>loginRecovery.current,
+    onSessionStatus:(status,auth,binding)=>sessionObserver?.observe(status,{...binding,accountKey:auth?.accountKey,token:auth?.token})});
   const vendorFetcher=async (...args)=>{await vendorPacerReady;return openVendorFetcher(...args);};
   const carrierPreparation=new CarrierPreparation({directoryFor,
     getAuth:async signal=>{
@@ -246,8 +254,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(!task.carrierLeaseId||!sharedCarrierLock)return false;
       try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
     };
-    const onVerification=state=>{
-      observeVerification(state,auth);
+    const onVerification=(state,observedAuth)=>{
+      observeVerification(state,observedAuth||auth,vendor.profileId);
       for(const target of [sender,...[...extraJobs.values()].map(item=>item.sender)])
         if(!target.isDestroyed())target.send('publisher:verification',{state});
     };
@@ -398,7 +406,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         shopIds:chosen.plan.map(target=>target.shop.id)});
       if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
       transport=await vendorFetcher(auth,{verification:{},isCancelled:()=>resumeCancelled||startCancelled||!!runner?.stopRequested,
-        onVerification:value=>{observeVerification(value,auth);if(!sender.isDestroyed())sender.send('publisher:verification',{state:value});}});
+        onVerification:(value,observedAuth)=>{observeVerification(value,observedAuth||auth,vendor.profileId);if(!sender.isDestroyed())sender.send('publisher:verification',{state:value});}});
       const api=new VendorApi(auth,transport.fetcher);
       job=await recoverPrevious({directory,api,accountKey:auth.accountKey});cancelled();
       chosen=restoreResumePlan(job,vendor.profileId);
@@ -650,7 +658,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:targets.map(t=>String(t.shopId))});
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
-        onVerification:state=>{observeVerification(state,auth);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+        onVerification:(state,observedAuth)=>{observeVerification(state,observedAuth||auth,vendor.profileId);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,[shops,groups]=await Promise.all([listShops(auth,fetcher),cloud.groups()]);
       const pools=new Map();
       const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,
@@ -717,7 +725,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
       ensureRunning();
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
-        onVerification:state=>{observeVerification(state,auth);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+        onVerification:(state,observedAuth)=>{observeVerification(state,observedAuth||auth,vendor.profileId);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
       const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
@@ -799,7 +807,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(localTaskId&&fs.existsSync(path.join(directory,'publisher-job.json')))
         throw Object.assign(new Error('店铺任务已有记录，结果待确认'),{requiresReview:true});
       transport=await vendorFetcher(auth,{verification:prepared.verification,isCancelled:()=>startCancelled||!!runner?.stopRequested,
-        onVerification:state=>{observeVerification(state,auth);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
+        onVerification:(state,observedAuth)=>{observeVerification(state,observedAuth||auth,vendor.profileId);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       if(startCancelled){prepared=null;return {started:false,stopped:true};}
       const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
       const carrierCandidates=carrierPreparationEnabled?

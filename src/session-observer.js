@@ -77,19 +77,27 @@ export class SessionObserver {
       try {
         auth = await this.vendorAuth({refresh:false});
         await this.readShops(auth);
-        return {status:'valid'};
-      } catch (error) { return {status:sessionObservation(error), auth}; }
+        return {status:'valid',observedAt:new Date(this.now()).toISOString()};
+      } catch (error) { return {status:sessionObservation(error),auth,observedAt:new Date(this.now()).toISOString()}; }
     };
     const result = this.queue ? await this.queue.add(run) : await run();
     if (result?.busy) return 'busy';
-    if (this.closed || generation !== this.generation) return;
-    const after = await this.binding();
-    if (this.closed || generation !== this.generation) return;
+    let after;
+    for (;;) {
+      // An event can be awaiting an account check. Give it a chance to prove
+      // its binding before an older in-flight probe can publish its result.
+      const observations=this.observationTail;
+      await observations;
+      if (this.closed || generation !== this.generation) return;
+      after = await this.binding();
+      if (this.closed || generation !== this.generation) return;
+      if (observations===this.observationTail) break;
+    }
     if (!after || before.id !== after.id || before.secret !== after.secret) {
       if (after) this.windows.observe(after.id, 'unknown', null);
       return 'busy';
     }
-    this.windows.observe(after.id, result?.status || 'unknown', new Date(this.now()).toISOString());
+    this.windows.observe(after.id, result?.status || 'unknown', result?.observedAt || null);
     if(result?.status==='expired' && result.auth && !this.isBusy()) {
       // Do not hold the shared probe queue while a user verifies a login.
       // The encrypted binding is rechecked again by the recovery service.
@@ -99,19 +107,23 @@ export class SessionObserver {
   }
 
   // Event observations supersede older in-flight probes for this workspace.
-  observe(status, expected = {}) {
-    ++this.generation;
+  observe(status, expected = {}, observedAt = new Date(this.now()).toISOString()) {
     const next=this.observationTail.then(async()=>{
       const binding = await this.binding();
       if (!binding || this.closed) return;
       if (expected.profileId && String(expected.profileId).toLowerCase()!==binding.id) return;
-      if (expected.accountKey) {
+      if (expected.secret && expected.secret!==binding.secret) return;
+      if (expected.accountKey || expected.token) {
         let auth;try{auth=await this.vendorAuth({refresh:false});}catch{return;}
-        if (auth.accountKey!==expected.accountKey) return;
+        if ((expected.accountKey && auth.accountKey!==expected.accountKey) ||
+            (expected.token && auth.token!==expected.token)) return;
         const current=await this.binding();
         if (!current || current.id!==binding.id || current.secret!==binding.secret || this.closed) return;
       }
-      this.windows.observe(binding.id, status, new Date(this.now()).toISOString());
+      let accepted;
+      try { accepted=this.windows.observe(binding.id, status, observedAt); }
+      catch(error) { ++this.generation; throw error; }
+      if(accepted!==false)++this.generation;
     });
     this.observationTail=next.catch(()=>{});
     return next;

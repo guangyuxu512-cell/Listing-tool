@@ -52,12 +52,15 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       return session;
     }
     const request=async (url,options={})=>{
+      const requestVendor=(await store.read()).vendor||{};
+      const binding=requestVendor.profileId&&requestVendor.secret?
+        {profileId:requestVendor.profileId,secret:requestVendor.secret}:null;
       const known=currentLogin?.();
       const use=known?.accountKey===auth.accountKey?known:null;
       const selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;
       let vendorOrigin=false;
       try{vendorOrigin=new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com';}catch{}
-      const notice=status=>{try{Promise.resolve(onSessionStatus?.(status,use||auth)).catch(()=>{});}catch{}};
+      const notice=status=>{try{Promise.resolve(onSessionStatus?.(status,use||auth,binding)).catch(()=>{});}catch{}};
       let response;
       try{response=await fetchDirect(url,selected);}
       catch(error){if(vendorOrigin&&!closed&&!isCancelled?.()&&!options.signal?.aborted)notice('unknown');throw error;}
@@ -65,7 +68,7 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       if(expired)notice('expired');
       else if(vendorOrigin&&response.status===403)notice('unknown');
       if(expired&&recoverLogin&&!closed&&!isCancelled?.()&&!options.signal?.aborted){
-        const recovery=recoverLogin(use||auth);
+        const recovery=recoverLogin(use||auth,binding);
         if(retryableRead(url,options)){
           const updated=await withSignal(recovery,options.signal);
           if(updated?.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化'),{code:'AUTH'});

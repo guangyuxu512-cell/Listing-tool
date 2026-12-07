@@ -23,7 +23,8 @@ export function detailIds(body) {
 
 // Observe the read ordinarily made by the platform's product page while the
 // user completes verification in BitBrowser.
-export async function waitForVerifiedDetail(session, body, {existingPage = null, retryOriginal = null} = {}) {
+export async function waitForVerifiedDetail(session, body, {existingPage = null, retryOriginal = null,
+  onStatus = state=>session.onVerification?.(state)} = {}) {
   const ids = detailIds(body);
   if (!ids) throw verificationRequired();
   let page, unsubscribe, timer, interval, autoTask;
@@ -68,7 +69,7 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
     await page.activate();
     checkStopped(session);
     const canAutomate=typeof session.runSliderAttempt==='function' && !!page.targetId;
-    session.onVerification?.(canAutomate?'checking':'waiting');
+    onStatus(canAutomate?'checking':'waiting');
     timer = setTimeout(() => settle({error:'等待聚水潭安全验证超时，任务已暂停'}), session.verificationTimeoutMs ?? 180000);
     interval = setInterval(() => { if (session.isCancelled?.()) settle({}); }, 250);
     if (!existingPage) {
@@ -83,7 +84,7 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
         ...(typeof session.verificationSleep==='function'?{sleep:session.verificationSleep}:{}),
         hasChallenge:async()=>{
           const visible=await sliderVisible(page.cdp);
-          if(visible&&!shown){shown=true;session.onVerification?.('automatic');}
+          if(visible&&!shown){shown=true;onStatus('automatic');}
           return visible;
         },
         refresh:()=>refreshSlider(page.cdp,{isDone:()=>done,isStopped}),

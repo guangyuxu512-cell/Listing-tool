@@ -21,6 +21,7 @@ const isOwnedLoginForm=page=>{
 };
 const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
+const CHALLENGE_OBSERVATION_MS=60000;
 const REJECTED_LOGIN_MESSAGES={password:'聚水潭账号或密码错误，请更新已保存的账号密码',
   account:'聚水潭账号不存在，请检查已保存的账号',locked:'聚水潭账号已锁定，请检查账号状态'};
 const pageSignature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
@@ -31,7 +32,7 @@ function stopped(){
 
 const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challengeHidden:false,
   challengeKey:'',challengeRounds:0,challengeAttempts:0,challengeAt:0,challengeOutcome:'',
-  challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:''});
+  challengeReason:'',legacyRenderRetryUsed:false,challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:''});
 
 async function browserJson(port,path){
   const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
@@ -42,20 +43,21 @@ async function browserJson(port,path){
 // One recovery is shared by all shops in a workspace. It never treats a form
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
-  constructor({store,credentialsStore,bitService,onStatus=()=>{},notify=()=>{},activity=null,
-    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,now=Date.now,runSliderAttempt,
+  constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
+    allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
+    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,notify,activity,openSession,fetchDirect,wait,now,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
     this.rejectedProbe=null;
   }
 
-  setStatus(status){
+  setStatus(status,observation){
     if(this.status===status)return;
     this.status=status;
-    try{this.onStatus(status);}catch{}
+    try{this.onStatus(status,observation);}catch{}
   }
 
   async notifyOnce(name,status){
@@ -70,6 +72,7 @@ export class LoginRecovery {
 
   async configure({username,password,agreed,disable=false}){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
+    if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)throw new Error('当前工作区的比特窗口已变化');
     if(!profilePattern.test(profileId)||!state.vendor?.secret)throw new Error('请先连接当前比特窗口的聚水潭账号');
     if(disable){
       this.controller?.abort();
@@ -85,7 +88,15 @@ export class LoginRecovery {
     const secret=this.credentialsStore.encrypt(JSON.stringify({username:username.trim(),password,agreed:true}));
     await this.credentialsStore.update(shared=>{
       shared.autoLogin ||= {};
-      shared.autoLogin[profileId]={secret,accountKey,enabled:true};
+      const previous=shared.autoLogin[profileId];
+      const pending=!!previous&&(previous.submitted===true||previous.challengeAttempted===true)&&
+        !REJECTED_LOGIN_MESSAGES[previous.loginRejected];
+      if(pending&&previous.accountKey!==accountKey)
+        throw new Error('原账号的登录结果尚未确认，暂不能切换自动登录');
+      // Re-saving credentials must not erase an in-flight submission or the
+      // durable one-time retry marker. An explicit rejection is terminal.
+      shared.autoLogin[profileId]=pending?{...previous,secret,accountKey,enabled:true}:
+        {submitted:false,secret,accountKey,enabled:true};
     });
     this.failedSecret='';this.rejectedProbe=null;this.controller?.abort();this.setStatus('已启用');
   }
@@ -121,9 +132,24 @@ export class LoginRecovery {
 
   async recover(auth,expectedBinding=null){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
+    if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)
+      throw Object.assign(new Error('当前工作区的比特窗口已变化'),{code:'AUTH'});
     if(!profilePattern.test(profileId)||!auth?.accountKey)throw Object.assign(new Error('聚水潭登录不可用'),{code:'AUTH'});
-    if(expectedBinding&&(expectedBinding.profileId!==profileId||expectedBinding.secret!==state.vendor.secret))
+    if(expectedBinding&&expectedBinding.profileId!==profileId)
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+    let replacement=null;
+    if(auth.token&&state.vendor.secret){
+      let saved,account;
+      try{saved=JSON.parse(this.store.decrypt(state.vendor.secret));account=identity(saved.token);}
+      catch{throw Object.assign(new Error('聚水潭登录信息无法读取'),{code:'AUTH'});}
+      if(saved.token!==auth.token){
+        if(account.key!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
+        replacement={...saved,accountKey:account.key,companyKey:account.companyKey};
+      }
+    }
+    if(expectedBinding&&expectedBinding.secret!==state.vendor.secret&&!replacement)
+      throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+    if(replacement)return replacement;
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
@@ -227,7 +253,8 @@ export class LoginRecovery {
 
   async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true}){
     if(candidate.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
-    const encrypted=this.store.encrypt(JSON.stringify(candidate));
+    const {observedAt,...savedCandidate}=candidate;
+    const encrypted=this.store.encrypt(JSON.stringify(savedCandidate));
     await this.store.update(next=>{
       if(next.vendor.profileId!==profileId||next.vendor.secret!==state.vendor.secret)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
@@ -242,9 +269,9 @@ export class LoginRecovery {
       await this.closeOwned(port,profileId,setting.secret,latest);
       if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
     }catch{}
-    this.current=candidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
-    this.setStatus('登录已恢复');
-    return candidate;
+    this.current=savedCandidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
+    this.setStatus('登录已恢复',{observedAt,secret:encrypted});
+    return savedCandidate;
   }
 
   // A login page can remain open after the platform has issued a new cookie.
@@ -304,12 +331,13 @@ export class LoginRecovery {
           this.lastInvalidToken=auth.token;this.lastInvalidUntil=Date.now()+15000;return null;
         }
         if(['10209998','RISK'].includes(String(error?.code||'')))return {waitReason:'聚水潭要求安全验证，等待确认',
-          security:true,freshSession:typeof expected.token==='string'&&!!expected.token&&auth.token!==expected.token};
-        if(String(error?.code||'')==='403')return {waitReason:'聚水潭账号权限或登录状态无法确认'};
-        return {waitReason:'聚水潭登录状态暂时无法确认'};
+          security:true,observedAt:new Date(this.now()).toISOString(),
+          freshSession:typeof expected.token==='string'&&!!expected.token&&auth.token!==expected.token};
+        if(String(error?.code||'')==='403')return {waitReason:'聚水潭账号权限或登录状态无法确认',observedAt:new Date(this.now()).toISOString()};
+        return {waitReason:'聚水潭登录状态暂时无法确认',observedAt:new Date(this.now()).toISOString()};
       }
       this.lastInvalidToken='';this.lastInvalidUntil=0;
-      return auth;
+      return {...auth,observedAt:new Date(this.now()).toISOString()};
     }finally{session.close();}
   }
 
@@ -366,6 +394,67 @@ export class LoginRecovery {
         !await this.otherChallengesClear(port,first,page.id))return false;
       return pageSignature(first)===pageSignature(await this.pages(port));
     }catch{return false;}
+  }
+
+  // Keep the actual selected tab unchanged. Chromium may suspend animations in
+  // a background login tab, so enable rendering only on this CDP connection.
+  async verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,requireAbsent=false}){
+    const stoppedNow=()=>signal.aborted||this.closed;
+    let focusRequested=false;
+    try{
+      if(snapshot.pageHidden||snapshot.renderReady===false){
+        focusRequested=true;
+        try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:true},3000);}
+        catch{return {status:'not_attempted',key:snapshot.key,reason:'后台验证页面无法渲染'};}
+      }
+      let current;
+      for(let elapsed=0;elapsed<=3000;elapsed+=100){
+        if(stoppedNow())throw stopped();
+        current=await this.probeChallenge(cdp,{origin});
+        if(!current.observed||!current.visible||
+          (snapshot.key&&current.key&&current.key!==snapshot.key))return {status:'unconfirmed',key:snapshot.key};
+        if(current.renderReady!==false&&current.pageHidden!==true)break;
+        if(elapsed<3000)try{await this.renderWait(100,undefined,{signal});}catch{throw stopped();}
+      }
+      if(current.renderReady===false||current.pageHidden===true)return {status:'not_attempted',key:snapshot.key,reason:'验证页面尚未显示'};
+      const latest=await this.store.read(),active=await this.settings(profileId);
+      if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+        !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+      if(requireAbsent){
+        const pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
+        let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+        if(!sameOrigin||(await this.loginCookie(cdp,auth)).state!=='absent'||
+          !await this.otherChallengesClear(port,pages,page.id)||pageSignature(pages)!==pageSignature(await this.pages(port)))
+          return {status:'unconfirmed',key:snapshot.key};
+        const final=await this.probeChallenge(cdp,{origin});
+        if(!final.observed||!final.visible||!final.key||final.key!==snapshot.key||final.renderReady===false||final.pageHidden===true)
+          return {status:'unconfirmed',key:snapshot.key};
+      }
+      const runAttempt=async({key}={})=>{
+        if(requireAbsent){
+          const expectedKey=key||snapshot.key,pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
+          let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+          if(!sameOrigin||!await this.otherChallengesClear(port,pages,page.id)||
+            pageSignature(pages)!==pageSignature(await this.pages(port)))throw new Error('验证状态待确认');
+          const latest=await this.store.read(),active=await this.settings(profileId);
+          if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+            !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+          if((await this.loginCookie(cdp,auth)).state!=='absent')throw new Error('验证状态待确认');
+          const final=await this.probeChallenge(cdp,{origin});
+          if(!final.observed||!final.visible||!final.key||final.key!==expectedKey||
+            final.renderReady===false||final.pageHidden===true||stoppedNow())throw new Error('验证状态待确认');
+          if((await this.loginCookie(cdp,auth)).state!=='absent')throw new Error('验证状态待确认');
+          const last=await this.store.read(),lastSetting=await this.settings(profileId);
+          if(last.vendor?.profileId!==profileId||last.vendor.secret!==state.vendor.secret||
+            !lastSetting?.enabled||lastSetting.secret!==setting.secret||lastSetting.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+        }
+        return this.runSliderAttempt({port,targetId:page.id});
+      };
+      return await this.verifyChallenge({cdp,origin,runAttempt,
+        isStopped:stoppedNow,maxAttempts:1});
+    }finally{
+      if(focusRequested)try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:false},3000);}catch{}
+    }
   }
 
   async createPage(port,profileId,secret){
@@ -442,9 +531,18 @@ export class LoginRecovery {
       challengeAttempts=Math.max(0,Number(setting.challengeAttempts)||(challengeAttempted?2:0)),
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
+      challengeReason=typeof setting.challengeReason==='string'?setting.challengeReason.slice(0,120):'',
+      legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
       emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
-      notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null;
+      notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
+      challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0,
+      maintenanceReady=!this.requireLegacyReservation,maintenanceReservationMade=false;
+    const reportChallenge=(status,observedAt)=>{
+      if(status==='unknown'){riskObserved=false;lastRiskObservation=0;}
+      const expected={profileId,accountKey:auth.accountKey,secret:state.vendor.secret};
+      try{Promise.resolve(this.onChallengeObservation(status,expected,observedAt)).catch(()=>{});}catch{}
+    };
     // Older releases did not identify their own submissions. Give an already
     // submitted, owned legacy login one bounded recovery if its page carries
     // a password-error notice; new submissions are marked before clicking.
@@ -464,7 +562,7 @@ export class LoginRecovery {
       passed:challengePassed,hidden:challengeHidden,lastKey:challengeKey,rounds:challengeRounds});
     const canAttempt=snapshot=>shouldAttemptLoginChallenge(challengeState(snapshot));
     const isNewChallenge=snapshot=>shouldAttemptLoginChallenge({...challengeState(snapshot),rounds:0});
-    for(;;){
+    try{for(;;){
       check();
       const currentState=await this.store.read();
       if(currentState.vendor?.profileId!==profileId||currentState.vendor.secret!==state.vendor.secret)
@@ -486,11 +584,18 @@ export class LoginRecovery {
         if(readSlot.error)throw readSlot.error;
         candidate=readSlot.value;readSlot=null;
         if(candidate?.waitReason){
+          if(candidate.security&&(!riskObserved||!lastRiskObservation||this.now()-lastRiskObservation>=CHALLENGE_OBSERVATION_MS)){
+            riskObserved=true;lastRiskObservation=this.now();reportChallenge('needs_verification',candidate.observedAt);
+          }
+          if(!candidate.security&&riskObserved&&!challengeObserved){riskObserved=false;reportChallenge('unknown',candidate.observedAt);}
           waitingReason=candidate;candidate=null;
           // Keep inspecting the page during a risk prompt, but don't call the
           // shop API every second while the provider is rejecting requests.
           nextReadAt=this.now()+5000;
-        }else{waitingReason=null;nextReadAt=0;}
+        }else{
+          if(!candidate&&riskObserved&&!challengeObserved){riskObserved=false;reportChallenge('unknown');}
+          waitingReason=null;nextReadAt=0;
+        }
       }
       check();
       if(waitingReason&&!submitted&&!waitingReason.security){
@@ -507,6 +612,7 @@ export class LoginRecovery {
       // replacement. Observe the account while the original is unavailable,
       // including after restart; never refresh or submit someone else's page.
       if(!page&&(tabId||submitted||loginReopened||challengeAttempted)){
+        if(challengeObserved){challengeObserved=false;lastChallengeObservation=0;reportChallenge('unknown');}
         if(candidate)return finish(candidate);
         if(++loops>=(challengePassed?60:12)&&!notified){
           notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
@@ -559,6 +665,11 @@ export class LoginRecovery {
           let origin='';try{origin=new URL(page.url).origin;}catch{}
           const snapshot=await this.probeChallenge(cdp,{origin});
           const challenge=snapshot.observed&&snapshot.visible;
+          if(snapshot.observed&&challenge&&(!challengeObserved||this.now()-lastChallengeObservation>=CHALLENGE_OBSERVATION_MS)){
+            challengeObserved=true;lastChallengeObservation=this.now();reportChallenge('needs_verification');
+          }else if(!challenge&&challengeObserved){
+            challengeObserved=false;lastChallengeObservation=0;reportChallenge('unknown');
+          }
           // The user may already have clicked the login button before the
           // recovery starts. A visible login challenge is an in-flight login.
           if(challenge&&!submitted){
@@ -582,6 +693,12 @@ export class LoginRecovery {
           // successful login: the new challenge still has to be completed.
           const advancedPrompt=challenge&&challengeAttempted&&!challengePassed&&differentPrompt&&
             (freshAccount||waitingReason?.security&&waitingReason.freshSession);
+          // A new risk challenge on an authenticated newer session can be
+          // the provider's next step even when the previous verdict was lost.
+          // Do not allow that transition before this maintenance run has
+          // reserved the original attempt or without a different image.
+          if(!maintenanceReady&&maintenanceReservationMade&&advancedPrompt&&waitingReason?.security&&
+            waitingReason.freshSession&&snapshot.key&&challengeKey&&snapshot.key!==challengeKey)maintenanceReady=true;
           const unresolvedPrompt=challengeAttempted&&!challengePassed&&!(freshAccount&&unchangedPrompt);
           if(candidate&&!(challenge&&(isNewChallenge(snapshot)||unresolvedPrompt||advancedPrompt)))return finish(candidate);
           // An explicitly expired challenge, or a blocked challenge that has
@@ -602,7 +719,7 @@ export class LoginRecovery {
           const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
             (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
-          const reopenDue=!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
+          const reopenDue=maintenanceReady&&!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
             this.now()>=nextCookieCheckAt;
           if(reopenDue){
             nextCookieCheckAt=this.now()+5000;
@@ -613,9 +730,9 @@ export class LoginRecovery {
               if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret)
                 throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
               loginReopened=true;submitted=false;challengeAttempted=false;challengePassed=false;challengeHidden=false;
-              challengeKey='';challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReloaded=false;challengeReloadedAt=0;
+              challengeKey='';challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReason='';challengeReloaded=false;challengeReloadedAt=0;
               await this.remember(profileId,setting.secret,{loginReopened,submitted,challengeAttempted,challengePassed,
-                challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,
+                challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,
                 challengeReloaded,challengeReloadedAt});
               check();
               const afterReserve=await this.store.read();
@@ -661,7 +778,7 @@ export class LoginRecovery {
             this.setStatus('聚水潭登录失败，请检查账号密码');
             if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
           }
-          if(view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
+          if(maintenanceReady&&view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
             let canSubmit=true;
             if(loginReopened){
               // Recheck other pages and the account immediately before the
@@ -701,9 +818,9 @@ export class LoginRecovery {
           }
           let attemptedNow=false,retry=false,cookie=null;
           const retryWait=['blocked','not_attempted'].includes(challengeOutcome)?RETRY_DELAY_MS:LOGIN_UNKNOWN_RETRY_MS;
-          const retryDue=challenge&&challengeAttempted&&!challengePassed&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&
+          const retryDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&
             this.now()-challengeAt>=retryWait&&!candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
-          const reloadDue=challenge&&challengeAttempted&&!challengePassed&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&
+          const reloadDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&
             challengeOutcome==='blocked'&&!challengeReloaded&&this.now()-challengeAt>=RETRY_DELAY_MS&&
             !candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
           if(retryDue||reloadDue){
@@ -721,25 +838,47 @@ export class LoginRecovery {
             }
             if(cookie.state!=='absent')this.setStatus('验证结果待确认，正在检查登录');
           }
-          const newChallenge=canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES);
-          if(this.runSliderAttempt&&(newChallenge||retry)){
+          const newChallenge=maintenanceReady&&(canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES));
+          let legacyRetry=false;
+          // Older builds did not retain why the last attempt was not executed.
+          // Permit one additional attempt only for this same hidden challenge;
+          // persist the reservation before changing the page's render state.
+          if(this.runSliderAttempt&&this.allowLegacyRenderRetry(profileId)&&challenge&&snapshot.pageHidden&&challengeAttempted&&!challengePassed&&
+            challengeAttempts===MAX_LOGIN_ATTEMPTS&&challengeOutcome==='not_attempted'&&!challengeReason&&!challengeHidden&&
+            !newChallenge&&!waitingReason?.freshSession&&
+            !legacyRenderRetryUsed&&!!challengeKey&&snapshot.key===challengeKey&&!candidate&&!readSlot){
+            const pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
+            let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+            if(sameOrigin&&(await this.loginCookie(cdp,auth)).state==='absent'&&
+              await this.otherChallengesClear(port,pages,page.id)&&pageSignature(pages)===pageSignature(await this.pages(port))){
+              const latest=await this.store.read(),active=await this.settings(profileId);
+              if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+                !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
+              await this.remember(profileId,setting.secret,{legacyRenderRetryUsed:true},auth.accountKey);
+              legacyRenderRetryUsed=true;legacyRetry=this.consumeLegacyRenderRetry(profileId)===true;
+              maintenanceReservationMade=legacyRetry;
+            }
+          }
+          if(this.runSliderAttempt&&(newChallenge||retry||legacyRetry)){
             attemptedNow=true;
             if(newChallenge){challengeRounds++;challengeAttempts=0;challengeReloaded=false;challengeReloadedAt=0;}
             challengeAttempted=true;challengePassed=false;challengeHidden=false;
             challengeKey=snapshot.key||challengeKey;challengeAttempts++;challengeAt=this.now();
-            challengeOutcome='pending';notified=false;nextCookieCheckAt=0;
+            challengeOutcome='pending';challengeReason='';notified=false;nextCookieCheckAt=0;
             // Reserve the attempt before touching the page. A restart cannot
             // lose the count and repeat a drag that may already have happened.
             await this.remember(profileId,setting.secret,{challengeAttempted,challengePassed,challengeHidden,challengeKey,
-              challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReloaded,challengeReloadedAt});
+              challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,legacyRenderRetryUsed,challengeReloaded,challengeReloadedAt});
             this.setStatus('正在验证聚水潭登录');
-            const result=await this.verifyChallenge({cdp,origin,runAttempt:()=>this.runSliderAttempt({port,targetId:page.id}),
-              isStopped:()=>signal.aborted||this.closed,maxAttempts:1});
+            const result=await this.verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,
+              requireAbsent:legacyRetry});
             check();
             challengeKey=result.key||challengeKey;challengeAt=this.now();
             challengeOutcome=result.status;
-            await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt});
+            challengeReason=result.status==='not_attempted'&&typeof result.reason==='string'?result.reason.slice(0,120):'';
+            await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason});
             if(result.status==='passed'){
+              maintenanceReady=true;
               challengePassed=true;loops=0;nextReadAt=0;waitingReason=null;readSlot=null;
               this.lastInvalidToken='';this.lastInvalidUntil=0;
               await this.remember(profileId,setting.secret,{challengePassed:true});
@@ -755,7 +894,8 @@ export class LoginRecovery {
           }
           if(!attemptedNow&&challengeAttempted&&!challengePassed&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&!notified&&
             (challengeOutcome!=='blocked'||(challengeReloaded&&this.now()-challengeReloadedAt>=8000))){
-            notified=true;this.setStatus(challengeOutcome==='blocked'?'聚水潭登录验证未通过，需要处理':'聚水潭登录验证未确认，需要处理');
+            notified=true;this.setStatus(challengeOutcome==='blocked'?'聚水潭登录验证未通过，需要处理':
+              challengeOutcome==='not_attempted'&&challengeReason?'自动验证未执行：'+challengeReason:'聚水潭登录验证未确认，需要处理');
             await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
           }
           if(!attemptedNow&&challenge&&challengeRounds>=MAX_LOGIN_CHALLENGES&&challengePassed&&
@@ -777,12 +917,14 @@ export class LoginRecovery {
           if(submitted&&++loops>=(challengePassed?60:12)&&!notified){
             notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
             await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
-            try{await cdp.send('Page.bringToFront',{},3000);}catch{}
           }
         }finally{cdp.close();}
       }
       try{await this.wait(1000,undefined,{signal});}
       catch{check();throw new Error('等待聚水潭登录失败');}
+    }}catch(error){
+      if(challengeObserved||riskObserved)reportChallenge('unknown');
+      throw error;
     }
   }
 }

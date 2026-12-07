@@ -96,7 +96,7 @@ function needsVerification(body) {
   catch { return false; }
 }
 
-async function recoverVerification(session, verification, body, existingPage = null) {
+async function recoverVerification(session, verification, body, existingPage = null, verificationAuth = null) {
   if (verification.blocked) throw verificationRequired(verification.blocked);
   if (verification.used && !verification.confirmed) {
     verification.blocked = '聚水潭再次要求安全验证，任务已暂停。请在比特打开商品详情，完成验证后重试';
@@ -106,7 +106,8 @@ async function recoverVerification(session, verification, body, existingPage = n
   verification.confirmed = null;
   verification.waiting = (async () => {
     try {
-      const response = await waitForVerifiedDetail(session, body, {existingPage,retryOriginal:async page=>{
+      const response = await waitForVerifiedDetail(session, body, {existingPage,
+        onStatus:state=>session.onVerification(state,verificationAuth),retryOriginal:async page=>{
         const ids=detailIds(body);if(!ids)return null;
         checkStopped(session);
         const context=Object.create(session);context.cdp=page.cdp;
@@ -121,7 +122,7 @@ async function recoverVerification(session, verification, body, existingPage = n
       checkStopped(session);
       if (verification.blocked) throw verificationRequired(verification.blocked);
       verification.confirmed = {request:body, response, expiresAt:Date.now() + 60000};
-      session.onVerification('resolved');
+      session.onVerification('resolved',verificationAuth);
       return browserResponse(response);
     } catch (error) {
       if (error.code !== 'STOPPED') verification.blocked ??= error.message;
@@ -174,7 +175,7 @@ async function waitForSlider(session, page) {
 }
 
 async function fetchFromSession(session, verification, target, method, options, isDetail, existingPage=null,
-  onPageOwned=()=>{}, recoverySession=session) {
+  onPageOwned=()=>{}, recoverySession=session, onAuth=()=>{}) {
   if (verification.blocked) throw verificationRequired(verification.blocked);
   if (verification.waiting) await verification.waiting;
   if (isDetail) checkStopped(session);
@@ -183,6 +184,8 @@ async function fetchFromSession(session, verification, target, method, options, 
     await verification.waiting;
     token = await currentToken(session);
   }
+  const verificationAuth={accountKey:session.account.key,token};
+  onAuth(verificationAuth);
   if (verification.blocked) throw verificationRequired(verification.blocked);
   const confirmed = verification.confirmed;
   if (isDetail && !target.search && confirmed?.request === options.body && confirmed.expiresAt > Date.now()) {
@@ -201,7 +204,7 @@ async function fetchFromSession(session, verification, target, method, options, 
     return browserResponse(result);
   }
   if(existingPage)onPageOwned();
-  return recoverVerification(recoverySession, verification, options.body,existingPage);
+  return recoverVerification(recoverySession, verification, options.body,existingPage,verificationAuth);
 }
 
 export async function liveBrowserFetch(session, url, options = {}) {
@@ -214,7 +217,9 @@ export async function liveBrowserFetch(session, url, options = {}) {
   if (options.signal?.aborted) throw sessionError("请求已取消");
   const verification = session.verification ??= {};
   const isDetail = target.pathname === DETAIL_PATH && method === 'POST';
-  const send = () => fetchFromSession(session, verification, target, method, options, isDetail);
+  let observedAuth=null;
+  const rememberAuth=value=>{observedAuth=value;};
+  const send = () => fetchFromSession(session, verification, target, method, options, isDetail,null,()=>{},session,rememberAuth);
   if (!isDetail) return send();
   // Permit one product-detail read at a time. Other products cannot inherit a
   // successful confirmation while the first product is waiting for the user.
@@ -224,7 +229,7 @@ export async function liveBrowserFetch(session, url, options = {}) {
     const validDetail=data=>data?.success===true && data.data && typeof data.data==='object' && !Array.isArray(data.data);
     try {
       if(saved){
-        try {response=await fetchFromSession(saved.context,verification,target,method,options,true,null,()=>{},session);}
+        try {response=await fetchFromSession(saved.context,verification,target,method,options,true,null,()=>{},session,rememberAuth);}
         catch(error){
           session.productDetailContext=null;stale=saved;saved=null;
           if(error?.code!=='LIVE_CONTEXT')throw error;
@@ -249,7 +254,7 @@ export async function liveBrowserFetch(session, url, options = {}) {
       candidate=await detailContext(session,options.body,options.signal);
       if(!candidate)return response;
       const retried=await fetchFromSession(candidate.context,verification,target,method,options,true,candidate.page,
-        ()=>{ownedByVerification=true;},session);
+        ()=>{ownedByVerification=true;},session,rememberAuth);
       let result;try{result=await retried.json();}catch{}
       if(validDetail(result)){
         // A verification flow already closed the page after matching the exact
@@ -264,7 +269,7 @@ export async function liveBrowserFetch(session, url, options = {}) {
             await waitForSlider(session,candidate.page))) {
         checkStopped(session);
         ownedByVerification=true;
-        const confirmed=await recoverVerification(session,verification,options.body,candidate.page);
+        const confirmed=await recoverVerification(session,verification,options.body,candidate.page,observedAuth);
         verified=true;return confirmed;
       }
       return retried;
