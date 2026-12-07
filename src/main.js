@@ -18,6 +18,7 @@ import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.j
 import {WatchdogWindows} from './watchdog-windows.js';
 import {writeDiagnosticMarker} from './watchdog-diagnostic.js';
 import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
+import {legacyRenderRetryProfile} from './login-retry-option.js';
 import designTokens from '../ui/theme-tokens.cjs';
 
 app.setName('jushuitan-douyin-publisher');
@@ -28,6 +29,7 @@ if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
 const singleInstance=app.requestSingleInstanceLock();
 if(!singleInstance)app.exit(0);
 const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
+const legacyRetryPermit={profileId:legacyRenderRetryProfile(process.argv),consumed:false};
 
 const workspaces=new Map(),profileClaims=new Set();
 let publishCoordinator,watchdogActivity,watchdogWindows;
@@ -128,7 +130,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
     openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
     directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,buildPayload,
-    watchdogActivity,watchdogWindows,sessionProbeQueue,
+    watchdogActivity,watchdogWindows,sessionProbeQueue,legacyRenderRetryPermit:legacyRetryPermit,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
     carrierPreparationEnabled:true,autoEnrollment,

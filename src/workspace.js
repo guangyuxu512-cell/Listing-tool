@@ -52,7 +52,7 @@ function profileName(window) {
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
-  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null}) {
+  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null}) {
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -126,7 +126,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
-  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,
+  const boundProfileId=String(boundProfile?.id||'').toLowerCase();
+  const allowedRetryProfile=id=>!boundProfileId||String(id).toLowerCase()===boundProfileId;
+  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,
+    allowLegacyRenderRetry:id=>allowedRetryProfile(id)&&!!legacyRenderRetryPermit?.profileId&&!legacyRenderRetryPermit.consumed&&
+      String(id).toLowerCase()===legacyRenderRetryPermit.profileId,
+    consumeLegacyRenderRetry:id=>{
+      if(!allowedRetryProfile(id)||!legacyRenderRetryPermit?.profileId||legacyRenderRetryPermit.consumed||
+        String(id).toLowerCase()!==legacyRenderRetryPermit.profileId)return false;
+      legacyRenderRetryPermit.consumed=true;return true;
+    },
     onChallengeObservation:(status,expected,observedAt)=>sessionObserver?.observe(status,expected,observedAt),
     onStatus:(status,observation)=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:login-state',{status});

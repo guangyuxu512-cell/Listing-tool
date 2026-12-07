@@ -44,9 +44,10 @@ async function browserJson(port,path){
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
+    allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',
     openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -71,6 +72,7 @@ export class LoginRecovery {
 
   async configure({username,password,agreed,disable=false}){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
+    if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)throw new Error('当前工作区的比特窗口已变化');
     if(!profilePattern.test(profileId)||!state.vendor?.secret)throw new Error('请先连接当前比特窗口的聚水潭账号');
     if(disable){
       this.controller?.abort();
@@ -86,7 +88,15 @@ export class LoginRecovery {
     const secret=this.credentialsStore.encrypt(JSON.stringify({username:username.trim(),password,agreed:true}));
     await this.credentialsStore.update(shared=>{
       shared.autoLogin ||= {};
-      shared.autoLogin[profileId]={secret,accountKey,enabled:true};
+      const previous=shared.autoLogin[profileId];
+      const pending=!!previous&&(previous.submitted===true||previous.challengeAttempted===true)&&
+        !REJECTED_LOGIN_MESSAGES[previous.loginRejected];
+      if(pending&&previous.accountKey!==accountKey)
+        throw new Error('原账号的登录结果尚未确认，暂不能切换自动登录');
+      // Re-saving credentials must not erase an in-flight submission or the
+      // durable one-time retry marker. An explicit rejection is terminal.
+      shared.autoLogin[profileId]=pending?{...previous,secret,accountKey,enabled:true}:
+        {submitted:false,secret,accountKey,enabled:true};
     });
     this.failedSecret='';this.rejectedProbe=null;this.controller?.abort();this.setStatus('已启用');
   }
@@ -122,6 +132,8 @@ export class LoginRecovery {
 
   async recover(auth,expectedBinding=null){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
+    if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)
+      throw Object.assign(new Error('当前工作区的比特窗口已变化'),{code:'AUTH'});
     if(!profilePattern.test(profileId)||!auth?.accountKey)throw Object.assign(new Error('聚水潭登录不可用'),{code:'AUTH'});
     if(expectedBinding&&expectedBinding.profileId!==profileId)
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
@@ -824,7 +836,7 @@ export class LoginRecovery {
           // Older builds did not retain why the last attempt was not executed.
           // Permit one additional attempt only for this same hidden challenge;
           // persist the reservation before changing the page's render state.
-          if(this.runSliderAttempt&&challenge&&snapshot.pageHidden&&challengeAttempted&&!challengePassed&&
+          if(this.runSliderAttempt&&this.allowLegacyRenderRetry(profileId)&&challenge&&snapshot.pageHidden&&challengeAttempted&&!challengePassed&&
             challengeAttempts===MAX_LOGIN_ATTEMPTS&&challengeOutcome==='not_attempted'&&!challengeReason&&!challengeHidden&&
             !newChallenge&&!waitingReason?.freshSession&&
             !legacyRenderRetryUsed&&!!challengeKey&&snapshot.key===challengeKey&&!candidate&&!readSlot){
@@ -836,7 +848,7 @@ export class LoginRecovery {
               if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
                 !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
               await this.remember(profileId,setting.secret,{legacyRenderRetryUsed:true},auth.accountKey);
-              legacyRenderRetryUsed=true;legacyRetry=true;
+              legacyRenderRetryUsed=true;legacyRetry=this.consumeLegacyRenderRetry(profileId)===true;
             }
           }
           if(this.runSliderAttempt&&(newChallenge||retry||legacyRetry)){

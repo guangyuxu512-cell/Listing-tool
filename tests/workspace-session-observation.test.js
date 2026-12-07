@@ -37,10 +37,24 @@ test('真实工作区里验证页消失后，等待文案不会把窗口重新�
     observe:(id,status,observedAt)=>{rows.set(id,{...rows.get(id),status,observedAt});history.push({id,status});},
     remove:id=>rows.delete(id)};
   windows.register(other,'15 号');windows.observe(other,'valid','2026-12-07T00:00:00.000Z');
-  createWorkspace({store,notificationStore:credentials,directoryFor:()=>'',boundProfile:{id:profile,name:'41 号'},
+  const permit={profileId:profile,consumed:false};
+  const options={store,notificationStore:credentials,directoryFor:()=>'',boundProfile:{id:profile,name:'41 号'},
     openProfile:async()=>{},openExternal:async()=>{},claimProfile:async()=>()=>{},publishCoordinator:{},
-    templatePath:'unused',buildPayload:()=>{},carrierPending:()=>false,watchdogWindows:windows});
-  const recovery=globalThis.__listingSessionTest;delete globalThis.__listingSessionTest;
+    templatePath:'unused',buildPayload:()=>{},carrierPending:()=>false,watchdogWindows:windows,
+    legacyRenderRetryPermit:permit};
+  createWorkspace(options);const recovery=globalThis.__listingSessionTest;
+  createWorkspace({...options,boundProfile:{id:other,name:'15 号'}});
+  const misbound=globalThis.__listingSessionTest;delete globalThis.__listingSessionTest;
+  assert.equal(misbound.allowLegacyRenderRetry(profile),false);
+  assert.equal(misbound.consumeLegacyRenderRetry(profile),false);
+  await assert.rejects(misbound.configure({username:'a',password:'b',agreed:true}),/当前工作区的比特窗口已变化/);
+  await assert.rejects(misbound.recover({accountKey,token}),error=>error.code==='AUTH');
+  assert.equal(recovery.allowLegacyRenderRetry(profile),true);
+  assert.equal(recovery.allowLegacyRenderRetry(other),false);
+  assert.equal(recovery.consumeLegacyRenderRetry(other),false);
+  assert.equal(recovery.consumeLegacyRenderRetry(profile),true);
+  assert.equal(recovery.allowLegacyRenderRetry(profile),false);
+  assert.equal(recovery.consumeLegacyRenderRetry(profile),false);
   await recovery.configure({username:'a',password:'b',agreed:true});
   await credentials.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
     challengeAttempted:true,challengeAttempts:1,challengeRounds:1,challengeAt:1000,challengeOutcome:'pending'}));

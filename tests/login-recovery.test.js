@@ -295,6 +295,52 @@ test('明确错误状态只绑定旧凭据，重新保存凭据后可以恢复',
   assert.equal((await f.service.recover(auth)).token,f.newToken);assert.equal(runs,1);
 });
 
+test('未确认登录期间重存凭据保留原页面和已消费的验证次数',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'old',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:false,tabId:'tab',
+    challengeAttempted:true,challengePassed:false,challengeHidden:false,challengeRounds:1,challengeAttempts:4,
+    challengeOutcome:'not_attempted',challengeAt:1,challengeKey:'same',legacyRenderRetryUsed:true}));
+  await f.service.configure({username:'a',password:'new',agreed:true});
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.submitted,true);assert.equal(saved.tabId,'tab');assert.equal(saved.challengeKey,'same');
+  assert.equal(saved.challengeAttempts,4);assert.equal(saved.legacyRenderRetryUsed,true);
+  let clock=100000,waits=0,attempts=0;
+  f.service.allowLegacyRenderRetry=()=>true;f.service.consumeLegacyRenderRetry=()=>true;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:true,renderReady:false});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async()=>{},close(){}});
+  f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.wait=async()=>{clock+=3000;if(++waits>=4)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.equal(attempts,0);
+});
+
+test('未确认登录归属不一致或缺失时重存凭据不能转移旧记录',async()=>{
+  for(const mode of ['different','missing']){
+    const f=fixture();await f.service.configure({username:'a',password:'old',agreed:true});
+    await f.credentialsStore.update(s=>{const row=s.autoLogin[profile];
+      Object.assign(row,{submitted:true,tabId:'tab',challengeAttempted:true,legacyRenderRetryUsed:true});
+      if(mode==='different')row.accountKey='another-account';else delete row.accountKey;
+    });
+    const before=await f.credentialsStore.read();
+    await assert.rejects(f.service.configure({username:'a',password:'new',agreed:true}),/原账号的登录结果尚未确认/);
+    assert.deepEqual(await f.credentialsStore.read(),before,mode);
+  }
+});
+
+test('密码错误已终止且原登录页关闭，重存凭据后可重新打开登录页',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'old',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'closed-tab',
+    loginRejected:'password',loginSubmissionVersion:1}));
+  await f.service.configure({username:'a',password:'new',agreed:true});
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.submitted,false);assert.equal(saved.tabId,undefined);assert.equal(saved.loginRejected,undefined);
+  let opens=0;f.service.readCandidate=async()=>null;f.service.pages=async()=>[];
+  f.service.createPage=async()=>{opens++;f.service.close();return 'new-tab';};f.service.wait=async()=>tick();
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.equal(opens,1);
+});
+
 test('密码错误后迟到的同账号会话可只读确认并自动恢复，多个调用共享查询',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',loginRejected:'password',loginSubmissionVersion:1}));
@@ -1030,7 +1076,7 @@ test('后台验证只临时恢复该目标渲染，成功、异常和不就绪�
 });
 
 test('旧验证刷新期间会话、配置或目标变化时不派发组件',async()=>{
-  for(const mode of ['new-cookie','disable','switch-during-scan','switch-during-final-snapshot','target-lost','key-changed','hidden-after-refresh']){
+  for(const mode of ['new-cookie','disable','new-credentials','switch-during-scan','switch-during-final-snapshot','target-lost','key-changed','hidden-after-refresh']){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
     const state=await f.store.read(),setting=await f.service.settings(profile);
     let focused=false,refreshed=false,attempts=0,scans=0;
@@ -1043,7 +1089,8 @@ test('旧验证刷新期间会话、配置或目标变化时不派发组件',asy
       return {observed:true,visible:true,key:refreshed?(mode==='key-changed'?'other':'refreshed'):'same',pageHidden:false,renderReady:true};};
     f.service.runSliderAttempt=async()=>{attempts++;};
     f.service.verifyChallenge=options=>verifyLoginChallenge({...options,track:()=>({observe(){},verdict:()=>({version:0})}),
-      visible:async()=>true,refresh:async()=>{refreshed=true;if(mode==='disable')await f.credentialsStore.update(s=>{s.autoLogin[profile].enabled=false;});return true;},
+      visible:async()=>true,refresh:async()=>{refreshed=true;if(mode==='disable')await f.credentialsStore.update(s=>{s.autoLogin[profile].enabled=false;});
+        if(mode==='new-credentials')await f.service.configure({username:'a',password:'new',agreed:true});return true;},
       snapshot:async()=>({observed:true,visible:true,key:'refreshed',renderReady:true,pageHidden:mode==='hidden-after-refresh'}),sleep:async()=>{}});
     const result=await f.service.verifyRenderedChallenge({cdp,page:{id:'tab'},port:1234,origin:'https://account.scm121.com',
       snapshot:{pageHidden:true,key:'same'},state,auth:{accountKey:identity(f.oldToken).key,token:f.oldToken},profileId:profile,setting,
@@ -1055,6 +1102,8 @@ test('旧验证刷新期间会话、配置或目标变化时不派发组件',asy
 
 test('旧版后台验证未执行仅补偿一次，结果未知后重启不再重复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.allowLegacyRenderRetry=id=>id===profile;
+  f.service.consumeLegacyRenderRetry=id=>id===profile;
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
     challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
     challengeOutcome:'not_attempted',challengeKey:'same'}));
@@ -1079,9 +1128,11 @@ test('旧版后台验证未执行仅补偿一次，结果未知后重启不再�
   assert.equal(attempts,1);
 });
 
-test('旧版后台验证的补偿只在原窗口、原图片及无新会话时启用',async()=>{
-  for(const mode of ['blocked','unconfirmed','reason-known','already-used','too-many','missing-key','changed-key','visible','cookie-present','cookie-unknown','other-challenge']){
+test('旧版后台验证的补偿只在授权的原窗口、原图片及无新会话时启用',async()=>{
+  for(const mode of ['not-authorized','blocked','unconfirmed','reason-known','already-used','too-many','missing-key','changed-key','visible','cookie-present','cookie-unknown','other-challenge']){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    f.service.allowLegacyRenderRetry=id=>mode!=='not-authorized'&&id===profile;
+    f.service.consumeLegacyRenderRetry=id=>mode!=='not-authorized'&&id===profile;
     await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
       challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:mode==='too-many'?4:3,challengeAt:1,
       challengeOutcome:mode==='blocked'?'blocked':mode==='unconfirmed'?'unconfirmed':'not_attempted',
@@ -1104,6 +1155,8 @@ test('旧版后台验证的补偿只在原窗口、原图片及无新会话时�
 
 test('旧后台验证补偿标记落盘后中断，重启不得再次触发',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.allowLegacyRenderRetry=id=>id===profile;
+  f.service.consumeLegacyRenderRetry=id=>id===profile;
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
     challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
     challengeOutcome:'not_attempted',challengeKey:'same'}));
@@ -1145,6 +1198,8 @@ test('旧弹窗消失且新会话出现后按新验证处理，不叠加旧版�
 
 test('旧版后台验证完成后只在店铺认证成功时恢复，原页面不关闭',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  f.service.allowLegacyRenderRetry=id=>id===profile;
+  f.service.consumeLegacyRenderRetry=id=>id===profile;
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
     challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
     challengeOutcome:'not_attempted',challengeKey:'same'}));
