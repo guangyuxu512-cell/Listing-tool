@@ -57,6 +57,18 @@ export function withSignal(promise,signal){
   });
 }
 
+// Some workspace callers stop via a callback rather than an AbortSignal.
+// Stop waiting for local state reads without cancelling or replaying a write.
+export async function withCancellation(promise,signal,isCancelled){
+  if(typeof isCancelled!=='function')return withSignal(promise,signal);
+  const controller=new AbortController();
+  const check=()=>{try{if(isCancelled())controller.abort();}catch{controller.abort();}};
+  check();
+  const timer=setInterval(check,250);
+  try{return await withSignal(promise,signal?AbortSignal.any([signal,controller.signal]):controller.signal);}
+  finally{clearInterval(timer);}
+}
+
 export function createVendorPacer({now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),
   minGap=VENDOR_REQUEST_GAP_MS,concurrency=VENDOR_REQUEST_CONCURRENCY,lastStartedAt=null,onLimited=()=>{}}={}) {
   if(!validVendorConcurrency(concurrency)||!Number.isFinite(minGap)||minGap<0)

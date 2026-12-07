@@ -18,7 +18,7 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});retur
 function memory(initial){
   let value=structuredClone(initial),tail=Promise.resolve(),pending=0;
   return {read:async()=>{await tail;return structuredClone(value);},
-    readCurrent:()=>{if(pending)throw new Error('write pending');return structuredClone(value);},
+    readCurrent:()=>{if(pending)throw Object.assign(new Error('write pending'),{code:'STATE_UPDATE_PENDING'});return structuredClone(value);},
     update:fn=>{pending++;const next=tail.then(()=>{try{const draft=structuredClone(value);fn(draft);value=draft;}finally{pending--;}});
       tail=next.catch(()=>{});return next;},
     encrypt:value=>Buffer.from(String(value)).toString('base64'),decrypt:value=>Buffer.from(value,'base64').toString()};
@@ -33,6 +33,94 @@ function setup(id=profile,uid='user',pending=true){
     sleep:(_ms,_value,options)=>delay(5,undefined,options)});
   return {id,old,next,accountKey,store,credentials,gate,probes:()=>probes};
 }
+
+test('写入前状态读取失败立即报错，不无限等待也不发送',async()=>{
+  for(const variant of ['missing','throws','invalid']){
+    const f=setup(profile,'state-error-'+variant,false);let writes=0,sleeps=0;
+    if(variant==='missing')delete f.store.readCurrent;
+    if(variant==='throws')f.store.readCurrent=()=>{throw new Error('unexpected read failure');};
+    if(variant==='invalid')f.credentials.readCurrent=()=>null;
+    const gate=createLoginWriteGate({store:f.store,credentialsStore:f.credentials,sleep:async()=>{sleeps++;}});
+    const transport=await createVendorFetcher({store:f.store,bitService:async()=>({}),waitForWrite:gate,
+      vendorPacer:createVendorPacer({minGap:0}),fetchDirect:async()=>{writes++;return Response.json({success:true,data:{}});}})
+      ({token:f.old,gwfp:'old',accountKey:f.accountKey});
+    await assert.rejects(new VendorApi({token:f.old,gwfp:'old',accountKey:f.accountKey},transport.fetcher).submit({}),
+      error=>error.code==='AUTH'&&error.beforeRequest===true);
+    assert.equal(writes,0,variant);assert.equal(sleeps,0,variant);transport.close();
+  }
+});
+
+test('写入前遇到状态正在更新，更新完成后重新检查',async()=>{
+  const f=setup(profile,'state-pending',false),read=f.store.readCurrent;let checks=0,sleeps=0;
+  f.store.readCurrent=()=>{if(++checks===1)throw Object.assign(new Error('updating'),{code:'STATE_UPDATE_PENDING'});return read();};
+  const gate=createLoginWriteGate({store:f.store,credentialsStore:f.credentials,sleep:async()=>{sleeps++;}});
+  await gate({profileId:f.id,accountKey:f.accountKey});
+  assert.equal(checks,2);assert.equal(sleeps,1);
+});
+
+test('状态读取卡住时，停止或超时能中断等待且不发送', {timeout:5000},async()=>{
+  for(const target of ['store','credentials'])for(const mode of ['abort','timeout','cancelled']){
+    const f=setup(profile,`hung-${target}-${mode}`,false),controller=new AbortController();let cancelled=false;
+    f[target].read=()=>new Promise(()=>{});
+    const pending=f.gate({profileId:f.id,accountKey:f.accountKey,signal:controller.signal,isCancelled:()=>cancelled});
+    if(mode==='cancelled')setTimeout(()=>{cancelled=true;},10);
+    else setTimeout(()=>controller.abort(mode==='timeout'?new DOMException('timeout','TimeoutError'):undefined),10);
+    await assert.rejects(pending,error=>error.code===(mode==='timeout'?'PRE_SEND_TIMEOUT':'STOPPED')&&error.beforeRequest===true);
+  }
+});
+
+test('创建工作区连接时读取卡住，也能响应店铺停止', {timeout:2000},async()=>{
+  const f=setup(profile,'open-hung',false);let cancelled=false,writes=0;
+  f.store.read=()=>new Promise(()=>{});
+  const pending=createVendorFetcher({store:f.store,bitService:async()=>({}),waitForWrite:f.gate,
+    vendorPacer:createVendorPacer({minGap:0}),fetchDirect:async()=>{writes++;return Response.json({success:true,data:{}});}})
+    ({token:f.old,gwfp:'old',accountKey:f.accountKey},{isCancelled:()=>cancelled});
+  setTimeout(()=>{cancelled=true;},10);
+  await assert.rejects(pending,error=>error.code==='STOPPED'&&error.beforeRequest===true);
+  assert.equal(writes,0);
+});
+
+test('发请求前再次读取状态卡住时，取消不会发送', {timeout:2000},async()=>{
+  const f=setup(profile,'request-hung',false),controller=new AbortController(),entered=deferred();let reads=0,writes=0;
+  const transport=await createVendorFetcher({store:f.store,bitService:async()=>({}),waitForWrite:f.gate,
+    vendorPacer:createVendorPacer({minGap:0}),fetchDirect:async()=>{writes++;return Response.json({success:true,data:{}});}})
+    ({token:f.old,gwfp:'old',accountKey:f.accountKey});
+  const read=f.store.read;f.store.read=()=>{if(++reads>=3){entered.resolve();return new Promise(()=>{});}return read();};
+  const pending=new VendorApi({token:f.old,gwfp:'old',accountKey:f.accountKey},transport.fetcher)
+    .request('/api/goods/supplier/shelves/singleShelvesDouDian',{method:'POST',body:{},write:true,signal:controller.signal});
+  await entered.promise;controller.abort();
+  await assert.rejects(pending,error=>error.code==='STOPPED'&&error.beforeRequest===true);
+  assert.equal(writes,0);transport.close();
+});
+
+test('获取可用账号前状态读取卡住时可中止', {timeout:2000},async()=>{
+  const f=setup(profile,'auth-hung',false),controller=new AbortController();
+  f.store.read=()=>new Promise(()=>{});
+  const pending=createVendorAuth({store:f.store,waitForWrite:f.gate})({requireUsable:true,signal:controller.signal});
+  controller.abort();
+  await assert.rejects(pending,error=>error.code==='STOPPED'&&error.beforeRequest===true);
+});
+
+test('最终发送前登录资料损坏立即停止，不循环也不发送', {timeout:2000},async()=>{
+  const f=setup(profile,'final-invalid',false);let writes=0;
+  await f.store.update(s=>{s.vendor.secret=f.store.encrypt(JSON.stringify({token:f.old}));});
+  const transport=await createVendorFetcher({store:f.store,bitService:async()=>({}),waitForWrite:f.gate,
+    vendorPacer:createVendorPacer({minGap:0}),fetchDirect:async()=>{writes++;return Response.json({success:true,data:{}});}})
+    ({token:f.old,gwfp:'old',accountKey:f.accountKey});
+  await assert.rejects(new VendorApi({token:f.old,gwfp:'old',accountKey:f.accountKey},transport.fetcher).submit({}),
+    error=>error.code==='AUTH'&&error.beforeRequest===true);
+  assert.equal(writes,0);transport.close();
+});
+
+test('最终账号检查只重试状态更新中，其他异常立即停止',async()=>{
+  const f=setup(profile,'final-auth',false);let checks=0;
+  const gate=async()=>{};
+  gate.checkNow=()=>{if(++checks===1)throw Object.assign(new Error('updating'),{code:'STATE_UPDATE_PENDING'});return true;};
+  const auth=createVendorAuth({store:f.store,waitForWrite:gate});
+  assert.equal((await auth({requireUsable:true})).token,f.old);assert.equal(checks,2);
+  gate.checkNow=()=>{throw new Error('unexpected');};
+  await assert.rejects(auth({requireUsable:true}),error=>error.code==='AUTH'&&error.beforeRequest===true);
+});
 
 test('登录待确认只等待对应窗口，取消和账号变化不会发请求',async()=>{
   const a=setup(),b=setup(otherProfile,'other',false),controller=new AbortController();

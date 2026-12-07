@@ -35,7 +35,7 @@ test('程序重新打开时恢复原窗口的排队任务，并先只读确认�
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:['101'],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const job={version:1,id:'11111111-1111-4111-8111-111111111111',accountKey,saleType:2,status:'stopped',autoResume:true,
       stopReason:{kind:'worker',message:'工作进程中断'},resumePlan:{version:1,profileId:profile,
@@ -99,7 +99,7 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
       remote:{base,workerId:credentials.workerId,profileId:profile,accountKey,workerToken:'enc:'+paired.workerToken,enabled:true,
         activeTasks:{[task.taskId]:{taskId:task.taskId,lease:'enc:'+claimed.task.lease}}},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const folder=path.join(directoryFor(accountKey),'remote-jobs',task.taskId);fs.mkdirSync(folder,{recursive:true});
     const job={version:1,id:'11111111-1111-4111-8111-111111111111',accountKey,saleType:2,status:'stopped',autoResume:true,
@@ -202,7 +202,7 @@ test('单独检查整组并回传反馈，不提交上架或修改商品', {time
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const opened=[];globalThis.fetch=fakePlatform(originalFetch,calls);
     const workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},
@@ -232,7 +232,7 @@ test('检查阶段出现异常时，整组检查和上架前检查都回传已�
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const mock=fakePlatform(originalFetch,calls);
     globalThis.fetch=async(address,options={})=>{
@@ -270,7 +270,7 @@ test('上架前检查中途被平台暂停时，已完成商品的反馈仍会�
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const mock=fakePlatform(originalFetch,calls),ids=[product,'jushuitan:10000002'];let details=0;
     globalThis.fetch=async(address,options={})=>{
@@ -316,7 +316,7 @@ test('真实平台缺项在商品未改动时被两种检查发现并反馈，�
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const mock=fakePlatform(originalFetch,calls),prior={productId:product,shopId:'101',groupId:group,version:'a'.repeat(64),
       stage:'publish',status:'failed',stale:false,issues:[{message:'类目属性填写不完整，请补充：生产企业名称 FAQ: [链接已隐藏]'}]};
@@ -364,7 +364,7 @@ test('比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并�
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const template=path.join(dir,'shelves_target.json');fs.writeFileSync(template,JSON.stringify({coId:'456',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}));
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     globalThis.fetch=fakePlatform(originalFetch,calls);
@@ -438,7 +438,7 @@ for(const packaged of [false,true])test(packaged?'真实工作区按店使用已
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}},remote:{base:savedRelay,workerId:connection.workerId,profileId:profile,
         accountKey:identity(jwt).key,workerToken:'enc:'+connection.workerToken,enabled:true}},
-      encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),async read(){return structuredClone(this.data);},
+      encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},
       async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const mock=fakePlatform(originalFetch,calls),stores=(packaged?shopIds:['101','102']).map(shopId=>({shopId,shopName:'店'+shopId,
@@ -575,7 +575,7 @@ test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:12
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     const carrierIds=Array.from({length:20},(_,i)=>'carrier-'+i);
     fs.writeFileSync(path.join(directoryFor(accountKey),'carrier-catalog.json'),JSON.stringify({version:1,accountKey,
@@ -713,7 +713,7 @@ test('本地批量入口分成单店任务，运行中加店和停止只影响�
     const store={data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:profile,profileName:'窗口 A',secret:'enc:'+JSON.stringify({token:jwt,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     fs.writeFileSync(path.join(directoryFor(accountKey),'carrier-catalog.json'),JSON.stringify({version:1,accountKey,
       items:Array.from({length:20},(_,i)=>({spu:'carrier-'+i,co:'88',listedAt:Date.now()}))}));
@@ -817,7 +817,7 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     const makeStore=(id,token)=>({data:{bit:{port:bit.address().port,key:''},cloud:{base:'https://example.test',secret:'enc:cloud-token'},
       vendor:{profileId:id,profileName:'窗口 '+id[0],secret:'enc:'+JSON.stringify({token,gwfp:'gwfp'})},
       selected:{shopIds:[],shopSettings:{},freightByShop:{}}},encrypt:v=>'enc:'+v,decrypt:v=>String(v).replace(/^enc:/,''),
-      async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}});
+      readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}});
     const stateA=makeStore('a'.repeat(32),tokenA),stateB=makeStore('b'.repeat(32),tokenB);
     for(const [token,prefix] of [[tokenA,'a'],[tokenB,'b']]){
       const accountKey=identity(token).key;

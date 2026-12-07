@@ -2,7 +2,7 @@ import {VendorSession} from './vendor.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {DETAIL_PATH,detailIds,verificationRequired} from './verification-wait.js';
 import {authHeaders} from './shops.js';
-import {retryableRead,withSignal} from './vendor-pacer.js';
+import {retryableRead,withSignal,withCancellation} from './vendor-pacer.js';
 import {reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
 import {identity} from './live-fetch.js';
 
@@ -39,7 +39,12 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
   mayAutoVerify=async()=>true,waitForWrite=async()=>{},responseCheckTimeoutMs=2000}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
     const canVerify=typeof onVerification==='function';
-    const vendor=(await store.read()).vendor||{};
+    let vendor;
+    try{vendor=(await withCancellation(store.read(),undefined,isCancelled)).vendor||{};}
+    catch(error){
+      if(error?.beforeRequest)throw error;
+      throw Object.assign(new Error('聚水潭登录信息无法读取，未发送'),{code:'AUTH',beforeRequest:true,cause:error});
+    }
     const verificationAllowed=async()=>{
       try{return await mayAutoVerify(vendor?.profileId,auth.accountKey)===true;}catch{return false;}
     };
@@ -78,12 +83,18 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       let binding,use,selected;
       for(;;){
         await waitForPermission(url,options);
-        const requestVendor=(await store.read()).vendor||{};
+        let requestVendor;
+        try{requestVendor=(await withCancellation(store.read(),options.signal,()=>closed||!!isCancelled?.())).vendor||{};}
+        catch(error){
+          if(error?.beforeRequest)throw error;
+          throw Object.assign(new Error('聚水潭登录信息无法读取，未发送'),{code:'AUTH',beforeRequest:true,cause:error});
+        }
         binding=requestVendor.profileId&&requestVendor.secret?
           {profileId:requestVendor.profileId,secret:requestVendor.secret}:null;
         const known=currentLogin?.();
         use=known?.accountKey===auth.accountKey?known:null;
-        selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;
+        try{selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;}
+        catch(error){throw Object.assign(new Error('聚水潭登录信息无法读取，未发送'),{code:'AUTH',beforeRequest:true,cause:error});}
         if(!isWrite(url,options)||typeof waitForWrite.checkNow!=='function')break;
         try{
           if(waitForWrite.checkNow({profileId:vendor.profileId,accountKey:auth.accountKey})){
@@ -95,7 +106,11 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
             break;
           }
         }
-        catch(error){if(error?.code==='AUTH')throw error;}
+        catch(error){
+          if(error?.code==='STATE_UPDATE_PENDING')continue;
+          if(error?.code==='AUTH')throw error;
+          throw Object.assign(new Error('聚水潭登录信息无法读取，未发送'),{code:'AUTH',beforeRequest:true,cause:error});
+        }
       }
       let vendorOrigin=false;
       try{vendorOrigin=new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com';}catch{}

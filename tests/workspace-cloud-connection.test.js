@@ -31,7 +31,7 @@ function fixture(options={},directoryFor=()=>path.join(os.tmpdir(),'listing-empt
     remote:{base:'https://remote.example/listing-api/v1',workerId:worker,profileId:profile,accountKey:owner,
       workerToken:'enc:'+token,enabled:true},selected:{shopIds:[],shopSettings:{},freightByShop:{}}},
     encrypt:v=>'enc:'+v,decrypt:v=>String(v||'').replace(/^enc:/,''),
-    async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
+    readCurrent(){return structuredClone(this.data);},async read(){return structuredClone(this.data);},async update(fn){fn(this.data);}};
   const workspace=createWorkspace({store,notificationStore:store,directoryFor,
     boundProfile:{id:profile,name:'窗口'},openProfile:async()=>{},openExternal:async()=>{},claimProfile:async()=>()=>{},
     publishCoordinator:new PublishingCoordinator(),templatePath:'unused',buildPayload:()=>{},carrierPending:()=>false,

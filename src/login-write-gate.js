@@ -1,6 +1,7 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import {identity} from './live-fetch.js';
 import {hasPendingLoginVerification,isInMemoryLoginPending} from './login-recovery.js';
+import {withCancellation} from './vendor-pacer.js';
 
 const stopped=signal=>Object.assign(new Error(signal?.reason?.name==='TimeoutError'?'等待验证超时，未发送':'已停止'),
   {code:signal?.reason?.name==='TimeoutError'?'PRE_SEND_TIMEOUT':'STOPPED',beforeRequest:true});
@@ -9,7 +10,14 @@ const stopped=signal=>Object.assign(new Error(signal?.reason?.name==='TimeoutErr
 // platform request; the login service has its own read-only confirmation path.
 export function createLoginWriteGate({store,credentialsStore,requestProbe=()=>{},sleep=delay}){
   const checkNow=({profileId,accountKey})=>{
-    const state=store.readCurrent(),shared=credentialsStore.readCurrent();
+    let state,shared;
+    try{state=store.readCurrent();shared=credentialsStore.readCurrent();}
+    catch(error){
+      if(error?.code==='STATE_UPDATE_PENDING')throw error;
+      throw Object.assign(new Error('登录验证状态暂时无法读取，未发送'),{code:'AUTH',beforeRequest:true,cause:error});
+    }
+    if(!state||typeof state!=='object'||!shared||typeof shared!=='object')
+      throw Object.assign(new Error('登录验证状态暂时无法读取，未发送'),{code:'AUTH',beforeRequest:true});
     let account,token;
     try{token=JSON.parse(store.decrypt(state.vendor?.secret||'')).token;account=identity(token).key;}catch{}
     if(!profileId||state.vendor?.profileId!==profileId||!accountKey||account!==accountKey)
@@ -19,12 +27,15 @@ export function createLoginWriteGate({store,credentialsStore,requestProbe=()=>{}
   const wait=async({profileId,accountKey,signal,isCancelled=()=>false,background=false})=>{
     for(;;){
       if(signal?.aborted||isCancelled())throw stopped(signal);
-      try{await store.read();await credentialsStore.read();}
-      catch{throw Object.assign(new Error('登录验证状态暂时无法读取'),{code:'AUTH',beforeRequest:true});}
+      try{await withCancellation(store.read(),signal,isCancelled);await withCancellation(credentialsStore.read(),signal,isCancelled);}
+      catch(error){
+        if(error?.code==='STOPPED'||error?.code==='PRE_SEND_TIMEOUT')throw error;
+        throw Object.assign(new Error('登录验证状态暂时无法读取'),{code:'AUTH',beforeRequest:true,cause:error});
+      }
       let ready;
       try{ready=checkNow({profileId,accountKey});}
       catch(error){
-        if(error?.code==='AUTH')throw error;
+        if(error?.code!=='STATE_UPDATE_PENDING')throw error;
         try{await sleep(250,undefined,{signal});}catch{throw stopped(signal);}
         continue;
       }

@@ -13,7 +13,7 @@ export function createVendorAuth({store,boundProfile,bitService,openSession,reco
 
   async function readAuth(refresh,requireUsable=false,background=false,signal) {
     if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED',beforeRequest:true});
-    const state=await store.read();
+    const state=await withSignal(store.read(),signal);
     if(!state.vendor.secret || (boundProfile && state.vendor.profileId!==boundProfile.id))
       throw new Error('请先读取聚水潭登录');
     let saved,expires;
@@ -29,9 +29,15 @@ export function createVendorAuth({store,boundProfile,bitService,openSession,reco
         for(;;){
           await waitForWrite(binding);
           if(typeof waitForWrite.checkNow!=='function')break;
-          try{if(!waitForWrite.checkNow(binding))continue;}
-          catch(error){if(error?.code==='AUTH')throw error;continue;}
-          const current=store.readCurrent();
+          let current;
+          try{
+            if(!waitForWrite.checkNow(binding))continue;
+            current=store.readCurrent();
+          }catch(error){
+            if(error?.code==='STATE_UPDATE_PENDING')continue;
+            if(error?.code==='AUTH')throw error;
+            throw Object.assign(new Error('聚水潭登录信息无法读取，未发送'),{code:'AUTH',beforeRequest:true,cause:error});
+          }
           let latest,who;
           try{latest=JSON.parse(store.decrypt(current.vendor.secret));who=identity(latest.token);}
           catch{throw Object.assign(new Error('聚水潭登录信息无法读取'),{code:'AUTH',beforeRequest:true});}

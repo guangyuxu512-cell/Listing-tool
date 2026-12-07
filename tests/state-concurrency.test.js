@@ -10,7 +10,7 @@ test('设置更新已排队时不能按旧配置派发，完成或失败后恢�
   const store=new StateStore(root,{isEncryptionAvailable:()=>false});
   let release;store.pending=new Promise(resolve=>{release=resolve;});
   const update=store.update(state=>{state.vendor.profileId='new-profile';});
-  assert.throws(()=>store.readCurrent(),/正在更新/);
+  assert.throws(()=>store.readCurrent(),error=>error.code==='STATE_UPDATE_PENDING'&&/正在更新/.test(error.message));
   release();await update;assert.equal(store.readCurrent().vendor.profileId,'new-profile');
   store.file=path.join(root,'missing','publisher-state.json');
   await assert.rejects(store.update(state=>{state.vendor.profileId='not-saved';}));

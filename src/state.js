@@ -24,7 +24,7 @@ export class StateStore {
   async read() { await this.pending; return structuredClone(this.data); }
   // Used immediately before dispatch, in the same event-loop turn as spawn.
   readCurrent() {
-    if(this.pendingUpdates)throw new Error('账号设置正在更新');
+    if(this.pendingUpdates)throw Object.assign(new Error('账号设置正在更新'),{code:'STATE_UPDATE_PENDING'});
     return structuredClone(this.data);
   }
   update(fn) {
