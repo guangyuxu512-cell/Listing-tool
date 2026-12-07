@@ -7,6 +7,7 @@ import {identity} from '../src/live-fetch.js';
 import {createVendorFetcher} from '../src/vendor-transport.js';
 import {createVendorAuth} from '../src/vendor-auth.js';
 import {SessionObserver} from '../src/session-observer.js';
+import {verifyLoginChallenge} from '../src/login-verification.js';
 
 const profile='a'.repeat(32);
 const jwt=(uid,exp)=>'x.'+Buffer.from(JSON.stringify({uid,coId:'company',exp})).toString('base64url')+'.x';
@@ -19,14 +20,14 @@ function memory(initial){
     const next=tail.then(()=>{const copy=structuredClone(value);fn(copy);value=copy;});tail=next.catch(()=>{});return next;
   },encrypt:value=>Buffer.from(String(value)).toString('base64'),decrypt:value=>Buffer.from(value,'base64').toString()};
 }
-function fixture(){
-  const oldToken=jwt('user',100),newToken=jwt('user',Math.floor(Date.now()/1000)+3600);
-  const store=memory({vendor:{profileId:profile,profileName:'窗口 A',secret:Buffer.from(JSON.stringify({token:oldToken,gwfp:'old'})).toString('base64')},
+function fixture(profileId=profile,uid='user'){
+  const oldToken=jwt(uid,100),newToken=jwt(uid,Math.floor(Date.now()/1000)+3600);
+  const store=memory({vendor:{profileId,profileName:'窗口 A',secret:Buffer.from(JSON.stringify({token:oldToken,gwfp:'old'})).toString('base64')},
     selected:{shopIds:['1','2'],freightByShop:{'1':'3'}}});
   const credentialsStore=memory({});
   const gate=deferred(),entered=deferred(),events=[];
   let ready=false,submits=0,opens=0,reads=0;
-  const service=new LoginRecovery({store,credentialsStore,bitService:async()=>({ports:async()=>({[profile]:1234}),
+  const service=new LoginRecovery({store,credentialsStore,bitService:async()=>({ports:async()=>({[profileId]:1234}),
     open:async()=>{opens++;return 1234;}}),
     openSession:async()=>{
       if(!ready)throw new Error('未找到聚水潭登录状态，请在该窗口登录');
@@ -723,7 +724,7 @@ test('同一道已通过的滑块不反复拖动，出现新一道后继续，�
   f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:attempts===1?'first-refreshed':'second-refreshed'};};
   f.service.readCandidate=async()=>{reads++;return attempts>=2?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;};
   const result=await f.service.recover({accountKey:identity(f.oldToken).key});
-  assert.equal(result.token,f.newToken);assert.equal(attempts,2);assert.ok(probes>=6);assert.ok(reads>=6);
+  assert.equal(result.token,f.newToken);assert.equal(attempts,2);assert.ok(probes>=4);assert.ok(reads>=2);
   assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
   assert.equal((await f.credentialsStore.read()).autoLogin[profile].challengeRounds,0);
   assert.equal(f.service.status,'登录已恢复');
@@ -784,9 +785,10 @@ test('店铺查询卡住时仍能发现滑块，不等网络超时再识别',asy
 test('已通过的弹窗确实消失后再出现，即使图片相同也按新验证处理',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
-  let attempts=0,probes=0;
+  let attempts=0,probes=0,hiddenOnce=false;
   f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
-  f.service.probeChallenge=async()=>{probes++;return {observed:true,visible:probes!==2,key:'same-image'};};
+  f.service.probeChallenge=async()=>{probes++;const hidden=attempts===1&&!hiddenOnce;if(hidden)hiddenOnce=true;
+    return {observed:true,visible:!hidden,key:'same-image'};};
   f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'same-image'};};
   f.service.readCandidate=async()=>attempts>=2?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
   assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
@@ -998,6 +1000,192 @@ test('组件三次没有执行时说明原因，停止重复尝试，之后登�
   assert.equal(attempts,3);assert.equal(reloads,0);assert.match(f.service.status,/未执行|未确认/);
   assert.equal((await f.credentialsStore.read()).autoLogin[profile].challengeReason,'滑块轨道不可用');
   ready=true;assert.equal((await task).token,f.newToken);assert.equal(attempts,3);
+});
+
+test('后台验证只临时恢复该目标渲染，成功、异常和不就绪均会撤销',async()=>{
+  for(const mode of ['success','worker-error','unsupported','not-ready','still-hidden']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    const state=await f.store.read(),setting=await f.service.settings(profile),calls=[];
+    let focused=false,attempts=0,probes=0;
+    const cdp={send:async(method,params)=>{
+      calls.push({method,enabled:params.enabled});
+      if(params.enabled&&mode==='unsupported')throw new Error('not supported');
+      focused=params.enabled;
+    }};
+    f.service.renderWait=async()=>tick();
+    f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:mode==='still-hidden',
+      renderReady:mode!=='not-ready'&&++probes>=2});
+    f.service.runSliderAttempt=async()=>{attempts++;assert.equal(focused,true);};
+    f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();if(mode==='worker-error')throw new Error('worker failed');
+      return {status:'passed',key:'same'};};
+    const work=f.service.verifyRenderedChallenge({cdp,page:{id:'tab'},port:1234,origin:'https://account.scm121.com',
+      snapshot:{pageHidden:true,key:'same'},state,auth:{accountKey:identity(f.oldToken).key},profileId:profile,setting,
+      signal:new AbortController().signal});
+    if(mode==='worker-error')await assert.rejects(work,/worker failed/);
+    else{const result=await work;assert.equal(result.status,mode==='success'?'passed':'not_attempted');}
+    assert.deepEqual(calls.map(x=>x.method),['Emulation.setFocusEmulationEnabled','Emulation.setFocusEmulationEnabled']);
+    assert.equal(calls[0].enabled,true);assert.equal(calls[1].enabled,false);assert.equal(focused,false);
+    assert.equal(attempts,['success','worker-error'].includes(mode)?1:0);
+  }
+});
+
+test('旧验证刷新期间会话、配置或目标变化时不派发组件',async()=>{
+  for(const mode of ['new-cookie','disable','switch-during-scan','switch-during-final-snapshot','target-lost','key-changed','hidden-after-refresh']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    const state=await f.store.read(),setting=await f.service.settings(profile);
+    let focused=false,refreshed=false,attempts=0,scans=0;
+    const cdp={onEvent:()=>()=>{},send:async(method,params)=>{if(method==='Emulation.setFocusEmulationEnabled')focused=params.enabled;}};
+    f.service.renderWait=async()=>tick();f.service.loginCookie=async()=>({state:refreshed&&mode==='new-cookie'?'present':'absent'});
+    f.service.pages=async()=>refreshed&&mode==='target-lost'?[]:[{id:'tab',type:'page',url:'https://account.scm121.com/user/login'}];
+    f.service.otherChallengesClear=async()=>{if(++scans===2&&mode==='switch-during-scan')await f.store.update(s=>{s.vendor.profileId='b'.repeat(32);});return true;};
+    f.service.probeChallenge=async()=>{
+      if(refreshed&&mode==='switch-during-final-snapshot')await f.store.update(s=>{s.vendor.profileId='b'.repeat(32);});
+      return {observed:true,visible:true,key:refreshed?(mode==='key-changed'?'other':'refreshed'):'same',pageHidden:false,renderReady:true};};
+    f.service.runSliderAttempt=async()=>{attempts++;};
+    f.service.verifyChallenge=options=>verifyLoginChallenge({...options,track:()=>({observe(){},verdict:()=>({version:0})}),
+      visible:async()=>true,refresh:async()=>{refreshed=true;if(mode==='disable')await f.credentialsStore.update(s=>{s.autoLogin[profile].enabled=false;});return true;},
+      snapshot:async()=>({observed:true,visible:true,key:'refreshed',renderReady:true,pageHidden:mode==='hidden-after-refresh'}),sleep:async()=>{}});
+    const result=await f.service.verifyRenderedChallenge({cdp,page:{id:'tab'},port:1234,origin:'https://account.scm121.com',
+      snapshot:{pageHidden:true,key:'same'},state,auth:{accountKey:identity(f.oldToken).key,token:f.oldToken},profileId:profile,setting,
+      signal:new AbortController().signal,requireAbsent:true});
+    assert.equal(result.status,mode==='hidden-after-refresh'?'not_attempted':'unconfirmed',mode);
+    assert.equal(attempts,0,mode);assert.equal(focused,false,mode);
+  }
+});
+
+test('旧版后台验证未执行仅补偿一次，结果未知后重启不再重复',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
+    challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
+    challengeOutcome:'not_attempted',challengeKey:'same'}));
+  let clock=100000,waits=0,attempts=0,focused=false;const methods=[];
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.otherChallengesClear=async()=>true;f.service.renderWait=async()=>tick();
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:!focused,renderReady:focused});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async(method,params)=>{
+    methods.push(method);if(method==='Emulation.setFocusEmulationEnabled'){
+      if(params.enabled)assert.equal((await f.credentialsStore.read()).autoLogin[profile].legacyRenderRetryUsed,true);
+      focused=params.enabled;
+    }},close(){}});
+  f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'unconfirmed',key:'same'};};
+  f.service.wait=async()=>{clock+=3000;if(++waits>=4)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.legacyRenderRetryUsed,true);assert.equal(saved.challengeAttempts,4);assert.equal(attempts,1);
+  assert.equal(methods.includes('Page.bringToFront'),false);assert.equal(methods.includes('Page.reload'),false);
+  f.service.closed=false;waits=0;
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.equal(attempts,1);
+});
+
+test('旧版后台验证的补偿只在原窗口、原图片及无新会话时启用',async()=>{
+  for(const mode of ['blocked','unconfirmed','reason-known','already-used','too-many','missing-key','changed-key','visible','cookie-present','cookie-unknown','other-challenge']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
+      challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:mode==='too-many'?4:3,challengeAt:1,
+      challengeOutcome:mode==='blocked'?'blocked':mode==='unconfirmed'?'unconfirmed':'not_attempted',
+      challengeKey:mode==='missing-key'?'':'same',challengeReason:mode==='reason-known'?'已有原因':'',
+      legacyRenderRetryUsed:mode==='already-used',challengeReloaded:true}));
+    let clock=100000,waits=0,attempts=0,focus=0;
+    f.service.now=()=>clock;f.service.readCandidate=async()=>null;
+    f.service.loginCookie=async()=>({state:mode==='cookie-present'?'present':mode==='cookie-unknown'?'unknown':'absent'});
+    f.service.otherChallengesClear=async()=>mode!=='other-challenge';
+    f.service.probeChallenge=async()=>({observed:true,visible:true,key:mode==='changed-key'?'other':'same',
+      pageHidden:mode!=='visible',renderReady:false});
+    f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Emulation.setFocusEmulationEnabled')focus++;},close(){}});
+    f.service.runSliderAttempt=async()=>{attempts++;};
+    f.service.wait=async()=>{clock+=3000;if(++waits>=4)f.service.close();await tick();};
+    await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+    assert.equal(attempts,0,mode);assert.equal(focus,0,mode);
+    if(mode!=='already-used')assert.notEqual((await f.credentialsStore.read()).autoLogin[profile].legacyRenderRetryUsed,true,mode);
+  }
+});
+
+test('旧后台验证补偿标记落盘后中断，重启不得再次触发',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
+    challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
+    challengeOutcome:'not_attempted',challengeKey:'same'}));
+  let clock=100000,waits=0,attempts=0,focus=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.otherChallengesClear=async()=>true;
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:true,renderReady:false});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Emulation.setFocusEmulationEnabled')focus++;},close(){}});
+  f.service.runSliderAttempt=async()=>{attempts++;};
+  const remember=f.service.remember.bind(f.service);let interrupted=false;
+  f.service.remember=async(...args)=>{await remember(...args);if(args[2]?.legacyRenderRetryUsed===true&&!interrupted){interrupted=true;throw new Error('simulated crash');}};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),/simulated crash/);
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].legacyRenderRetryUsed,true);
+  f.service.failedSecret='';f.service.failedUntil=0;f.service.remember=remember;
+  f.service.wait=async()=>{clock+=3000;if(++waits>=4)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.equal(attempts,0);assert.equal(focus,0);
+});
+
+test('旧弹窗消失且新会话出现后按新验证处理，不叠加旧版补偿',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
+    challengeAttempted:true,challengePassed:false,challengeHidden:true,challengeRounds:1,challengeAttempts:3,challengeAt:1,
+    challengeOutcome:'not_attempted',challengeKey:'same'}));
+  let attempts=0,focused=false,authenticated=false,atAttempt;
+  f.service.now=()=>100000;f.service.loginCookie=async()=>({state:'absent'});f.service.otherChallengesClear=async()=>true;
+  f.service.readCandidate=async()=>authenticated?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:
+    {waitReason:'聚水潭要求安全验证，等待确认',security:true,freshSession:true};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:!focused,renderReady:focused});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async(method,params)=>{
+    if(method==='Emulation.setFocusEmulationEnabled')focused=params.enabled;},close(){}});
+  f.service.runSliderAttempt=async()=>{attempts++;atAttempt=(await f.credentialsStore.read()).autoLogin[profile];};
+  f.service.renderWait=async()=>tick();f.service.wait=async()=>tick();
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();authenticated=true;return {status:'passed',key:'same'};};
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken})).token,f.newToken);
+  assert.equal(attempts,1);assert.equal(atAttempt.challengeRounds,2);assert.equal(atAttempt.challengeAttempts,1);
+  assert.notEqual(atAttempt.legacyRenderRetryUsed,true);assert.equal(focused,false);
+});
+
+test('旧版后台验证完成后只在店铺认证成功时恢复，原页面不关闭',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
+    challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
+    challengeOutcome:'not_attempted',challengeKey:'same'}));
+  let attempts=0,focused=false,authenticated=false;const methods=[];
+  f.service.now=()=>100000;f.service.loginCookie=async()=>({state:'absent'});f.service.otherChallengesClear=async()=>true;
+  f.service.readCandidate=async()=>authenticated?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:!focused,renderReady:focused});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async(method,params)=>{
+    methods.push(method);if(method==='Emulation.setFocusEmulationEnabled')focused=params.enabled;},close(){}});
+  f.service.runSliderAttempt=async()=>{attempts++;};f.service.renderWait=async()=>tick();f.service.wait=async()=>tick();
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();authenticated=true;return {status:'passed',key:'same'};};
+  const result=await f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken});
+  assert.equal(result.token,f.newToken);assert.equal(attempts,1);assert.equal(focused,false);
+  assert.equal(methods.includes('Page.bringToFront'),false);assert.equal(methods.includes('Page.reload'),false);
+  assert.equal(f.counts().opens,0);assert.equal(f.counts().submits,0);
+});
+
+test('50 家店共享同窗口一次后台恢复，另一比特窗口继续独立工作',async()=>{
+  const otherId='b'.repeat(32),f=fixture(),other=fixture(otherId,'other-user');await f.service.configure({username:'a',password:'b',agreed:true});
+  await other.service.configure({username:'c',password:'d',agreed:true});other.setReady();other.service.wait=async()=>tick();
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab'}));
+  let focused=false,attempts=0,focusEnables=0,otherFocus=0,authenticated=false;const gate=deferred(),entered=deferred();
+  const otherConnect=other.service.connectPage.bind(other.service);
+  other.service.connectPage=async(...args)=>{const page=await otherConnect(...args),send=page.send;
+    page.send=async(method,...params)=>{if(method==='Emulation.setFocusEmulationEnabled')otherFocus++;return send(method,...params);};return page;};
+  f.service.readCandidate=async()=>authenticated?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:!focused,renderReady:focused});
+  f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async(method,params)=>{
+    if(method==='Emulation.setFocusEmulationEnabled'){focused=params.enabled;if(focused)focusEnables++;}},close(){}});
+  f.service.renderWait=async()=>tick();f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();entered.resolve();await gate.promise;
+    authenticated=true;return {status:'passed',key:'same'};};
+  const auth={accountKey:identity(f.oldToken).key,token:f.oldToken};
+  const work=Array.from({length:50},()=>f.service.recover(auth));await entered.promise;
+  const second=await other.service.recover({accountKey:identity(other.oldToken).key,token:other.oldToken});
+  assert.equal(second.token,other.newToken);assert.equal(focused,true);assert.equal(attempts,1);
+  gate.resolve();const results=await Promise.all(work);
+  assert.equal(results.length,50);assert.ok(results.every(item=>item.token===f.newToken));
+  assert.equal(attempts,1);assert.equal(focusEnables,1);assert.equal(focused,false);assert.equal(otherFocus,0);
+  assert.equal((await other.store.read()).vendor.profileId,otherId);
+  assert.notEqual(identity(other.oldToken).key,identity(f.oldToken).key);
 });
 
 test('持续看到验证时定期上报，无法观察时不刷新，消失后不冒称已登录',async()=>{

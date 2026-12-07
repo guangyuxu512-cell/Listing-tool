@@ -15,18 +15,38 @@ export async function loginChallengeSnapshot(cdp,{origin}={}){
   const snapshot=await cdp.evaluate(`(()=>{
     if(location.origin!==${JSON.stringify(origin)})return null;
     const p=document.querySelector('#aliyunCaptcha-window-popup'),a=document.querySelector('#aliyunCaptcha-img'),
-      h=document.querySelector('#aliyunCaptcha-sliding-slider'),b=document.querySelector('#aliyunCaptcha-puzzle');
+      h=document.querySelector('#aliyunCaptcha-sliding-slider'),b=document.querySelector('#aliyunCaptcha-puzzle'),
+      mask=document.querySelector('#aliyunCaptcha-mask'),track=document.querySelector('#aliyunCaptcha-sliding-body');
     if(!p||!a||!h)return {visible:false};
     const r=p.getBoundingClientRect(),s=getComputedStyle(p);
     if(r.width<=1||r.height<=1||s.display==='none'||s.visibility==='hidden')return {visible:false};
+    const displayed=(e,minOpacity=0)=>{if(!e)return false;const q=e.getBoundingClientRect();if(q.width<=1||q.height<=1)return false;
+      let opacity=1;
+      for(let node=e;node;node=node.parentElement){const style=getComputedStyle(node);
+        if(style.display==='none'||style.visibility==='hidden')return false;opacity*=Number(style.opacity||1);}
+      return opacity>0&&opacity>=minOpacity;};
+    const settled=e=>{for(let node=e;node;node=node.parentElement){
+      const animations=typeof node.getAnimations==='function'?node.getAnimations({subtree:false}):[];
+      if(animations.some(animation=>animation.playState==='running'&&
+        Number.isFinite(animation.effect?.getComputedTiming?.()?.endTime)))return false;
+      if(node===p)break;
+    }return true;};
+    const box=h.getBoundingClientRect(),hit=typeof document.elementFromPoint==='function'?
+      document.elementFromPoint(box.x+box.width/2,box.y+box.height/2):null;
+    const renderReady=displayed(mask)&&displayed(a,0.95)&&displayed(b,0.95)&&displayed(h)&&displayed(track)&&
+      !!a.complete&&!!b?.complete&&!!a.naturalWidth&&!!b?.naturalWidth&&
+      settled(a)&&settled(b)&&
+      !!hit&&(h.contains(hit)||hit.contains(h));
     const message=document.querySelector('#aliyunCaptcha-sliding-text')?.textContent||'';
-    return {visible:true,image:a.currentSrc||a.src||'',piece:b?.currentSrc||b?.src||'',
+    return {visible:true,pageHidden:document.visibilityState==='hidden',renderReady,image:a.currentSrc||a.src||'',piece:b?.currentSrc||b?.src||'',
       expired:message.includes('验证超时')};
   })()`);
   if(!snapshot||typeof snapshot!=='object')return {observed:false,visible:false,key:''};
   const image=typeof snapshot.image==='string'?snapshot.image:'',piece=typeof snapshot.piece==='string'?snapshot.piece:'';
   const key=image?createHash('sha256').update(origin+'\n'+image+'\n'+piece).digest('hex'):'';
-  return {observed:true,visible:!!snapshot.visible,key,...(snapshot.expired?{expired:true}:{})};
+  return {observed:true,visible:!!snapshot.visible,key,...(snapshot.visible?{renderReady:!!snapshot.renderReady}:{}),
+    ...(snapshot.pageHidden?{pageHidden:true}:{}),
+    ...(snapshot.expired?{expired:true}:{})};
 }
 
 export function shouldAttemptLoginChallenge({visible,key,attempted,passed,hidden,lastKey,rounds=0}){
@@ -55,12 +75,19 @@ export async function verifyLoginChallenge({cdp,runAttempt,isStopped=()=>false,s
         return {status:'not_attempted',key,reason:'滑块刷新未完成'};
       }
       // Refresh changes the image. Record the image actually used in this drag.
-      const image=await snapshot(cdp,{origin});
-      if(!image.observed||!image.visible)return {status:'unconfirmed',key};
+      let image;
+      for(let elapsed=0;elapsed<=3000;elapsed+=100){
+        image=await snapshot(cdp,{origin});
+        if(!image.observed||!image.visible)return {status:'unconfirmed',key};
+        if(image.renderReady!==false&&image.pageHidden!==true)break;
+        if(isStopped())return {status:'stopped',key};
+        if(elapsed<3000)await sleep(100);
+      }
       key=image.key||'';
+      if(image.renderReady===false||image.pageHidden===true)return {status:'not_attempted',key,reason:'验证页面尚未显示'};
       const version=tracker.verdict().version;
       let outcome;
-      try{outcome=await runAttempt();}catch{return {status:'unconfirmed',key};}
+      try{outcome=await runAttempt({key});}catch{return {status:'unconfirmed',key};}
       if(outcome?.attempted===false){
         const reasons=new Set(['未发现可用的验证窗口','验证页面缩放无效','滑块轨道不可用','滑块轨道空间不足',
           '没有适合当前滑块的原始轨迹','验证轨迹无效','验证窗口已变化','验证控件位置无效',

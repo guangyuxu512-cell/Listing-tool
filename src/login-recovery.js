@@ -32,7 +32,7 @@ function stopped(){
 
 const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challengeHidden:false,
   challengeKey:'',challengeRounds:0,challengeAttempts:0,challengeAt:0,challengeOutcome:'',
-  challengeReason:'',challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:''});
+  challengeReason:'',legacyRenderRetryUsed:false,challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:''});
 
 async function browserJson(port,path){
   const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
@@ -44,9 +44,9 @@ async function browserJson(port,path){
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
-    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,now=Date.now,runSliderAttempt,
+    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,openSession,fetchDirect,wait,now,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -384,6 +384,67 @@ export class LoginRecovery {
     }catch{return false;}
   }
 
+  // Keep the actual selected tab unchanged. Chromium may suspend animations in
+  // a background login tab, so enable rendering only on this CDP connection.
+  async verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,requireAbsent=false}){
+    const stoppedNow=()=>signal.aborted||this.closed;
+    let focusRequested=false;
+    try{
+      if(snapshot.pageHidden||snapshot.renderReady===false){
+        focusRequested=true;
+        try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:true},3000);}
+        catch{return {status:'not_attempted',key:snapshot.key,reason:'后台验证页面无法渲染'};}
+      }
+      let current;
+      for(let elapsed=0;elapsed<=3000;elapsed+=100){
+        if(stoppedNow())throw stopped();
+        current=await this.probeChallenge(cdp,{origin});
+        if(!current.observed||!current.visible||
+          (snapshot.key&&current.key&&current.key!==snapshot.key))return {status:'unconfirmed',key:snapshot.key};
+        if(current.renderReady!==false&&current.pageHidden!==true)break;
+        if(elapsed<3000)try{await this.renderWait(100,undefined,{signal});}catch{throw stopped();}
+      }
+      if(current.renderReady===false||current.pageHidden===true)return {status:'not_attempted',key:snapshot.key,reason:'验证页面尚未显示'};
+      const latest=await this.store.read(),active=await this.settings(profileId);
+      if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+        !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+      if(requireAbsent){
+        const pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
+        let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+        if(!sameOrigin||(await this.loginCookie(cdp,auth)).state!=='absent'||
+          !await this.otherChallengesClear(port,pages,page.id)||pageSignature(pages)!==pageSignature(await this.pages(port)))
+          return {status:'unconfirmed',key:snapshot.key};
+        const final=await this.probeChallenge(cdp,{origin});
+        if(!final.observed||!final.visible||!final.key||final.key!==snapshot.key||final.renderReady===false||final.pageHidden===true)
+          return {status:'unconfirmed',key:snapshot.key};
+      }
+      const runAttempt=async({key}={})=>{
+        if(requireAbsent){
+          const expectedKey=key||snapshot.key,pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
+          let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+          if(!sameOrigin||!await this.otherChallengesClear(port,pages,page.id)||
+            pageSignature(pages)!==pageSignature(await this.pages(port)))throw new Error('验证状态待确认');
+          const latest=await this.store.read(),active=await this.settings(profileId);
+          if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+            !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+          if((await this.loginCookie(cdp,auth)).state!=='absent')throw new Error('验证状态待确认');
+          const final=await this.probeChallenge(cdp,{origin});
+          if(!final.observed||!final.visible||!final.key||final.key!==expectedKey||
+            final.renderReady===false||final.pageHidden===true||stoppedNow())throw new Error('验证状态待确认');
+          if((await this.loginCookie(cdp,auth)).state!=='absent')throw new Error('验证状态待确认');
+          const last=await this.store.read(),lastSetting=await this.settings(profileId);
+          if(last.vendor?.profileId!==profileId||last.vendor.secret!==state.vendor.secret||
+            !lastSetting?.enabled||lastSetting.secret!==setting.secret||lastSetting.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+        }
+        return this.runSliderAttempt({port,targetId:page.id});
+      };
+      return await this.verifyChallenge({cdp,origin,runAttempt,
+        isStopped:stoppedNow,maxAttempts:1});
+    }finally{
+      if(focusRequested)try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:false},3000);}catch{}
+    }
+  }
+
   async createPage(port,profileId,secret){
     const info=await browserJson(port,'/json/version');
     const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
@@ -459,6 +520,7 @@ export class LoginRecovery {
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
       challengeReason=typeof setting.challengeReason==='string'?setting.challengeReason.slice(0,120):'',
+      legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
       emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
@@ -758,7 +820,26 @@ export class LoginRecovery {
             if(cookie.state!=='absent')this.setStatus('验证结果待确认，正在检查登录');
           }
           const newChallenge=canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES);
-          if(this.runSliderAttempt&&(newChallenge||retry)){
+          let legacyRetry=false;
+          // Older builds did not retain why the last attempt was not executed.
+          // Permit one additional attempt only for this same hidden challenge;
+          // persist the reservation before changing the page's render state.
+          if(this.runSliderAttempt&&challenge&&snapshot.pageHidden&&challengeAttempted&&!challengePassed&&
+            challengeAttempts===MAX_LOGIN_ATTEMPTS&&challengeOutcome==='not_attempted'&&!challengeReason&&!challengeHidden&&
+            !newChallenge&&!waitingReason?.freshSession&&
+            !legacyRenderRetryUsed&&!!challengeKey&&snapshot.key===challengeKey&&!candidate&&!readSlot){
+            const pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
+            let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+            if(sameOrigin&&(await this.loginCookie(cdp,auth)).state==='absent'&&
+              await this.otherChallengesClear(port,pages,page.id)&&pageSignature(pages)===pageSignature(await this.pages(port))){
+              const latest=await this.store.read(),active=await this.settings(profileId);
+              if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+                !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
+              await this.remember(profileId,setting.secret,{legacyRenderRetryUsed:true},auth.accountKey);
+              legacyRenderRetryUsed=true;legacyRetry=true;
+            }
+          }
+          if(this.runSliderAttempt&&(newChallenge||retry||legacyRetry)){
             attemptedNow=true;
             if(newChallenge){challengeRounds++;challengeAttempts=0;challengeReloaded=false;challengeReloadedAt=0;}
             challengeAttempted=true;challengePassed=false;challengeHidden=false;
@@ -767,10 +848,10 @@ export class LoginRecovery {
             // Reserve the attempt before touching the page. A restart cannot
             // lose the count and repeat a drag that may already have happened.
             await this.remember(profileId,setting.secret,{challengeAttempted,challengePassed,challengeHidden,challengeKey,
-              challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,challengeReloaded,challengeReloadedAt});
+              challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,legacyRenderRetryUsed,challengeReloaded,challengeReloadedAt});
             this.setStatus('正在验证聚水潭登录');
-            const result=await this.verifyChallenge({cdp,origin,runAttempt:()=>this.runSliderAttempt({port,targetId:page.id}),
-              isStopped:()=>signal.aborted||this.closed,maxAttempts:1});
+            const result=await this.verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,
+              requireAbsent:legacyRetry});
             check();
             challengeKey=result.key||challengeKey;challengeAt=this.now();
             challengeOutcome=result.status;
@@ -815,7 +896,6 @@ export class LoginRecovery {
           if(submitted&&++loops>=(challengePassed?60:12)&&!notified){
             notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
             await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
-            try{await cdp.send('Page.bringToFront',{},3000);}catch{}
           }
         }finally{cdp.close();}
       }

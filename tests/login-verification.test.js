@@ -48,6 +48,21 @@ test('调用方限制为一次时，明确失败不会在本轮重复拖动',asy
   assert.equal(f.stats().attempts,1);
 });
 
+test('刷新后的图片尚未稳定时等待，始终不就绪则不调用验证组件',async()=>{
+  const f=fixture([true]);let probes=0;
+  f.options.snapshot=async()=>({observed:true,visible:true,key:'image-after-1',renderReady:++probes>=3});
+  assert.equal((await verifyLoginChallenge(f.options)).status,'passed');
+  assert.equal(probes,3);assert.equal(f.stats().attempts,1);
+  const blocked=fixture([]);blocked.options.maxAttempts=1;
+  blocked.options.snapshot=async()=>({observed:true,visible:true,key:'hidden',renderReady:false});
+  assert.deepEqual(await verifyLoginChallenge(blocked.options),
+    {status:'not_attempted',key:'hidden',reason:'验证页面尚未显示'});
+  assert.equal(blocked.stats().attempts,0);
+  blocked.options.snapshot=async()=>({observed:true,visible:true,key:'hidden',pageHidden:true,renderReady:true});
+  assert.equal((await verifyLoginChallenge(blocked.options)).status,'not_attempted');
+  assert.equal(blocked.stats().attempts,0);
+});
+
 test('取消时不触发滑块操作',async()=>{
   const f=fixture([]);f.options.isStopped=()=>true;
   assert.deepEqual(await verifyLoginChallenge(f.options),{status:'stopped',key:''});
@@ -71,6 +86,32 @@ test('只保存滑块指纹，区分新图片，页面无法观察时不误认�
   assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://gyl.scm121.com'}),{observed:false,visible:false,key:''});
   p.style.display='none';
   assert.deepEqual(await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'}),{observed:true,visible:false,key:''});
+  dom.window.close();
+});
+
+test('验证图须加载完成、祖先可见且有限动画结束后才标记就绪',async()=>{
+  const dom=new JSDOM('<div id="parent"><div id="aliyunCaptcha-mask"></div><div id="aliyunCaptcha-window-popup">'+
+    '<img id="aliyunCaptcha-img" src="https://example.test/a"><img id="aliyunCaptcha-puzzle" src="https://example.test/b">'+
+    '<div id="aliyunCaptcha-sliding-body"><div id="aliyunCaptcha-sliding-slider"></div></div></div></div>',
+    {url:'https://account.scm121.com/user/login',runScripts:'outside-only'});
+  const w=dom.window,d=w.document,parent=d.querySelector('#parent'),handle=d.querySelector('#aliyunCaptcha-sliding-slider');
+  for(const element of d.querySelectorAll('*'))element.getBoundingClientRect=()=>({width:100,height:100,x:0,y:0});
+  for(const element of d.querySelectorAll('img')){
+    Object.defineProperty(element,'complete',{value:true});Object.defineProperty(element,'naturalWidth',{value:100});
+    element.getAnimations=()=>[];
+  }
+  d.elementFromPoint=()=>handle;
+  const cdp={evaluate:async expression=>w.eval(expression)};
+  assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).renderReady,true);
+  parent.style.opacity='0.01';assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).renderReady,false);
+  parent.style.opacity='1';d.querySelector('#aliyunCaptcha-img').getAnimations=()=>[{playState:'running',effect:{getComputedTiming:()=>({endTime:500})}}];
+  assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).renderReady,false);
+  d.querySelector('#aliyunCaptcha-img').getAnimations=()=>[];
+  const popup=d.querySelector('#aliyunCaptcha-window-popup');
+  popup.getAnimations=()=>[{playState:'running',effect:{getComputedTiming:()=>({endTime:500})}}];
+  assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).renderReady,false);
+  popup.getAnimations=()=>[{playState:'running',effect:{getComputedTiming:()=>({endTime:Infinity})}}];
+  assert.equal((await loginChallengeSnapshot(cdp,{origin:'https://account.scm121.com'})).renderReady,true);
   dom.window.close();
 });
 
