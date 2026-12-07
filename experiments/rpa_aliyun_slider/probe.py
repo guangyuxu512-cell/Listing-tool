@@ -44,10 +44,13 @@ def main():
     port=request.get('port')
     target_id=request.get('targetId')
     frame_id=request.get('frameId') or ''
+    expected_key=request.get('expectedKey') or ''
     if not isinstance(port,int) or not 1024<=port<=65535 or not isinstance(target_id,str) or not re.fullmatch(r'[A-Fa-f0-9]{32}',target_id):
         raise ValueError('无效的浏览器窗口')
     if frame_id and not re.fullmatch(r'[A-Fa-f0-9]{32}',frame_id):
         raise ValueError('无效的验证页面')
+    if expected_key and (not isinstance(expected_key,str) or not re.fullmatch(r'[a-f0-9]{64}',expected_key)):
+        raise ValueError('无效的验证图片标识')
     targets=_read_json(port,'/json/list')
     target=next((item for item in targets if item.get('id')==target_id and item.get('type')=='page'),None)
     if not target:
@@ -61,10 +64,22 @@ def main():
     driver=_SafeDriver(target_id,'page',f'127.0.0.1:{port}')
     try:
         driver.start()
-        result=try_slider(_FrameDriver(driver,frame_id) if frame_id else driver)
+        try:
+            result=try_slider(_FrameDriver(driver,frame_id) if frame_id else driver,expected_key=expected_key)
+        except Exception:
+            # Once the component was entered, an unexpected exception cannot
+            # prove that a mouse event was never sent.
+            result={'attempted':True,'reason':'拖动结果待确认'}
     finally:
-        driver.stop()
-    print('JSTSLIDER:'+json.dumps(result,ensure_ascii=False),flush=True)
+        try:
+            driver.stop()
+        except Exception:
+            pass
+    try:
+        output=json.dumps(result,ensure_ascii=False)
+    except Exception:
+        output=json.dumps({'attempted':True,'reason':'拖动结果待确认'},ensure_ascii=False)
+    print('JSTSLIDER:'+output,flush=True)
 
 
 def serve():

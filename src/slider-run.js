@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import {spawn} from 'node:child_process';
 
 // Each BitBrowser profile starts its own short-lived slider process.
-export function runSliderWorker(executable,{port,targetId}) {
+export function runSliderWorker(executable,{port,targetId,expectedKey=''}) {
   if(!fs.existsSync(executable))return Promise.reject(new Error('自动验证组件不存在'));
   if(!Number.isInteger(port)||port<1024||port>65535||!/^[a-f0-9]{32}$/i.test(String(targetId||'')))
     return Promise.reject(new Error('比特验证窗口无效'));
+  if(expectedKey&&!/^[a-f0-9]{64}$/.test(expectedKey))return Promise.reject(new Error('验证图片标识无效'));
   return new Promise((resolve,reject)=>{
     const child=spawn(executable,[],{windowsHide:true,stdio:['pipe','pipe','pipe'],
       env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});
@@ -23,6 +24,6 @@ export function runSliderWorker(executable,{port,targetId}) {
       finish(null,result);
     });
     child.stdin.on('error',()=>{});
-    child.stdin.end(JSON.stringify({port,targetId}));
+    child.stdin.end(JSON.stringify({port,targetId,...(expectedKey?{expectedKey}:{})}));
   });
 }

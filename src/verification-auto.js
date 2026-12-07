@@ -38,7 +38,8 @@ export async function refreshSlider(cdp,{sleep=delay,isDone=()=>false,isStopped=
 // Only a successful response for the original product marks the operation done.
 // After three attempts, reload once and alert only if the block remains visible.
 export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refresh,runAttempt,
-  verdict,risks,reload,recheckOriginal=async()=>{},onBlocked,onUnconfirmed=()=>{},sleep=delay}){
+  verdict,beforeAttempt=async()=>{},beginAttempt=()=>verdict().version,setReleaseBoundary=null,hasPending=()=>false,risks,reload,recheckOriginal=async()=>{},
+  onBlocked,onUnconfirmed=()=>{},sleep=delay}){
   const stopped=()=>isDone()||isStopped();
   async function waitFor(predicate,ms){
     for(let remaining=ms;remaining>0;remaining-=250){
@@ -46,6 +47,10 @@ export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refres
       await sleep(Math.min(250,remaining));
     }
     return stopped()||await predicate();
+  }
+  async function recheckOrUnconfirmed(){
+    try{await recheckOriginal();}catch{}
+    if(!stopped())await onUnconfirmed();
   }
   async function reloadAndCheck(){
     const oldRisks=risks();
@@ -65,16 +70,33 @@ export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refres
     if(stopped())return;
     if(!await refresh()){
       if(stopped())return;
-      if(attempt<AUTO_ATTEMPTS)await waitFor(()=>false,RETRY_DELAY_MS);
-      continue;
+      await recheckOrUnconfirmed();
+      return;
     }
     if(stopped())return;
-    const previousVerdict=verdict().version;
-    try{await runAttempt();}catch{}
+    try{await beforeAttempt();}catch{if(!stopped())await recheckOrUnconfirmed();return;}
     if(stopped())return;
+    const previousVerdict=beginAttempt();
+    let result;
+    try{result=await runAttempt();}catch{
+      if(!stopped())await recheckOrUnconfirmed();
+      return;
+    }
+    if(stopped())return;
+    if(result?.attempted===false){await recheckOrUnconfirmed();return;}
+    if(setReleaseBoundary&&(result?.movement?.releaseCompleted!==true||!setReleaseBoundary(result.movement.releaseTimestamp))){
+      await recheckOrUnconfirmed();return;
+    }
     await waitFor(()=>verdict().version>previousVerdict,5000);
     if(stopped())return;
-    const outcome=verdict().version>previousVerdict?verdict().passed:null;
+    let outcome=verdict().version>previousVerdict?verdict().passed:null;
+    if(outcome!==null){
+      await waitFor(()=>!hasPending(),5000);
+      if(stopped())return;
+      if(hasPending())outcome=null;
+      else{await waitFor(()=>false,250);if(stopped())return;
+        outcome=hasPending()?null:verdict().version>previousVerdict?verdict().passed:null;}
+    }
     // A positive platform result is checked against the original business read;
     // it must never trigger another blind slider attempt.
     if(outcome===true){
@@ -83,9 +105,14 @@ export async function autoVerificationFlow({isDone,isStopped,hasChallenge,refres
       await reloadAndCheck();
       return;
     }
+    // An absent verdict is not a rejection. Check the original read and stop
+    // if it still cannot establish success, instead of dragging again.
+    if(outcome!==false){await recheckOrUnconfirmed();return;}
+    const failedVersion=verdict().version;
+    await waitFor(()=>false,RETRY_DELAY_MS);
+    if(stopped())return;
+    if(hasPending()||verdict().version!==failedVersion||verdict().passed!==false){await recheckOrUnconfirmed();return;}
     if(attempt<AUTO_ATTEMPTS){
-      await waitFor(()=>false,RETRY_DELAY_MS);
-      if(stopped())return;
       if(!await waitFor(hasChallenge,6000)){if(!stopped())await reloadAndCheck();return;}
     }
   }

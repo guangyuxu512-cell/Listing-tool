@@ -5,7 +5,7 @@ import {listShops} from './shops.js';
 import {identity} from './live-fetch.js';
 import {loginPageState,submitLoginForm} from './login-page.js';
 import {loginChallengeSnapshot,shouldAttemptLoginChallenge,verifyLoginChallenge,MAX_LOGIN_CHALLENGES,
-  MAX_LOGIN_ATTEMPTS,LOGIN_UNKNOWN_RETRY_MS} from './login-verification.js';
+  MAX_LOGIN_ATTEMPTS} from './login-verification.js';
 import {RETRY_DELAY_MS} from './verification-auto.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
@@ -430,7 +430,7 @@ export class LoginRecovery {
         if(!final.observed||!final.visible||!final.key||final.key!==snapshot.key||final.renderReady===false||final.pageHidden===true)
           return {status:'unconfirmed',key:snapshot.key};
       }
-      const runAttempt=async({key}={})=>{
+      const runAttempt=async({key,beforeDispatch}={})=>{
         if(requireAbsent){
           const expectedKey=key||snapshot.key,pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
           let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
@@ -448,7 +448,8 @@ export class LoginRecovery {
           if(last.vendor?.profileId!==profileId||last.vendor.secret!==state.vendor.secret||
             !lastSetting?.enabled||lastSetting.secret!==setting.secret||lastSetting.accountKey!==auth.accountKey||stoppedNow())throw stopped();
         }
-        return this.runSliderAttempt({port,targetId:page.id});
+        await beforeDispatch?.();if(stoppedNow())throw stopped();
+        return this.runSliderAttempt({port,targetId:page.id,expectedKey:key||''});
       };
       return await this.verifyChallenge({cdp,origin,runAttempt,
         isStopped:stoppedNow,maxAttempts:1});
@@ -716,7 +717,8 @@ export class LoginRecovery {
           const idleSubmitted=snapshot.observed&&!snapshot.visible&&retryableView&&!view.submitting&&
             submitted&&!candidate&&!waitingReason;
           if(idleSubmitted){if(!idleSubmittedSince)idleSubmittedSince=this.now();}else idleSubmittedSince=0;
-          const formStalled=idleSubmitted&&this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
+          const formStalled=idleSubmitted&&(!challengeAttempted||['blocked','not_attempted'].includes(challengeOutcome))&&
+            this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
             (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
           const reopenDue=maintenanceReady&&!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
@@ -817,9 +819,9 @@ export class LoginRecovery {
             }
           }
           let attemptedNow=false,retry=false,cookie=null;
-          const retryWait=['blocked','not_attempted'].includes(challengeOutcome)?RETRY_DELAY_MS:LOGIN_UNKNOWN_RETRY_MS;
           const retryDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&
-            this.now()-challengeAt>=retryWait&&!candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
+            ['blocked','not_attempted'].includes(challengeOutcome)&&this.now()-challengeAt>=RETRY_DELAY_MS&&
+            !candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
           const reloadDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&
             challengeOutcome==='blocked'&&!challengeReloaded&&this.now()-challengeAt>=RETRY_DELAY_MS&&
             !candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
