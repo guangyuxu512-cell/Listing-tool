@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {SessionObserver,sessionObservation} from '../src/session-observer.js';
+import {WatchdogWindows} from '../src/watchdog-windows.js';
 import PQueue from 'p-queue';
 
 const a='a'.repeat(32), b='b'.repeat(32);
@@ -81,6 +83,96 @@ test('late verification from a different account cannot validate the current win
   assert.equal(f.rows.get(a).status,'unknown');
   await f.monitor.observe('valid',{profileId:a,accountKey:'new-account'});
   assert.equal(f.rows.get(a).status,'valid');
+});
+
+test('delayed status persistence retains the actual observation time',async()=>{
+  const f=fixture();let now=Date.parse('2026-12-06T00:00:00Z'),release;
+  f.monitor.now=()=>now;
+  f.monitor.vendorAuth=()=>new Promise(resolve=>{release=resolve;});
+  const observed=f.monitor.observe('needs_verification',{profileId:a,accountKey:'account-a'});
+  while(!release)await new Promise(resolve=>setImmediate(resolve));
+  now+=6*60_000;release({accountKey:'account-a'});await observed;
+  assert.equal(f.rows.get(a).status,'needs_verification');
+  assert.equal(f.rows.get(a).observedAt,'2026-12-06T00:00:00.000Z');
+});
+
+test('delayed binding after a completed probe does not refresh its observation time',async()=>{
+  for(const code of [null,'1006']){
+    const f=fixture(async()=>{if(code)throw Object.assign(new Error('expired'),{code});});
+    let now=Date.parse('2026-12-06T00:00:00Z'),calls=0,release;
+    const original=f.monitor.binding.bind(f.monitor);
+    f.monitor.now=()=>now;
+    f.monitor.binding=async()=>{const value=await original();if(++calls===2)await new Promise(resolve=>{release=resolve;});return value;};
+    const checking=f.monitor.check();
+    while(!release)await new Promise(resolve=>setImmediate(resolve));
+    now+=6*60_000;release();await checking;
+    assert.equal(f.rows.get(a).status,code?'expired':'valid');
+    assert.equal(f.rows.get(a).observedAt,'2026-12-06T00:00:00.000Z');
+  }
+});
+
+test('an event from another window cannot cancel the current window probe',async()=>{
+  let release;const f=fixture(()=>new Promise(resolve=>{release=resolve;}));
+  const checking=f.monitor.check();while(!release)await new Promise(resolve=>setImmediate(resolve));
+  await f.monitor.observe('needs_verification',{profileId:b});
+  release([]);await checking;
+  assert.equal(f.rows.get(a).status,'valid');
+});
+
+test('a verification event being authenticated blocks an older successful probe',async()=>{
+  let releaseProbe,releaseEvent,authCalls=0;
+  const f=fixture(()=>new Promise(resolve=>{releaseProbe=resolve;}));
+  f.monitor.vendorAuth=()=>++authCalls===1?Promise.resolve({accountKey:'account-a'}):
+    new Promise(resolve=>{releaseEvent=resolve;});
+  const checking=f.monitor.check();while(!releaseProbe)await new Promise(resolve=>setImmediate(resolve));
+  const observed=f.monitor.observe('needs_verification',{profileId:a,accountKey:'account-a'});
+  while(!releaseEvent)await new Promise(resolve=>setImmediate(resolve));
+  releaseProbe([]);await new Promise(resolve=>setImmediate(resolve));
+  assert.notEqual(f.rows.get(a).status,'valid');
+  releaseEvent({accountKey:'account-a'});await Promise.all([checking,observed]);
+  assert.equal(f.rows.get(a).status,'needs_verification');
+});
+
+test('a rejected account event does not block the valid probe after validation finishes',async()=>{
+  let releaseProbe,releaseEvent,authCalls=0;
+  const f=fixture(()=>new Promise(resolve=>{releaseProbe=resolve;}));
+  f.monitor.vendorAuth=()=>++authCalls===1?Promise.resolve({accountKey:'account-a'}):
+    new Promise(resolve=>{releaseEvent=resolve;});
+  const checking=f.monitor.check();while(!releaseProbe)await new Promise(resolve=>setImmediate(resolve));
+  const observed=f.monitor.observe('needs_verification',{profileId:a,accountKey:'other-account'});
+  while(!releaseEvent)await new Promise(resolve=>setImmediate(resolve));
+  releaseProbe([]);releaseEvent({accountKey:'account-a'});await Promise.all([checking,observed]);
+  assert.equal(f.rows.get(a).status,'valid');
+});
+
+test('an older event rejected by the real window snapshot does not cancel a newer probe',async()=>{
+  let release;const f=fixture(()=>new Promise(resolve=>{release=resolve;}));
+  const windows=new WatchdogWindows({directory:process.cwd(),processStartedAt:1,
+    executablePath:path.resolve('fake-publisher.exe'),write:()=>{}});
+  f.monitor.windows=windows;f.monitor.now=()=>Date.parse('2026-12-06T00:06:00Z');
+  await f.monitor.binding();windows.observe(a,'needs_verification','2026-12-06T00:05:00.000Z');
+  const checking=f.monitor.check();while(!release)await new Promise(resolve=>setImmediate(resolve));
+  await f.monitor.observe('unknown',{profileId:a},'2026-12-06T00:00:00.000Z');
+  release([]);await checking;
+  assert.equal(windows.windows.get(a).status,'valid');
+  assert.equal(windows.windows.get(a).observedAt,'2026-12-06T00:06:00.000Z');
+});
+
+test('an event from an earlier session of the same account is not applied to its replacement',async()=>{
+  const f=fixture();await f.monitor.binding();
+  f.set({vendor:{profileId:a,profileName:'41 号',secret:'encrypted-new'}});
+  f.monitor.vendorAuth=async()=>({accountKey:'same-account'});
+  await f.monitor.observe('needs_verification',{profileId:a,accountKey:'same-account',secret:'encrypted-test-a'});
+  assert.equal(f.rows.get(a).status,'unknown');
+});
+
+test('an event using an old token cannot overwrite the same account\'s newer session',async()=>{
+  const f=fixture();await f.monitor.binding();
+  f.monitor.vendorAuth=async()=>({accountKey:'same-account',token:'new-token'});
+  await f.monitor.observe('valid',{profileId:a,accountKey:'same-account',token:'new-token'});
+  await f.monitor.observe('expired',{profileId:a,accountKey:'same-account',token:'old-token'});
+  assert.equal(f.rows.get(a).status,'valid');
+  assert.equal(JSON.stringify([...f.rows]).includes('new-token'),false);
 });
 
 test('an added but unconnected Bit window is shown as unknown and never borrows another profile login',async()=>{

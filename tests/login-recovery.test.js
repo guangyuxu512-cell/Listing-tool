@@ -6,6 +6,7 @@ import {loginPageState,submitLoginForm} from '../src/login-page.js';
 import {identity} from '../src/live-fetch.js';
 import {createVendorFetcher} from '../src/vendor-transport.js';
 import {createVendorAuth} from '../src/vendor-auth.js';
+import {SessionObserver} from '../src/session-observer.js';
 
 const profile='a'.repeat(32);
 const jwt=(uid,exp)=>'x.'+Buffer.from(JSON.stringify({uid,coId:'company',exp})).toString('base64url')+'.x';
@@ -995,7 +996,107 @@ test('组件三次没有执行时说明原因，停止重复尝试，之后登�
   const task=f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'});
   await until(()=>attempts===3);for(let i=0;i<15;i++)await tick();
   assert.equal(attempts,3);assert.equal(reloads,0);assert.match(f.service.status,/未执行|未确认/);
+  assert.equal((await f.credentialsStore.read()).autoLogin[profile].challengeReason,'滑块轨道不可用');
   ready=true;assert.equal((await task).token,f.newToken);assert.equal(attempts,3);
+});
+
+test('持续看到验证时定期上报，无法观察时不刷新，消失后不冒称已登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
+    challengeAttempted:true,challengeAttempts:3,challengeRounds:1,challengeOutcome:'not_attempted'}));
+  let clock=1000,probes=0,waits=0;const observations=[];
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;
+  f.service.onChallengeObservation=(status,expected)=>observations.push({status,expected,at:clock});
+  f.service.probeChallenge=async()=>{probes++;return probes===5?{observed:false,visible:false}:
+    {observed:true,visible:probes<6,key:'same'};};
+  f.service.wait=async()=>{clock+=30000;if(++waits>=8)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.deepEqual(observations.map(x=>x.status),['needs_verification','needs_verification','unknown']);
+  assert.deepEqual(observations.map(x=>x.at),[1000,61000,121000]);
+  assert.ok(observations.every(x=>x.expected.profileId===profile&&x.expected.accountKey===identity(f.oldToken).key));
+});
+
+test('真实会话观察器接收验证状态，其他窗口不受影响',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
+    challengeAttempted:true,challengeAttempts:3,challengeRounds:1,challengeOutcome:'not_attempted'}));
+  let clock=Date.parse('2026-12-07T00:00:00Z'),waits=0,activeObservation;const other='b'.repeat(32),rows=new Map();
+  const windows={register:(id,name)=>{if(!rows.has(id))rows.set(id,{name,status:'unknown'});},
+    observe:(id,status,observedAt)=>rows.set(id,{...rows.get(id),status,observedAt}),remove:id=>rows.delete(id)};
+  windows.register(other,'窗口 B');windows.observe(other,'valid',new Date(clock).toISOString());
+  const observer=new SessionObserver({store:f.store,windows,now:()=>clock,
+    vendorAuth:async()=>({accountKey:identity(f.oldToken).key})});
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;
+  f.service.onChallengeObservation=(status,expected)=>observer.observe(status,expected);
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same'});
+  f.service.wait=async()=>{await observer.observationTail;clock+=30000;
+    if(++waits>=6){activeObservation={...rows.get(profile)};f.service.close();}await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  await observer.observationTail;
+  assert.equal(activeObservation.status,'needs_verification');
+  assert.ok(Date.parse(activeObservation.observedAt)>=Date.parse('2026-12-07T00:02:00Z'));
+  assert.equal(rows.get(profile).status,'unknown');
+  assert.equal(rows.get(other).status,'valid');assert.equal(rows.get(other).observedAt,'2026-12-07T00:00:00.000Z');
+});
+
+test('无法再读取验证页时立即变为未知，连接异常也不延续旧验证状态',async()=>{
+  for(const mode of ['unobservable','connect-error','list-error']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
+      challengeAttempted:true,challengeAttempts:3,challengeRounds:1,challengeOutcome:'not_attempted'}));
+    let pages=0,connections=0,probes=0,waits=0;const observations=[];
+    f.service.readCandidate=async()=>null;
+    f.service.onChallengeObservation=status=>observations.push(status);
+    f.service.pages=async()=>{if(++pages>1&&mode==='list-error')throw new Error('browser unavailable');
+      return [{id:'tab',type:'page',url:'https://account.scm121.com/user/login'}];};
+    f.service.connectPage=async()=>{if(++connections>1&&mode==='connect-error')throw new Error('connection failed');
+      return {evaluate:async()=>({kind:'form'}),send:async()=>{},close(){}};};
+    f.service.probeChallenge=async()=>++probes===1?{observed:true,visible:true,key:'same'}:{observed:false,visible:false};
+    f.service.wait=async()=>{if(++waits>=3)f.service.close();await tick();};
+    await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}));
+    assert.deepEqual(observations,['needs_verification','unknown'],mode);
+  }
+});
+
+test('平台明确要求验证按实际响应上报，恢复中断后降为未知',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  let clock=1000,waits=0;const observations=[];
+  f.service.now=()=>clock;f.service.pages=async()=>[];
+  f.service.readCandidate=async()=>({waitReason:'聚水潭要求安全验证，等待确认',security:true,
+    observedAt:'2026-12-07T00:00:00.000Z'});
+  f.service.onChallengeObservation=(status,_expected,observedAt)=>observations.push({status,observedAt});
+  f.service.wait=async()=>{clock+=1000;if(++waits>=3)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.deepEqual(observations.map(item=>item.status),['needs_verification','unknown']);
+  assert.equal(observations[0].observedAt,'2026-12-07T00:00:00.000Z');
+});
+
+test('恢复登录后的有效状态保留店铺认证完成的时间，不保存观察元数据',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});f.setReady();
+  let clock=Date.parse('2026-12-07T00:00:00Z'),metadata,entered;
+  f.service.now=()=>clock;
+  f.service.onStatus=(status,observation)=>{if(status==='登录已恢复')metadata=observation;};
+  const auth={accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'};
+  const candidate=await f.service.readCandidate(1234,auth),state=await f.store.read(),setting=await f.service.settings(profile);
+  const gate=deferred(),started=new Promise(resolve=>{entered=resolve;}),update=f.store.update.bind(f.store);
+  f.store.update=async fn=>{entered();await gate.promise;return update(fn);};
+  const accepted=f.service.acceptCandidate({candidate,state,auth,profileId:profile,setting,port:1234,closeLoginPage:false});
+  await started;clock+=6*60_000;gate.resolve();const result=await accepted;
+  assert.equal(metadata.observedAt,'2026-12-07T00:00:00.000Z');
+  assert.equal(metadata.secret,(await f.store.read()).vendor.secret);
+  assert.equal('observedAt' in result,false);
+  assert.equal('observedAt' in JSON.parse(f.store.decrypt(metadata.secret)),false);
+});
+
+test('恢复旧记录时保留自动验证未执行原因，不额外执行验证',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
+    challengeAttempted:true,challengeAttempts:3,challengeRounds:1,challengeOutcome:'not_attempted',challengeReason:'滑块轨道不可用'}));
+  let attempts=0,waits=0;f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.readCandidate=async()=>null;f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same'});
+  f.service.wait=async()=>{if(++waits>=5)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.ok(f.events.includes('自动验证未执行：滑块轨道不可用'));assert.equal(attempts,0);
 });
 
 test('一个窗口等待验证时，不影响另一个窗口的独立登录恢复',async()=>{
@@ -1066,4 +1167,60 @@ test('失效后的只读请求等待一次恢复；写入请求不自动重放',
   assert.equal((await read.json()).success,true);assert.equal(reads,2);
   const write=await transport.fetcher('https://gyl.scm121.com/api/goods/supplier/shelves/singleShelvesDouDian',{method:'POST'});
   assert.equal(write.status,401);assert.equal(writes,1);assert.equal(recoveries,2);
+});
+
+test('旧请求在同账号新会话保存后才返回时，不覆盖状态、不重新登录',async()=>{
+  for(const mode of ['401','403','network']){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    const gate=deferred(),entered=deferred(),rows=new Map();let recoveryRuns=0;
+    const windows={register:(id,name)=>{if(!rows.has(id))rows.set(id,{name,status:'unknown'});},
+      observe:(id,status,observedAt)=>rows.set(id,{...rows.get(id),status,observedAt}),remove:id=>rows.delete(id)};
+    const vendorAuth=createVendorAuth({store:f.store,boundProfile:{id:profile}});
+    const observer=new SessionObserver({store:f.store,windows,vendorAuth,boundProfile:{id:profile}});
+    f.service.run=async()=>{recoveryRuns++;throw new Error('unexpected recovery');};
+    const make=createVendorFetcher({store:f.store,vendorPacer:{wrap:fn=>fn},
+      recoverLogin:(auth,binding)=>f.service.recover(auth,binding),
+      onSessionStatus:(status,auth,binding)=>observer.observe(status,{...binding,accountKey:auth.accountKey,token:auth.token}),
+      fetchDirect:async()=>{entered.resolve();await gate.promise;if(mode==='network')throw new Error('network');
+        return new Response('',{status:Number(mode)});}});
+    const transport=await make({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'});
+    const request=transport.fetcher('https://gyl.scm121.com/api/goods/supplier/shelves/singleShelvesDouDian',{method:'POST'});
+    const done=request.then(value=>({value}),error=>({error}));await entered.promise;
+    const newer=f.store.encrypt(JSON.stringify({token:f.newToken,gwfp:'new'}));
+    await f.store.update(s=>{s.vendor.secret=newer;});
+    await observer.observe('valid',{profileId:profile,accountKey:identity(f.oldToken).key,secret:newer,token:f.newToken});
+    gate.resolve();const result=await done;
+    if(mode==='network')assert.match(result.error.message,/network/);else assert.equal(result.value.status,Number(mode));
+    for(let i=0;i<8;i++)await tick();await observer.observationTail;
+    assert.equal(rows.get(profile).status,'valid',mode);assert.equal(recoveryRuns,0,mode);
+    transport.close();
+  }
+});
+
+test('旧会话触发恢复时直接沿用同账号已保存的新会话，不提交登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});let runs=0;
+  f.service.run=async()=>{runs++;throw new Error('unexpected recovery');};
+  const newer=f.store.encrypt(JSON.stringify({token:f.newToken,gwfp:'new'}));
+  await f.store.update(s=>{s.vendor.secret=newer;});
+  const result=await f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken},
+    {profileId:profile,secret:newer});
+  assert.equal(result.token,f.newToken);assert.equal(runs,0);
+});
+
+test('旧只读请求遇 401 时使用同窗口已更新的会话重试，不重新登录',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  const gate=deferred(),entered=deferred();let reads=0,runs=0,lastToken='';
+  f.service.run=async()=>{runs++;throw new Error('unexpected recovery');};
+  const make=createVendorFetcher({store:f.store,vendorPacer:{wrap:fn=>fn},
+    recoverLogin:(auth,binding)=>f.service.recover(auth,binding),
+    fetchDirect:async(_url,options)=>{reads++;lastToken=options.headers?.Authorization||'';
+      if(reads===1){entered.resolve();await gate.promise;return new Response('',{status:401});}
+      return Response.json({success:true,data:[]});}});
+  const transport=await make({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'});
+  const work=transport.fetcher('https://gyl.scm121.com/api/company/shop/queryUserAuthShops',
+    {headers:{Authorization:f.oldToken,gwfp:'old'}});
+  await entered.promise;
+  await f.store.update(s=>{s.vendor.secret=f.store.encrypt(JSON.stringify({token:f.newToken,gwfp:'new'}));});
+  gate.resolve();assert.equal((await (await work).json()).success,true);
+  assert.equal(reads,2);assert.equal(lastToken,f.newToken);assert.equal(runs,0);transport.close();
 });

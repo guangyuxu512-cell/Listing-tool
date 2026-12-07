@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import {identity,liveBrowserFetch} from '../src/live-fetch.js';
 import {VendorApi} from '../src/vendor-api.js';
 import {createVendorFetcher} from '../src/vendor-transport.js';
+import {SessionObserver} from '../src/session-observer.js';
 
 const token=(coId,uid,nonce='')=>'x.'+Buffer.from(JSON.stringify({coId,uid,nonce})).toString('base64url')+'.x';
 
@@ -92,6 +93,37 @@ test('验证页读成功后使用该响应，准备和发布间同商品不重�
   assert.deepEqual(f.notices,['waiting','resolved']);
   f.setToken(token('1','another-account'));
   await assert.rejects(liveBrowserFetch(publishSession,detailUrl,{method:'POST',body:detailBody('abc-123')}),{code:'AUTH'});
+});
+
+test('登录更新后详情验证上报实际会话，验证期间再次换会话不误报有效',async()=>{
+  for(const replaceDuringVerification of [false,true]){
+    const f=challengedDetailFixture(),old=token('1','2','old'),renewed=token('1','2','new'),later=token('1','2','later');
+    const profile='a'.repeat(32),accountKey=identity(old).key,rows=new Map(),observed=[];
+    let savedToken=renewed;f.setToken(renewed);f.session.port=1234;f.session.close=()=>{};
+    f.session.fetch=(url,options)=>liveBrowserFetch(f.session,url,options);
+    const store={read:async()=>({vendor:{profileId:profile,profileName:'模拟窗口',secret:'current-binding'}})};
+    const windows={register:(id,name)=>{if(!rows.has(id))rows.set(id,{name,status:'unknown'});},
+      observe:(id,status,observedAt)=>rows.set(id,{...rows.get(id),status,observedAt}),remove:id=>rows.delete(id)};
+    const observer=new SessionObserver({store,windows,vendorAuth:async()=>({accountKey,token:savedToken})});
+    const make=createVendorFetcher({store,bitService:async()=>({ports:async()=>({[profile]:1234})}),
+      vendorPacer:{wrap:fn=>fn},openSession:async()=>f.session,
+      currentLogin:()=>({accountKey,token:renewed,gwfp:'new'}),
+      fetchDirect:async()=>Response.json({success:false,code:'1020200'})});
+    const transport=await make({accountKey,token:old,gwfp:'old'},{onVerification:(state,actual)=>{
+      observed.push({state,actual});
+      if(state==='waiting')void observer.observe('needs_verification',{profileId:profile,...actual});
+      if(state==='resolved')void observer.observe('valid',{profileId:profile,...actual});
+    }});
+    const work=transport.fetcher(detailUrl,{method:'POST',body:detailBody('abc-123')});
+    await f.navigated;await observer.observationTail;
+    assert.equal(rows.get(profile).status,'needs_verification');
+    assert.equal(observed.find(row=>row.state==='waiting').actual.token,renewed);
+    if(replaceDuringVerification){savedToken=later;f.setToken(later);}
+    f.confirm(detailBody('abc-123'));assert.equal((await (await work).json()).success,true);
+    await observer.observationTail;
+    assert.equal(rows.get(profile).status,replaceDuringVerification?'needs_verification':'valid');
+    assert.equal(JSON.stringify([...rows]).includes(renewed),false);transport.close();
+  }
 });
 
 test('等待验证时其他详情排队，后续商品可独立处理新验证',async()=>{
