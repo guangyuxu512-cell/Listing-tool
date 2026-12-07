@@ -1071,6 +1071,36 @@ test('平台明确要求验证按实际响应上报，恢复中断后降为未�
   assert.equal(observations[0].observedAt,'2026-12-07T00:00:00.000Z');
 });
 
+test('平台风险短暂不可观察后再次出现，立即重新上报待验证',async()=>{
+  for(const uncertain of [null,{waitReason:'聚水潭账号权限或登录状态无法确认'},{waitReason:'聚水潭登录状态暂时无法确认'}]){
+    const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'missing'}));
+    let clock=1000,waits=0,reads=0;const observations=[];
+    f.service.now=()=>clock;f.service.pages=async()=>[];
+    f.service.readCandidate=async()=>++reads===2?uncertain:{waitReason:'聚水潭要求安全验证，等待确认',security:true};
+    f.service.onChallengeObservation=status=>observations.push(status);
+    f.service.wait=async()=>{clock+=3000;if(++waits>=9)f.service.close();await tick();};
+    await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+    assert.ok(reads>=3);
+    assert.deepEqual(observations,['needs_verification','unknown','needs_verification','unknown']);
+  }
+});
+
+test('验证页消失后再次收到平台风控时不被旧节流状态阻挡',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
+    challengeAttempted:true,challengeAttempts:3,challengeRounds:1,challengeOutcome:'not_attempted'}));
+  let clock=1000,waits=0,probes=0;const observations=[];
+  f.service.now=()=>clock;
+  f.service.readCandidate=async()=>({waitReason:'聚水潭要求安全验证，等待确认',security:true});
+  f.service.probeChallenge=async()=>({observed:true,visible:++probes<=2,key:'same'});
+  f.service.onChallengeObservation=status=>observations.push(status);
+  f.service.wait=async()=>{clock+=1000;if(++waits>=8)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  const lost=observations.indexOf('unknown');
+  assert.ok(lost>=0);assert.ok(observations.slice(lost+1).includes('needs_verification'));
+});
+
 test('恢复登录后的有效状态保留店铺认证完成的时间，不保存观察元数据',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});f.setReady();
   let clock=Date.parse('2026-12-07T00:00:00Z'),metadata,entered;

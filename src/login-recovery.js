@@ -321,8 +321,8 @@ export class LoginRecovery {
         if(['10209998','RISK'].includes(String(error?.code||'')))return {waitReason:'聚水潭要求安全验证，等待确认',
           security:true,observedAt:new Date(this.now()).toISOString(),
           freshSession:typeof expected.token==='string'&&!!expected.token&&auth.token!==expected.token};
-        if(String(error?.code||'')==='403')return {waitReason:'聚水潭账号权限或登录状态无法确认'};
-        return {waitReason:'聚水潭登录状态暂时无法确认'};
+        if(String(error?.code||'')==='403')return {waitReason:'聚水潭账号权限或登录状态无法确认',observedAt:new Date(this.now()).toISOString()};
+        return {waitReason:'聚水潭登录状态暂时无法确认',observedAt:new Date(this.now()).toISOString()};
       }
       this.lastInvalidToken='';this.lastInvalidUntil=0;
       return {...auth,observedAt:new Date(this.now()).toISOString()};
@@ -464,6 +464,7 @@ export class LoginRecovery {
       notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
       challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0;
     const reportChallenge=(status,observedAt)=>{
+      if(status==='unknown'){riskObserved=false;lastRiskObservation=0;}
       const expected={profileId,accountKey:auth.accountKey,secret:state.vendor.secret};
       try{Promise.resolve(this.onChallengeObservation(status,expected,observedAt)).catch(()=>{});}catch{}
     };
@@ -508,9 +509,10 @@ export class LoginRecovery {
         if(readSlot.error)throw readSlot.error;
         candidate=readSlot.value;readSlot=null;
         if(candidate?.waitReason){
-          if(candidate.security&&(!lastRiskObservation||this.now()-lastRiskObservation>=CHALLENGE_OBSERVATION_MS)){
+          if(candidate.security&&(!riskObserved||!lastRiskObservation||this.now()-lastRiskObservation>=CHALLENGE_OBSERVATION_MS)){
             riskObserved=true;lastRiskObservation=this.now();reportChallenge('needs_verification',candidate.observedAt);
           }
+          if(!candidate.security&&riskObserved&&!challengeObserved){riskObserved=false;reportChallenge('unknown',candidate.observedAt);}
           waitingReason=candidate;candidate=null;
           // Keep inspecting the page during a risk prompt, but don't call the
           // shop API every second while the provider is rejecting requests.
