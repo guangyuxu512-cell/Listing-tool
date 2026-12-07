@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {SessionObserver,sessionObservation} from '../src/session-observer.js';
 import {WatchdogWindows} from '../src/watchdog-windows.js';
+import {identity} from '../src/live-fetch.js';
+import {createVendorAuth} from '../src/vendor-auth.js';
+import {createLoginWriteGate} from '../src/login-write-gate.js';
+import {createVendorFetcher} from '../src/vendor-transport.js';
+import {VendorApi} from '../src/vendor-api.js';
+import {reserveLoginObservation,markExpiredLogin,clearExpiredLogin,loginObservationEpoch,
+  markLoginObservationUnknown,isInMemoryLoginPending} from '../src/login-recovery.js';
 import PQueue from 'p-queue';
 
 const a='a'.repeat(32), b='b'.repeat(32);
@@ -22,6 +29,26 @@ test('only a successful authenticated read reports a window valid', async () => 
   assert.equal(f.rows.get(a).status,'valid');
   assert.equal(f.rows.get(a).observedAt,'2026-12-06T00:00:00.000Z');
   assert.equal(JSON.stringify([...f.rows]).includes('not-persisted'),false);
+});
+
+test('登录验证码待确认时，周期店铺读取不覆盖真实验证观察或刷新时间',async()=>{
+  const one=fixture(),two=fixture();let pending=true;
+  one.monitor.hasPendingVerification=()=>pending;
+  await one.monitor.binding();await one.monitor.observe('needs_verification',{},'2026-12-05T23:59:00.000Z');
+  await one.monitor.check();await one.monitor.observe('valid');
+  assert.equal(one.rows.get(a).status,'needs_verification');
+  assert.equal(one.rows.get(a).observedAt,'2026-12-05T23:59:00.000Z');
+  await two.monitor.check();assert.equal(two.rows.get(a).status,'valid');
+  pending=false;await one.monitor.check();assert.equal(one.rows.get(a).status,'valid');
+});
+
+test('单次店铺读取成功不能解除仍有待验证证据的失效围栏',async()=>{
+  const f=fixture();let validated=0,pending=true;
+  f.monitor.hasPendingVerification=()=>pending;
+  f.monitor.onValidated=()=>{validated++;};
+  await f.monitor.binding();await f.monitor.observe('needs_verification',{},'2026-12-05T23:59:00.000Z');
+  await f.monitor.check();assert.equal(validated,0);assert.equal(f.rows.get(a).status,'needs_verification');
+  pending=false;await f.monitor.check();assert.equal(validated,1);assert.equal(f.rows.get(a).status,'valid');
 });
 
 test('platform authentication and verification failures are distinguished from network and permissions', async () => {
@@ -203,4 +230,257 @@ test('50 windows share a bounded probe queue and keep independent status observa
   assert.equal(maxActive,1);assert.equal(rows.size,50);
   for(let i=0;i<50;i++)assert.equal(rows.get(i.toString(16).padStart(32,'0')).status,
     ['valid','expired','needs_verification','unknown'][i%4]);
+});
+
+const testJwt=(uid,tag='old')=>'x.'+Buffer.from(JSON.stringify({uid,coId:'synthetic',tag,
+  exp:Math.floor(Date.now()/1000)+3600})).toString('base64url')+'.x';
+const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
+
+function fencedFixture(uid){
+  const token=testJwt(uid),nextToken=testJwt(uid,'new'),account=identity(token);
+  const values={one:{token,gwfp:'g'},two:{token,gwfp:'g'},different:{token:nextToken,gwfp:'g'}};
+  let state={vendor:{profileId:a,profileName:'窗口 A',secret:'one'}};
+  const shared={autoLogin:{[a]:{enabled:true,secret:'credentials',accountKey:account.key}}};
+  const store={read:async()=>structuredClone(state),readCurrent:()=>structuredClone(state),
+    decrypt:secret=>JSON.stringify(values[secret])};
+  const credentialsStore={read:async()=>structuredClone(shared),readCurrent:()=>structuredClone(shared)};
+  const gate=createLoginWriteGate({store,credentialsStore,sleep:()=>new Promise(resolve=>setTimeout(resolve,2))});
+  const vendorAuth=createVendorAuth({store,waitForWrite:gate});
+  const statuses=[],recoveries=[],observed=[],windows={register(){},remove(){},
+    observe:(id,status)=>{statuses.push({id,status});return true;}};
+  const monitor=new SessionObserver({store,vendorAuth,windows,
+    reserveExpiredObservation:(auth,binding)=>reserveLoginObservation(binding.profileId,auth.accountKey),
+    onExpiredObserved:(auth,binding)=>{
+      const current=store.readCurrent(),saved=JSON.parse(store.decrypt(current.vendor.secret));
+      if(current.vendor.profileId!==binding.profileId||saved.token!==auth.token||
+        identity(saved.token).key!==auth.accountKey)return false;
+      markExpiredLogin(binding.profileId,auth.accountKey,current.vendor.secret,saved.token);
+      observed.push({profileId:binding.profileId,secret:current.vendor.secret});return true;
+    },onExpired:(auth,binding)=>recoveries.push({auth,binding})});
+  return {token,nextToken,account,store,gate,monitor,statuses,recoveries,observed,
+    setSecret:secret=>{state.vendor.secret=secret;},setProfile:id=>{state.vendor.profileId=id;}};
+}
+
+test('店铺探测返回 401 时即使任务中途开始也先围栏，另一窗口仍可写入',async()=>{
+  const f=fencedFixture('busy-observer'),probe=deferred(),entered=deferred(),after=deferred(),continueBinding=deferred();
+  let busy=false,writes=0;
+  f.monitor.isBusy=()=>busy;
+  f.monitor.readShops=async()=>{entered.resolve();await probe.promise;throw Object.assign(new Error('synthetic'),{code:'401'});};
+  const binding=f.monitor.binding.bind(f.monitor);let bindings=0;
+  f.monitor.binding=async()=>{if(++bindings===2){after.resolve();await continueBinding.promise;}return binding();};
+  const checking=f.monitor.check();await entered.promise;busy=true;probe.resolve();await after.promise;
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  const transport=await createVendorFetcher({store:f.store,bitService:async()=>({}),vendorPacer:{wrap:fn=>fn},
+    waitForWrite:f.gate,fetchDirect:async()=>{writes++;return Response.json({success:true,data:{}});}})
+    ({token:f.token,gwfp:'g',accountKey:f.account.key});
+  const write=new VendorApi({token:f.token,gwfp:'g'},transport.fetcher).submit({});
+  await new Promise(resolve=>setTimeout(resolve,10));assert.equal(writes,0);
+  const other=fencedFixture('other-observer');other.setProfile(b);
+  await other.gate({profileId:b,accountKey:other.account.key,background:true});
+  continueBinding.resolve();await checking;
+  assert.equal(f.recoveries.length,1);assert.equal(f.observed.length,1);assert.equal(writes,0);
+  const secret=(await f.store.read()).vendor.secret;
+  clearExpiredLogin(a,f.account.key,secret,loginObservationEpoch(a,f.account.key));
+  await write;assert.equal(writes,1);transport.close();f.monitor.close();
+});
+
+test('旧探测 401 遇到重新加密时按实际 Token 区分同会话与新会话',async()=>{
+  for(const [replacement,expired] of [['two',true],['different',false]]){
+    const f=fencedFixture('reencrypt-'+replacement),probe=deferred(),entered=deferred();
+    f.monitor.readShops=async()=>{entered.resolve();await probe.promise;throw Object.assign(new Error('synthetic'),{code:'1006'});};
+    const checking=f.monitor.check();await entered.promise;f.setSecret(replacement);probe.resolve();await checking;
+    assert.equal(f.observed.length,expired?1:0,replacement);
+    assert.equal(f.recoveries.length,expired?1:0,replacement);
+    assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),!expired,replacement);
+    if(expired){
+      assert.equal(f.observed[0].secret,'two');assert.equal(f.recoveries[0].binding.secret,'two');
+      clearExpiredLogin(a,f.account.key,'two',loginObservationEpoch(a,f.account.key));
+    }
+    f.monitor.close();
+  }
+});
+
+test('同 Token 的 401 即使有较新显示也须围栏，切换窗口不串用',async()=>{
+  for(const mode of ['new-event','profile-changed']){
+    const f=fencedFixture('stale-'+mode),probe=deferred(),entered=deferred();
+    f.monitor.readShops=async()=>{entered.resolve();await probe.promise;throw Object.assign(new Error('synthetic'),{code:'401'});};
+    const checking=f.monitor.check();await entered.promise;
+    if(mode==='new-event')await f.monitor.observe('valid',{profileId:a,accountKey:f.account.key,token:f.token});
+    else f.setProfile(b);
+    probe.resolve();await checking;
+    assert.equal(f.observed.length,mode==='new-event'?1:0,mode);
+    assert.equal(f.recoveries.length,mode==='new-event'?1:0,mode);
+    if(mode==='new-event'){
+      assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+      assert.equal(f.statuses.at(-1).status,'unknown');
+      clearExpiredLogin(a,f.account.key,'one',loginObservationEpoch(a,f.account.key),f.token);
+    }
+    assert.equal(f.statuses.some(item=>item.id===b&&item.status==='expired'),false);
+    f.monitor.close();
+  }
+});
+
+test('401 预约后有效事件才完成，仍须对同 Token 落锁但不覆盖事件显示',async()=>{
+  const f=fencedFixture('event-in-401'),probe=deferred(),entered=deferred(),suspended=deferred(),resume=deferred();
+  f.monitor.readShops=async()=>{entered.resolve();await probe.promise;throw Object.assign(new Error('synthetic'),{code:'401'});};
+  const binding=f.monitor.binding.bind(f.monitor);let calls=0;
+  f.monitor.binding=async()=>{if(++calls===2){suspended.resolve();await resume.promise;}return binding();};
+  const checking=f.monitor.check();await entered.promise;probe.resolve();await suspended.promise;
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  await f.monitor.observe('valid',{profileId:a,accountKey:f.account.key,token:f.token});
+  resume.resolve();await checking;
+  assert.equal(f.observed.length,1);assert.equal(f.recoveries.length,1);
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  assert.equal(f.statuses.at(-1).status,'unknown');
+  clearExpiredLogin(a,f.account.key,'one',loginObservationEpoch(a,f.account.key),f.token);f.monitor.close();
+});
+
+test('同 Token 401 后仅把竞态中的 valid 显示降为未知，保留验证状态和真实观察时间',async()=>{
+  for(const [status,time,expected] of [
+    ['valid','2026-12-05T23:59:00.000Z','unknown'],
+    ['valid','2026-12-06T00:01:00.000Z','unknown'],
+    ['needs_verification','2026-12-05T23:59:00.000Z','needs_verification'],
+    ['needs_verification','2026-12-06T00:01:00.000Z','needs_verification'],
+  ]){
+    const entered=deferred(),probe=deferred();
+    const f=fixture(async()=>{entered.resolve();await probe.promise;throw Object.assign(new Error('synthetic'),{code:'401'});});
+    f.monitor.vendorAuth=async()=>({token:'not-persisted',accountKey:'synthetic-account'});
+    const checking=f.monitor.check();await entered.promise;
+    await f.monitor.observe(status,{},time);probe.resolve();await checking;
+    assert.equal(f.rows.get(a).status,expected,status+' '+time);
+    assert.equal(f.rows.get(a).observedAt,expected==='unknown'?null:time,status+' '+time);
+    f.monitor.close();
+  }
+});
+
+test('失效状态写入失败也不阻止真实 401 启动恢复',async()=>{
+  const f=fencedFixture('expired-status-write-failure');
+  const observe=f.monitor.windows.observe;
+  f.monitor.windows.observe=(id,status)=>{if(status==='expired')throw new Error('synthetic disk failure');return observe(id,status);};
+  f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'401'});};
+  await f.monitor.check();
+  assert.equal(f.observed.length,1);assert.equal(f.recoveries.length,1);
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  clearExpiredLogin(a,f.account.key,'one',loginObservationEpoch(a,f.account.key),f.token);f.monitor.close();
+});
+
+test('401 围栏遇到状态写入排队时保持预约，并按最新实际 Token 安全重试',async()=>{
+  for(const replacement of ['two','different','profile-changed']){
+    const f=fencedFixture('queued-'+replacement),suspended=deferred(),resume=deferred();
+    const observed=f.monitor.onExpiredObserved.bind(f.monitor);let attempts=0;
+    f.monitor.onExpiredObserved=(auth,binding)=>{
+      if(++attempts===1)throw new Error('state update is pending');
+      return observed(auth,binding);
+    };
+    f.monitor.sleep=async()=>{suspended.resolve();await resume.promise;};
+    f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'401'});};
+    const checking=f.monitor.check();await suspended.promise;
+    assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false,replacement);
+    if(replacement==='profile-changed')f.setProfile(b);
+    else f.setSecret(replacement);
+    let nextEpoch;
+    if(replacement==='different')nextEpoch=markExpiredLogin(a,f.account.key,'different',f.nextToken);
+    resume.resolve();await checking;
+    assert.equal(f.observed.length,replacement==='two'?1:0,replacement);
+    assert.equal(f.recoveries.length,replacement==='two'?1:0,replacement);
+    if(replacement==='two'){
+      assert.equal(f.observed[0].secret,'two');
+      // Subsequent re-encryption of the same actual token cannot bypass it.
+      f.setSecret('one');assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+      clearExpiredLogin(a,f.account.key,'two',loginObservationEpoch(a,f.account.key),f.token);
+    }
+    if(replacement==='different'){
+      // The delayed old 401 must not overwrite the newer token's own fence.
+      assert.equal(loginObservationEpoch(a,f.account.key),nextEpoch);
+      assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+      clearExpiredLogin(a,f.account.key,'different',nextEpoch,f.nextToken);
+    }
+    f.monitor.close();
+  }
+});
+
+test('401 围栏遇到绑定读取暂时失败时，不会放行其他店铺写请求',async()=>{
+  const f=fencedFixture('binding-read-failure'),suspended=deferred(),resume=deferred();
+  const binding=f.monitor.binding.bind(f.monitor);let calls=0;
+  f.monitor.binding=async()=>{if(++calls===2)throw new Error('synthetic read failure');return binding();};
+  f.monitor.sleep=async()=>{suspended.resolve();await resume.promise;};
+  f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'1006'});};
+  const checking=f.monitor.check();await suspended.promise;
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  resume.resolve();await checking;
+  assert.equal(f.observed.length,1);assert.equal(f.recoveries.length,1);
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  clearExpiredLogin(a,f.account.key,'one',loginObservationEpoch(a,f.account.key),f.token);
+  f.monitor.close();
+});
+
+test('上报状态写入失败也不能释放尚未完成的 401 围栏',async()=>{
+  const f=fencedFixture('failed-watchdog-write'),suspended=deferred(),resume=deferred();
+  const observed=f.monitor.onExpiredObserved.bind(f.monitor);let attempts=0;
+  f.monitor.onExpiredObserved=(auth,binding)=>{if(++attempts===1)throw new Error('queued update');return observed(auth,binding);};
+  const observe=f.monitor.windows.observe;let failed=false;
+  f.monitor.windows.observe=(id,status)=>{
+    if(status==='unknown'&&attempts>0&&!failed){failed=true;throw new Error('synthetic disk failure');}
+    return observe(id,status);
+  };
+  f.monitor.sleep=async()=>{suspended.resolve();await resume.promise;};
+  f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'401'});};
+  const checking=f.monitor.check();await suspended.promise;
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  resume.resolve();await checking;assert.equal(f.observed.length,1);
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  clearExpiredLogin(a,f.account.key,'one',loginObservationEpoch(a,f.account.key),f.token);f.monitor.close();
+});
+
+test('绑定读取永不返回时，关闭观察器会登记未知并及时释放临时预约',async()=>{
+  const f=fencedFixture('stuck-close'),entered=deferred(),late=deferred();
+  const read=f.store.read;let reads=0,unknown=0;
+  f.store.read=async()=>{if(++reads===3){entered.resolve();await late.promise;}return read();};
+  f.monitor.onExpiredObservationUnknown=(auth,binding)=>{
+    unknown++;markLoginObservationUnknown(binding.profileId,auth.accountKey);
+  };
+  f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'401'});};
+  const checking=f.monitor.check();await entered.promise;
+  assert.equal(f.gate.checkNow({profileId:a,accountKey:f.account.key}),false);
+  f.monitor.close();
+  const result=await Promise.race([checking.then(()=>'closed'),new Promise(resolve=>setTimeout(()=>resolve('hung'),100))]);
+  assert.equal(result,'closed');assert.equal(unknown,1);
+  assert.equal(isInMemoryLoginPending(a,f.account.key,'one',f.token),true);
+  // The delayed read is invalidated; it cannot switch or publish a new window.
+  f.setProfile(b);late.resolve();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.monitor.profileId,a);
+  assert.equal(f.statuses.some(item=>item.id===b),false);
+});
+
+test('绑定长期不可读时有界结束观察并保留未知围栏',async()=>{
+  const f=fencedFixture('stuck-deadline'),entered=deferred(),late=deferred(),read=f.store.read;let reads=0,unknown=0;
+  f.store.read=async()=>{if(++reads>=3){entered.resolve();await late.promise;}return read();};
+  f.monitor.observationWaitMs=10;f.monitor.observationDeadlineMs=20;
+  f.monitor.sleep=()=>new Promise(resolve=>setTimeout(resolve,5));
+  f.monitor.onExpiredObservationUnknown=(auth,binding)=>{unknown++;markLoginObservationUnknown(binding.profileId,auth.accountKey);};
+  f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'401'});};
+  const checking=f.monitor.check();await entered.promise;
+  const result=await Promise.race([checking.then(()=>'unknown'),new Promise(resolve=>setTimeout(()=>resolve('hung'),200))]);
+  assert.equal(result,'unknown');assert.equal(unknown,1);
+  assert.equal(isInMemoryLoginPending(a,f.account.key,'one',f.token),true);
+  late.resolve();await new Promise(resolve=>setImmediate(resolve));f.monitor.close();
+});
+
+test('失效探测的超时绑定读取迟到时，不覆盖随后已确认的新 Token',async()=>{
+  const f=fencedFixture('stale-binding'),entered=deferred(),late=deferred(),read=f.store.read;let reads=0;
+  f.store.read=async()=>{
+    const captured=await read();
+    if(++reads===3){entered.resolve();await late.promise;}
+    return captured;
+  };
+  f.monitor.observationWaitMs=10;f.monitor.sleep=async()=>{};
+  f.monitor.readShops=async()=>{throw Object.assign(new Error('synthetic'),{code:'401'});};
+  const checking=f.monitor.check();await entered.promise;
+  f.setSecret('different');const epoch=markExpiredLogin(a,f.account.key,'different',f.nextToken);
+  await checking;
+  assert.equal(f.observed.length,0);assert.equal(f.recoveries.length,0);
+  assert.equal(loginObservationEpoch(a,f.account.key),epoch);assert.equal(f.monitor.secret,'different');
+  late.resolve();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.monitor.secret,'different');assert.equal(loginObservationEpoch(a,f.account.key),epoch);
+  clearExpiredLogin(a,f.account.key,'different',epoch,f.nextToken);f.monitor.close();
 });

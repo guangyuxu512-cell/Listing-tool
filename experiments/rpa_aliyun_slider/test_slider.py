@@ -1,5 +1,7 @@
 import unittest
 import hashlib
+import base64
+import json
 from unittest.mock import MagicMock, patch
 
 from rpa_aliyun_slider import slider
@@ -13,6 +15,59 @@ def sample():
 
 
 class AliyunSliderTests(unittest.TestCase):
+    def test_retry_cookie_account_and_expiry_are_checked_without_exposing_values(self):
+        owner=hashlib.sha256(b'company\nuser').hexdigest()
+        def token(uid,exp):
+            data=json.dumps({'coId':'company','uid':uid,'exp':exp}).encode()
+            return 'x.'+base64.urlsafe_b64encode(data).decode().rstrip('=')+'.x'
+        def check(cookies):
+            with patch.object(slider,'_call',return_value={'cookies':cookies}),patch.object(slider.time,'time',return_value=100):
+                return slider._session_allows_retry(MagicMock(),owner)
+        self.assertTrue(check([]))
+        self.assertTrue(check([{'name':'DISTRYBUTION_TOKEN','value':token('user',99)}]))
+        self.assertFalse(check([{'name':'DISTRYBUTION_TOKEN','value':token('user',101)}]))
+        self.assertFalse(check([{'name':'DISTRYBUTION_TOKEN','value':token('other',99)}]))
+        self.assertFalse(check([{'name':'DISTRYBUTION_TOKEN','value':'invalid'}]))
+        self.assertFalse(check([{'name':'DISTRYBUTION_TOKEN','value':token('user',99)},
+                                {'name':'DISTRYBUTION_TOKEN','value':token('other',99)}]))
+
+    def test_retry_binding_is_rechecked_before_input(self):
+        profile='a'*32;owner='b'*64
+        guard={'profileId':profile,'accountKey':owner,'vendorFile':r'C:\fixture\vendor.json',
+               'credentialsFile':r'C:\fixture\credentials.json',
+               'vendorSecretHash':hashlib.sha256(b'old-vendor').hexdigest(),
+               'credentialsSecretHash':hashlib.sha256(b'old-login').hexdigest()}
+        vendor={'vendor':{'profileId':profile,'secret':'old-vendor'}}
+        credentials={'autoLogin':{profile:{'accountKey':owner,'secret':'old-login','enabled':True,
+                                           'unconfirmedRetryUsed':True,'unconfirmedChallengeCleared':False}}}
+        def read(name): return vendor if name==guard['vendorFile'] else credentials
+        self.assertTrue(slider._binding_allows_retry(guard,owner,read))
+        vendor['vendor']['secret']='changed'
+        self.assertFalse(slider._binding_allows_retry(guard,owner,read))
+        vendor['vendor']['secret']='old-vendor'
+        credentials['autoLogin'][profile]['enabled']=False
+        self.assertFalse(slider._binding_allows_retry(guard,owner,read))
+        credentials['autoLogin'][profile]['enabled']=True
+        credentials['autoLogin'][profile]['unconfirmedChallengeCleared']=True
+        self.assertFalse(slider._binding_allows_retry(guard,owner,read))
+        self.assertFalse(slider._binding_allows_retry(guard,'c'*64,read))
+
+    def test_changed_binding_after_worker_start_never_presses_mouse(self):
+        driver=MagicMock()
+        with patch.dict('os.environ',{'JST_DRAG_MODE':'test'}), \
+             patch.object(slider,'_call',return_value={'frameTree':{'frame':{'id':'f'}}}), \
+             patch.object(slider,'_value',return_value=sample()), \
+             patch.object(slider,'_image',return_value=object()), \
+             patch.object(slider,'trim_piece',return_value=(object(),sample()['geometry'])), \
+             patch.object(slider,'estimate_drag',return_value=30), \
+             patch.object(slider,'generate_trajectory',return_value=[(10,0,10),(40,0,20),(80,0,30)]), \
+             patch.object(slider,'_session_allows_retry',return_value=True), \
+             patch.object(slider,'_binding_allows_retry',return_value=False), \
+             patch.object(slider,'_drag_to_piece') as drag:
+            result=slider.try_slider(driver,expected_account_key='b'*64,binding_guard={'test':'changed'})
+        self.assertEqual(result,{'attempted':False,'reason':'登录设置已变化'})
+        drag.assert_not_called();driver.call_method.assert_not_called()
+
     def test_challenge_fingerprint_matches_page_contract(self):
         item=sample()
         expected=hashlib.sha256((item['origin']+'\n'+item['background']+'\n'+item['piece']).encode()).hexdigest()

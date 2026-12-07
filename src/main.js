@@ -186,7 +186,9 @@ function createWindow(){
 }
 
 app.on('second-instance',()=>{
-  if(process.env.JST_PUBLISHER_TEST==='1')return;
+  // A second launch must never turn a diagnostic or single-window
+  // maintenance process into the normal task-running application.
+  if(diagnosticOnly||loginMaintenance||process.env.JST_PUBLISHER_TEST==='1')return;
   if(rootWindow)showWindow();else if(rootStore)createWindow();
 });
 app.whenReady().then(async()=>{

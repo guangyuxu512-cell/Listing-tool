@@ -9,13 +9,25 @@ import {identity} from '../src/live-fetch.js';
 const require=createRequire(import.meta.url),depsRoot=process.env.JST_DEPS_ROOT||process.cwd();
 const dependencies=createRequire(path.join(depsRoot,'package.json'));
 const entry=path.resolve('src/login-recovery.js').replace(/\\/g,'/');
+const observerEntry=path.resolve('src/session-observer.js').replace(/\\/g,'/');
 const output=await dependencies('esbuild').build({entryPoints:['src/workspace.js'],bundle:true,write:false,
   platform:'node',format:'cjs',target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],
   external:['electron','bufferutil','utf-8-validate'],plugins:[{name:'capture-recovery',setup(build){
     build.onResolve({filter:/^\.\/login-recovery\.js$/},()=>({path:'capture',namespace:'test'}));
-    build.onLoad({filter:/.*/,namespace:'test'},()=>({loader:'js',resolveDir:process.cwd(),contents:
-      `import {LoginRecovery as Base} from ${JSON.stringify(entry)}; export class LoginRecovery extends Base {
+    build.onLoad({filter:/^capture$/,namespace:'test'},()=>({loader:'js',resolveDir:process.cwd(),contents:
+      `import {LoginRecovery as Base,isInMemoryLoginPending as pending,clearExpiredLogin as clear,
+        loginObservationEpoch as epoch} from ${JSON.stringify(entry)};
+       globalThis.__listingPending=pending;globalThis.__listingClear=clear;globalThis.__listingEpoch=epoch;
+       export {hasPendingLoginVerification,isInMemoryLoginPending,loginObservationEpoch,clearExpiredLogin,
+         reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from ${JSON.stringify(entry)};
+       export class LoginRecovery extends Base {
         constructor(options){super(options);globalThis.__listingSessionTest=this;}}`}));
+    build.onResolve({filter:/^\.\/session-observer\.js$/},()=>({path:'capture-observer',namespace:'test'}));
+    build.onLoad({filter:/^capture-observer$/,namespace:'test'},()=>({loader:'js',resolveDir:process.cwd(),contents:
+      `import {SessionObserver as Base} from ${JSON.stringify(observerEntry)};
+       export {sessionObservation} from ${JSON.stringify(observerEntry)};
+       export class SessionObserver extends Base {
+         constructor(options){super(options);globalThis.__listingObserverTest=this;}}`}));
   }}]});
 const virtual=path.join(process.cwd(),'workspace-session-observation-test.cjs'),compiled=new Module(virtual);
 compiled.filename=virtual;compiled.paths=Module._nodeModulePaths(depsRoot);compiled._compile(output.outputFiles[0].text,virtual);
@@ -25,7 +37,7 @@ const profile='a'.repeat(32),other='b'.repeat(32);
 const token='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100',exp:100})).toString('base64url')+'.y';
 const secret=Buffer.from(JSON.stringify({token,gwfp:'test'})).toString('base64'),accountKey=identity(token).key;
 function memory(initial){let value=structuredClone(initial),tail=Promise.resolve();return {
-  read:async()=>{await tail;return structuredClone(value);},update:fn=>{const next=tail.then(()=>{
+  read:async()=>{await tail;return structuredClone(value);},readCurrent:()=>structuredClone(value),update:fn=>{const next=tail.then(()=>{
     const copy=structuredClone(value);fn(copy);value=copy;});tail=next.catch(()=>{});return next;},
   encrypt:value=>Buffer.from(String(value)).toString('base64'),decrypt:value=>Buffer.from(value,'base64').toString()};}
 
@@ -72,4 +84,24 @@ test('真实工作区里验证页消失后，等待文案不会把窗口重新�
   assert.ok(history.some(row=>row.id===profile&&row.status==='needs_verification'));
   assert.equal(rows.get(profile).status,'unknown');
   assert.equal(rows.get(other).status,'valid');
+});
+
+test('真实工作区的后台探测在任务开始后收到 401，仍建立同窗口写入围栏',async()=>{
+  const id='c'.repeat(32),store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+    vendor:{profileId:id,profileName:'测试窗口',secret},selected:{shopIds:[],shopSettings:{},freightByShop:{}}});
+  const credentials=memory({autoLogin:{[id]:{accountKey,pendingLoginVerification:false}}});
+  const rows=[],windows={register(){},remove(){},observe(_id,status){rows.push(status);}};
+  createWorkspace({store,notificationStore:credentials,directoryFor:()=>'',boundProfile:{id,name:'测试窗口'},
+    openProfile:async()=>{},openExternal:async()=>{},claimProfile:async()=>()=>{},publishCoordinator:{},
+    templatePath:'unused',buildPayload:()=>{},carrierPending:()=>false,watchdogWindows:windows});
+  const observer=globalThis.__listingObserverTest,recovery=globalThis.__listingSessionTest;
+  let started,release,entered=false,busy=false;
+  const ready=new Promise(resolve=>{started=resolve;}),wait=new Promise(resolve=>{release=resolve;});
+  observer.isBusy=()=>busy;observer.readShops=async()=>{started();await wait;throw Object.assign(Error('expired'),{code:'401'});};
+  recovery.recover=async()=>{entered=true;};
+  const check=observer.check();await ready;busy=true;release();await check;
+  assert.equal(entered,true);assert.ok(rows.includes('expired'));
+  assert.equal(globalThis.__listingPending(id,accountKey,secret,token),true);
+  globalThis.__listingClear(id,accountKey,secret,globalThis.__listingEpoch(id,accountKey),token);
+  observer.close();recovery.close();
 });

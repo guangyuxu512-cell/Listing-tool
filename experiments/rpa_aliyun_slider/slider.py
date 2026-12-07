@@ -1,10 +1,13 @@
 """One bounded attempt using the existing RPA image and motion components."""
 import base64
 import hashlib
+import json
 import math
 import os
 import random
+import re
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 from rpa.core.errors import Stopped
@@ -16,6 +19,10 @@ from rpa.douyin.slider_trajectory import generate_trajectory, y_gain_for_dpr
 from .elements import GEOMETRY, PIECE_POSITION
 from .trim_piece import trim_piece
 from .shape_match import estimate_aliyun_drag
+
+
+class _PrePressChanged(Exception):
+    pass
 
 
 class _Tab:
@@ -61,7 +68,7 @@ def _bezier_approach(driver,start,viewport,cancelled,deadline):
         _pause(rng.randint(6,18)/1000,cancelled,deadline)
 
 
-def _original_drag_to_piece(driver,start,curve,target,initial_left,viewport,cancelled,deadline,release_clock=None):
+def _original_drag_to_piece(driver,start,curve,target,initial_left,viewport,cancelled,deadline,release_clock=None,before_press=None):
     """Replay RPA's unchanged drag; observe and optionally capture just before release."""
     state={'screenshot':False,'pieceMoved':None,'pointerMoved':None,'releaseCompleted':False,
            'pressAttempted':False,'pressConfirmed':False,'releaseAttempted':False,'releaseConfirmed':False,
@@ -110,6 +117,8 @@ def _original_drag_to_piece(driver,start,curve,target,initial_left,viewport,canc
                 return result
             is_input=method=='Input.dispatchMouseEvent'
             if is_input:
+                if params.get('type')=='mousePressed' and before_press and not before_press():
+                    raise _PrePressChanged()
                 state['last']=(params.get('x',state['last'][0]),params.get('y',state['last'][1]))
                 if params.get('type')=='mousePressed':state['pressAttempted']=True
             try: result=driver.call_method(method,_timeout=_timeout,**params)
@@ -152,7 +161,7 @@ def _bezier_segment(curve, index, steps):
                         (previous[0]+dx*2/3,y2), current[:2], steps)
 
 
-def _drag_to_piece(driver, start, curve, target, initial_left, cancelled, deadline):
+def _drag_to_piece(driver, start, curve, target, initial_left, cancelled, deadline, before_press=None):
     """Follow an RPA sample until the puzzle itself reaches the target."""
     x,y=start
     pressed=False
@@ -163,6 +172,7 @@ def _drag_to_piece(driver, start, curve, target, initial_left, cancelled, deadli
     try:
         _call(driver,'Input.dispatchMouseEvent',type='mouseMoved',x=x,y=y,button='none',buttons=0)
         _pause(.15,cancelled,deadline)
+        if before_press and not before_press(): raise _PrePressChanged()
         _call(driver,'Input.dispatchMouseEvent',type='mousePressed',x=x,y=y,button='left',buttons=1,clickCount=1)
         pressed=True
         _pause(.08,cancelled,deadline)
@@ -242,18 +252,78 @@ def _challenge_fingerprint(origin,background,piece):
     return hashlib.sha256((origin+'\n'+background+'\n'+piece).encode('utf-8')).hexdigest()
 
 
-def _release_timestamp(driver,expected_key):
+def _current_challenge_matches(driver,expected_key):
     current=_value(driver,'''(() => {
       const a=document.querySelector('#aliyunCaptcha-img'),b=document.querySelector('#aliyunCaptcha-puzzle');
       return a&&b?{origin:location.origin,background:a.currentSrc,piece:b.currentSrc}:null;
     })()''')
-    if not current or _challenge_fingerprint(current.get('origin'),current.get('background'),current.get('piece'))!=expected_key:
+    return bool(current and _challenge_fingerprint(current.get('origin'),current.get('background'),current.get('piece'))==expected_key)
+
+
+def _release_timestamp(driver,expected_key):
+    if not _current_challenge_matches(driver,expected_key):
         return None
     metrics=_call(driver,'Performance.getMetrics').get('metrics',[])
     return next((item.get('value') for item in metrics if item.get('name')=='Timestamp'),None)
 
 
-def try_slider(driver, cancelled=lambda:False, expected_key=''):
+def _session_allows_retry(driver, expected_account_key):
+    """An unconfirmed retry may act only while this same account is expired."""
+    try:
+        cookies=_call(driver,'Network.getCookies',urls=['https://gyl.scm121.com']).get('cookies')
+        if not isinstance(cookies,list): return False
+        tokens={item.get('value') for item in cookies if isinstance(item,dict) and
+                item.get('name')=='DISTRYBUTION_TOKEN' and item.get('value')}
+        if not tokens: return True
+        if len(tokens)!=1: return False
+        token=next(iter(tokens))
+        if not isinstance(token,str): return False
+        if token.lower().startswith('bearer '): token=token[7:].strip()
+        section=token.split('.')[1]
+        payload=json.loads(base64.urlsafe_b64decode(section+'='*(-len(section)%4)))
+        def identifier(value):
+            if isinstance(value,str): return value
+            if isinstance(value,bool): return ''
+            if isinstance(value,int) and value and abs(value)<=9007199254740991: return str(value)
+            if isinstance(value,float) and value and math.isfinite(value) and value.is_integer() and abs(value)<=9007199254740991:
+                return str(int(value))
+            return ''
+        co,uid=identifier(payload.get('coId')),identifier(payload.get('uid'))
+        if not co or not uid or hashlib.sha256((co+'\n'+uid).encode('utf-8')).hexdigest()!=expected_account_key:
+            return False
+        expires=payload.get('exp')
+        return isinstance(expires,(int,float)) and not isinstance(expires,bool) and math.isfinite(expires) and expires<=time.time()
+    except Exception:
+        return False
+
+
+def _binding_allows_retry(guard, expected_account_key, read=None):
+    """Recheck persisted configuration immediately before sending input."""
+    try:
+        if not isinstance(guard,dict) or set(guard)!={'profileId','accountKey','vendorFile','credentialsFile',
+                                                    'vendorSecretHash','credentialsSecretHash'}:
+            return False
+        profile=guard['profileId']
+        if not isinstance(profile,str) or not re.fullmatch(r'[a-fA-F0-9]{32}',profile) or guard['accountKey']!=expected_account_key:
+            return False
+        for field in ('vendorSecretHash','credentialsSecretHash'):
+            if not isinstance(guard[field],str) or not re.fullmatch(r'[a-f0-9]{64}',guard[field]): return False
+        for field in ('vendorFile','credentialsFile'):
+            if not isinstance(guard[field],str) or not Path(guard[field]).is_absolute(): return False
+        load=read or (lambda filename:json.loads(Path(filename).read_text(encoding='utf-8')))
+        vendor=load(guard['vendorFile']).get('vendor') or {}
+        settings=(load(guard['credentialsFile']).get('autoLogin') or {}).get(profile) or {}
+        def digest(value):
+            return hashlib.sha256(value.encode('utf-8')).hexdigest() if isinstance(value,str) and value else ''
+        return (vendor.get('profileId')==profile and digest(vendor.get('secret'))==guard['vendorSecretHash'] and
+                settings.get('enabled') is True and settings.get('accountKey')==expected_account_key and
+                settings.get('unconfirmedRetryUsed') is True and not settings.get('unconfirmedChallengeCleared') and
+                digest(settings.get('secret'))==guard['credentialsSecretHash'])
+    except Exception:
+        return False
+
+
+def try_slider(driver, cancelled=lambda:False, expected_key='', expected_account_key='', binding_guard=None):
     """Attempt at most once; a submitted motion is not itself proof of success."""
     deadline=time.monotonic()+25
     stage='page'
@@ -320,6 +390,10 @@ def try_slider(driver, cancelled=lambda:False, expected_key=''):
         if any(not (0<=start[0]+dx<after['viewport']['width'] and 0<=start[1]+dy<after['viewport']['height'])
                for dx,dy,_ in points):
             return {'attempted':False,'reason':'验证轨迹超出页面'}
+        if expected_account_key and not _session_allows_retry(driver,expected_account_key):
+            return {'attempted':False,'reason':'登录状态已变化'}
+        if binding_guard is not None and not _binding_allows_retry(binding_guard,expected_account_key):
+            return {'attempted':False,'reason':'登录设置已变化'}
         stage='drag'
         timing_ready=False
         try:
@@ -330,13 +404,20 @@ def try_slider(driver, cancelled=lambda:False, expected_key=''):
         fingerprint=_challenge_fingerprint(before['origin'],before['background'],before['piece'])
         def release_clock():
             return _release_timestamp(driver,fingerprint) if timing_ready else None
+        def before_press():
+            return _current_challenge_matches(driver,fingerprint) and \
+                   (not expected_account_key or _session_allows_retry(driver,expected_account_key)) and \
+                   (binding_guard is None or _binding_allows_retry(binding_guard,expected_account_key))
+        prepress=before_press if expected_account_key or binding_guard is not None else None
         dispatched=True
         if original:
             movement=_original_drag_to_piece(driver,start,points,distance,before['geometry']['pieceLeftWithinBg'],
-                                             after['viewport'],cancelled,deadline,release_clock)
+                                             after['viewport'],cancelled,deadline,release_clock,prepress)
         else:
-            movement=_drag_to_piece(driver,start,points,distance,before['geometry']['pieceLeftWithinBg'],cancelled,deadline)
+            movement=_drag_to_piece(driver,start,points,distance,before['geometry']['pieceLeftWithinBg'],cancelled,deadline,prepress)
         return {'attempted':True,'reason':'已完成一次拖动，等待平台结果','movement':movement}
+    except _PrePressChanged:
+        return {'attempted':False,'reason':'登录设置已变化'}
     except Stopped:
         if not dispatched: raise
         return {'attempted':True,'stage':stage,'reason':'拖动中断，需确认平台结果'}

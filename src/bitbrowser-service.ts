@@ -96,7 +96,10 @@ export class BitBrowserService {
     const result = await this.request(() => client.browser.open({
       id, queue: true, ignoreDefaultUrls: true, newPageUrl: startUrl,
     })).finally(() => this.resetCache())
-    if (!result.success || !result.data) throw new Error(result.msg || '打开比特窗口失败')
+    if (result.success === false) {
+      throw Object.assign(new Error(result.msg || '比特拒绝启动窗口'), { code: 'BIT_OPEN_REJECTED' })
+    }
+    if (!result.success || !result.data) throw new Error(result.msg || '打开比特窗口结果无法确认')
     const address = result.data.http || result.data.ws
     if (typeof address !== 'string' || !address) throw new Error('比特窗口调试地址无效')
     let url: URL

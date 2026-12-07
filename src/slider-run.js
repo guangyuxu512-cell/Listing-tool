@@ -1,12 +1,31 @@
 import fs from 'node:fs';
-import {spawn} from 'node:child_process';
+import path from 'node:path';
+import {execFile,spawn} from 'node:child_process';
+
+// An older process may survive a parent crash. Since its target is supplied
+// over stdin, a later process cannot safely infer which profile it belongs to.
+export async function sliderWorkersIdle({platform=process.platform,run=execFile}={}) {
+  if(platform!=='win32')return false;
+  const command='$ErrorActionPreference="Stop"; [Console]::Out.Write(@(Get-CimInstance Win32_Process -Filter "Name=\'jst-slider.exe\'").Count)';
+  return new Promise(resolve=>{
+    run('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-Command',command],
+      {windowsHide:true,timeout:7000,encoding:'utf8'},(error,stdout)=>resolve(!error&&String(stdout).trim()==='0'));
+  });
+}
 
 // Each BitBrowser profile starts its own short-lived slider process.
-export function runSliderWorker(executable,{port,targetId,expectedKey=''}) {
+export function runSliderWorker(executable,{port,targetId,expectedKey='',expectedAccountKey='',bindingGuard=null}={}) {
   if(!fs.existsSync(executable))return Promise.reject(new Error('自动验证组件不存在'));
   if(!Number.isInteger(port)||port<1024||port>65535||!/^[a-f0-9]{32}$/i.test(String(targetId||'')))
     return Promise.reject(new Error('比特验证窗口无效'));
   if(expectedKey&&!/^[a-f0-9]{64}$/.test(expectedKey))return Promise.reject(new Error('验证图片标识无效'));
+  if(expectedAccountKey&&!/^[a-f0-9]{64}$/.test(expectedAccountKey))return Promise.reject(new Error('验证账号标识无效'));
+  if(bindingGuard&&(!/^[a-f0-9]{32}$/i.test(String(bindingGuard.profileId||''))||
+    bindingGuard.accountKey!==expectedAccountKey||!path.isAbsolute(bindingGuard.vendorFile||'')||
+    !path.isAbsolute(bindingGuard.credentialsFile||'')||
+    !/^[a-f0-9]{64}$/.test(String(bindingGuard.vendorSecretHash||''))||
+    !/^[a-f0-9]{64}$/.test(String(bindingGuard.credentialsSecretHash||''))))
+    return Promise.reject(new Error('验证绑定无法确认'));
   return new Promise((resolve,reject)=>{
     const child=spawn(executable,[],{windowsHide:true,stdio:['pipe','pipe','pipe'],
       env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});
@@ -24,6 +43,7 @@ export function runSliderWorker(executable,{port,targetId,expectedKey=''}) {
       finish(null,result);
     });
     child.stdin.on('error',()=>{});
-    child.stdin.end(JSON.stringify({port,targetId,...(expectedKey?{expectedKey}:{})}));
+    child.stdin.end(JSON.stringify({port,targetId,...(expectedKey?{expectedKey}:{}),
+      ...(expectedAccountKey?{expectedAccountKey}:{}),...(bindingGuard?{bindingGuard}:{})}));
   });
 }

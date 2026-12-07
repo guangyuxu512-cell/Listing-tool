@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createVendorFetcher} from '../src/vendor-transport.js';
 
 const store={read:async()=>({vendor:{profileId:'profile-a',profileName:'窗口 A'}})};
-const pacer={wrap:(fetcher,options)=>{fetcher.testOptions=options;return fetcher;}};
+const pacer={wrap:(fetcher,options)=>{pacer.testOptions=options;return fetcher;}};
 const detail='https://gyl.scm121.com/api/goods/goods/queryGoodsDetail';
 const detailRead={method:'POST',body:JSON.stringify({itemSpuId:'item-a',itemCoId:'100'})};
 const challenge=()=>Response.json({success:false,code:10209998});
@@ -52,6 +52,20 @@ test('详情返回 1020200 时用同账号浏览器读取同一商品',async()=>
   const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
   assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
   assert.equal(opened,1);assert.equal(reads,1);transport.close();assert.equal(closed,1);
+});
+
+test('登录验证未确认只暂停当前窗口的自动验证，不影响另一窗口',async()=>{
+  const opened=[],states=[];
+  const make=profile=>createVendorFetcher({store:{read:async()=>({vendor:{profileId:profile}})},vendorPacer:pacer,
+    mayAutoVerify:async(id,account)=>id==='profile-b'&&account==='account',
+    bitService:async()=>({ports:async()=>({'profile-a':1234,'profile-b':1235})}),
+    fetchDirect:async()=>Response.json({success:false,code:1020200}),
+    openSession:async port=>{opened.push(port);return {account:{key:'account'},port,fetch:async()=>success(),close(){}};}});
+  const a=await make('profile-a')({accountKey:'account'},{onVerification:state=>states.push(state)});
+  const b=await make('profile-b')({accountKey:'account'},{onVerification:()=>{}});
+  await assert.rejects(a.fetcher(detail,detailRead),error=>error.code==='10209998'&&error.beforeRequest===true);
+  assert.equal((await (await b.fetcher(detail,detailRead)).json()).success,true);
+  assert.deepEqual(opened,[1235]);assert.deepEqual(states,['waiting']);
 });
 
 test('1020200 不会让非详情请求、无效商品参数或后台查询打开浏览器',async()=>{
@@ -106,8 +120,8 @@ test('只有商品详情明确要求验证时才复用正确账号的浏览器�
     openSession:async()=>{opened++;return session;},notifyVerificationFailure:async(name,reason)=>{notice={name,reason};}});
   const states=[],transport=await create({accountKey:'account'},{onVerification:state=>states.push(state),verification:{}});
   assert.equal(opened,0);
-  assert.equal(transport.fetcher.testOptions.retryReads,true);
-  transport.fetcher.testOptions.onCooldown();assert.deepEqual(states,['cooldown']);
+  assert.equal(pacer.testOptions.retryReads,true);
+  pacer.testOptions.onCooldown();assert.deepEqual(states,['cooldown']);
   await Promise.all([transport.fetcher(detail,detailRead),transport.fetcher(detail,detailRead)]);
   assert.equal(opened,1);assert.equal(reads,2);
   await transport.fetcher('https://gyl.scm121.com/api/company/shop/queryUserAuthShops');

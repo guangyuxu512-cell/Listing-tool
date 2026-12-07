@@ -1,13 +1,25 @@
 import {VendorSession} from './vendor.js';
-import {DETAIL_PATH,detailIds} from './verification-wait.js';
+import {setTimeout as delay} from 'node:timers/promises';
+import {DETAIL_PATH,detailIds,verificationRequired} from './verification-wait.js';
 import {authHeaders} from './shops.js';
 import {retryableRead,withSignal} from './vendor-pacer.js';
+import {reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
+import {identity} from './live-fetch.js';
 
-async function loginExpired(response){
+async function loginExpired(response,{signal,timeoutMs=90000}={}){
   if(response.status===401)return true;
   if(!response.ok)return false;
-  try{return String((await response.clone().json())?.code)==='1006';}
-  catch{return false;}
+  let timer,abort;
+  try{
+    const parsing=Promise.resolve().then(()=>response.clone().json()).then(value=>String(value?.code)==='1006',()=>false);
+    const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(
+      new Error('聚水潭响应读取超时'),{code:'VENDOR_NETWORK'})),timeoutMs);});
+    const cancelled=new Promise((_,reject)=>{
+      abort=()=>reject(Object.assign(new Error('请求已中断'),{code:signal?.reason?.name==='TimeoutError'?'VENDOR_NETWORK':'STOPPED'}));
+      if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+    });
+    return await Promise.race([parsing,timeout,cancelled]);
+  }finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
 }
 
 async function needsDetailBrowser(url,options,response) {
@@ -23,11 +35,21 @@ async function needsDetailBrowser(url,options,response) {
 // Normal requests use the saved account. Specific detail failures fall back to
 // the same account's browser, which can read the current product context.
 export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
-  openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin,onSessionStatus}){
+  openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin,onSessionStatus,
+  mayAutoVerify=async()=>true,waitForWrite=async()=>{},responseCheckTimeoutMs=2000}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
     const canVerify=typeof onVerification==='function';
-    const vendor=canVerify?(await store.read()).vendor:null;
+    const vendor=(await store.read()).vendor||{};
+    const verificationAllowed=async()=>{
+      try{return await mayAutoVerify(vendor?.profileId,auth.accountKey)===true;}catch{return false;}
+    };
     let session,opening,closed=false;
+    const isWrite=(url,options)=>{
+      try{return new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com'&&!retryableRead(url,options);}
+      catch{return false;}
+    };
+    const waitForPermission=(url,options)=>isWrite(url,options)?waitForWrite({profileId:vendor.profileId,
+      accountKey:auth.accountKey,signal:options.signal,isCancelled:()=>closed||!!isCancelled?.()}):Promise.resolve();
     async function openForVerification(){
       let candidate;
       try {
@@ -45,6 +67,7 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       if(closed||isCancelled?.()){candidate.close();return null;}
       session=candidate;
       session.onVerification=onVerification;
+      session.canAutomateVerification=verificationAllowed;
       session.isCancelled=()=>closed||!!isCancelled?.();
       session.verification=verification;
       if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
@@ -52,38 +75,122 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       return session;
     }
     const request=async (url,options={})=>{
-      const requestVendor=(await store.read()).vendor||{};
-      const binding=requestVendor.profileId&&requestVendor.secret?
-        {profileId:requestVendor.profileId,secret:requestVendor.secret}:null;
-      const known=currentLogin?.();
-      const use=known?.accountKey===auth.accountKey?known:null;
-      const selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;
+      let binding,use,selected;
+      for(;;){
+        await waitForPermission(url,options);
+        const requestVendor=(await store.read()).vendor||{};
+        binding=requestVendor.profileId&&requestVendor.secret?
+          {profileId:requestVendor.profileId,secret:requestVendor.secret}:null;
+        const known=currentLogin?.();
+        use=known?.accountKey===auth.accountKey?known:null;
+        selected=use?{...options,headers:{...options.headers,...authHeaders(use)}}:options;
+        if(!isWrite(url,options)||typeof waitForWrite.checkNow!=='function')break;
+        try{
+          if(waitForWrite.checkNow({profileId:vendor.profileId,accountKey:auth.accountKey})){
+            const current=store.readCurrent(),saved=JSON.parse(store.decrypt(current.vendor.secret)),who=identity(saved.token);
+            if(who.key!==auth.accountKey)throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH',beforeRequest:true});
+            use={...saved,accountKey:who.key,companyKey:who.companyKey};
+            binding={profileId:current.vendor.profileId,secret:current.vendor.secret};
+            selected={...options,headers:{...options.headers,...authHeaders(use)}};
+            break;
+          }
+        }
+        catch(error){if(error?.code==='AUTH')throw error;}
+      }
       let vendorOrigin=false;
       try{vendorOrigin=new URL(typeof url==='string'?url:url.url).origin==='https://gyl.scm121.com';}catch{}
-      const notice=status=>{try{Promise.resolve(onSessionStatus?.(status,use||auth,binding)).catch(()=>{});}catch{}};
+      const notice=(status,observedAuth=use||auth,observedBinding=binding)=>{
+        try{Promise.resolve(onSessionStatus?.(status,observedAuth,observedBinding)).catch(()=>{});}catch{}
+      };
+      const markIfCurrent=async observedAuth=>{
+        if(!binding)return null;
+        const deadline=Date.now()+5000;
+        for(;;){
+          try{
+            // read() can itself wait on a stuck queued write. Bound each wait
+            // and honour cancellation without dropping the observation fence.
+            const slice=AbortSignal.timeout(Math.max(1,Math.min(250,deadline-Date.now())));
+            const signal=options.signal?AbortSignal.any([options.signal,slice]):slice;
+            await withSignal(store.read(),signal);const current=store.readCurrent();
+            if(current.vendor?.profileId!==binding.profileId)return null;
+            const saved=JSON.parse(store.decrypt(current.vendor?.secret||''));
+            if(saved.token!==observedAuth.token)return null;
+            markExpiredLogin(binding.profileId,auth.accountKey,current.vendor.secret,saved.token);
+            return {profileId:current.vendor.profileId,secret:current.vendor.secret};
+          }catch{
+            if(Date.now()>=deadline||closed||isCancelled?.()||options.signal?.aborted){
+              markLoginObservationUnknown(binding.profileId,auth.accountKey);
+              return {unknown:true};
+            }
+            await delay(50);
+          }
+        }
+      };
       let response;
+      if(closed||isCancelled?.()||options.signal?.aborted)
+        throw Object.assign(new Error('已停止'),{code:'STOPPED',beforeRequest:true});
       try{response=await fetchDirect(url,selected);}
       catch(error){if(vendorOrigin&&!closed&&!isCancelled?.()&&!options.signal?.aborted)notice('unknown');throw error;}
-      const expired=vendorOrigin&&(recoverLogin||onSessionStatus)&&await loginExpired(response);
-      if(expired)notice('expired');
-      else if(vendorOrigin&&response.status===403)notice('unknown');
-      if(expired&&recoverLogin&&!closed&&!isCancelled?.()&&!options.signal?.aborted){
-        const recovery=recoverLogin(use||auth,binding);
-        if(retryableRead(url,options)){
-          const updated=await withSignal(recovery,options.signal);
-          if(updated?.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化'),{code:'AUTH'});
-          if(options.signal?.aborted||closed||isCancelled?.())return response;
-          response=await fetchDirect(url,{...options,headers:{...options.headers,...authHeaders(updated)}});
-        }else void recovery.catch(()=>{});
-      }
+      let releaseObservation=vendorOrigin&&binding?.profileId&&auth.accountKey?
+        reserveLoginObservation(binding.profileId,auth.accountKey):null;
+      // Do not hold other stores behind a slow response body indefinitely.
+      // The original request still waits for its own normal network deadline;
+      // only this temporary observation reservation is time-limited.
+      const observationTimer=releaseObservation?setTimeout(()=>{
+        releaseObservation?.();releaseObservation=null;
+      },responseCheckTimeoutMs):null;
+      let releaseHere=true;
+      try{
+        const expired=vendorOrigin&&(recoverLogin||onSessionStatus)&&await loginExpired(response,
+          {signal:options.signal});
+        clearTimeout(observationTimer);
+        if(expired){
+          // A slow 1006 can arrive after the short reservation expired.
+          // Re-establish it synchronously before inspecting the current binding.
+          if(!releaseObservation&&binding?.profileId&&auth.accountKey)
+            releaseObservation=reserveLoginObservation(binding.profileId,auth.accountKey);
+          // Hold the synchronous gate while async response parsing/binding
+          // checks run. A late response for a replaced Token cannot fence it.
+          const currentBinding=await markIfCurrent(use||auth);
+          if(currentBinding?.unknown){notice('unknown');return response;}
+          notice('expired');
+        }else if(vendorOrigin&&response.status===403)notice('unknown');
+        if(expired&&recoverLogin&&!closed&&!isCancelled?.()&&!options.signal?.aborted){
+          const recovery=Promise.resolve(recoverLogin(use||auth,binding));
+          if(retryableRead(url,options)){
+            const updated=await withSignal(recovery,options.signal);
+            if(updated?.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化'),{code:'AUTH'});
+            if(options.signal?.aborted||closed||isCancelled?.())return response;
+            response=await fetchDirect(url,{...options,headers:{...options.headers,...authHeaders(updated)}});
+            if(await loginExpired(response,{signal:options.signal})){
+              const updatedBinding=await markIfCurrent(updated);
+              if(updatedBinding?.unknown){notice('unknown');return response;}
+              notice('expired',updated,updatedBinding||binding);
+              if(updatedBinding&&!closed&&!isCancelled?.()&&!options.signal?.aborted){
+                const followup=Promise.resolve(recoverLogin(updated,updatedBinding));
+                releaseHere=false;void followup.catch(()=>{}).then(()=>releaseObservation?.());
+              }
+            }
+          }else{
+            releaseHere=false;
+            void recovery.catch(()=>{}).then(()=>releaseObservation?.());
+          }
+        }
+      }finally{clearTimeout(observationTimer);if(releaseHere)releaseObservation?.();}
       if(!canVerify||options.signal?.aborted||closed||isCancelled?.()||!await needsDetailBrowser(url,options,response))return response;
+      if(!await verificationAllowed()){
+        onVerification?.('waiting');
+        throw verificationRequired('登录验证结果待确认，当前窗口任务已暂停');
+      }
       opening??=openForVerification();
       const browser=await opening;
       if(!browser||options.signal?.aborted||closed||isCancelled?.())return response;
       return browser.fetch(url,options);
     };
-    const fetcher=vendorPacer.wrap(request,{retryReads:canVerify,
+    const paced=vendorPacer.wrap(request,{retryReads:canVerify,
       isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
+    const fetcher=async(url,options={})=>{await waitForPermission(url,options);return paced(url,options);};
+    fetcher.deferNetworkTimeout=paced.deferNetworkTimeout===true;
     return {fetcher,close:()=>{closed=true;session?.close();}};
   };
 }

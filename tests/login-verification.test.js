@@ -18,6 +18,13 @@ test('明确通过后不重复拖动或刷新',async()=>{
   assert.deepEqual(f.stats(),{attempts:1,refreshed:1,removed:1});
 });
 
+test('未确认后的单次恢复使用当前验证图，不额外刷新',async()=>{
+  const f=fixture([true]);f.options.refreshBeforeAttempt=false;
+  f.options.snapshot=async()=>({observed:true,visible:true,key:'current',renderReady:true});
+  assert.deepEqual(await verifyLoginChallenge(f.options),{status:'passed',key:'current'});
+  assert.deepEqual(f.stats(),{attempts:1,refreshed:0,removed:1});
+});
+
 test('没有拿到验证结果时不误判失败或再次拖动',async()=>{
   const f=fixture([null]);assert.deepEqual(await verifyLoginChallenge(f.options),{status:'unconfirmed',key:'image-after-1'});
   assert.deepEqual(f.stats(),{attempts:1,refreshed:1,removed:1});

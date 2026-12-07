@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {VendorSession} from './vendor.js';
-import {LoginRecovery} from './login-recovery.js';
+import {LoginRecovery,hasPendingLoginVerification,isInMemoryLoginPending,loginObservationEpoch,clearExpiredLogin,
+  reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
+import {createLoginWriteGate} from './login-write-gate.js';
 import {createVendorAuth} from './vendor-auth.js';
 import {createVendorFetcher} from './vendor-transport.js';
 import {CloudClient} from './cloud.js';
@@ -139,28 +141,63 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onChallengeObservation:(status,expected,observedAt)=>sessionObserver?.observe(status,expected,observedAt),
     onStatus:(status,observation)=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:login-state',{status});
-      const expected={profileId:loginRecovery.pendingProfile,accountKey:loginRecovery.pendingAccount};
-      if(status==='登录已恢复'){
-        if(observation?.observedAt)void sessionObserver?.observe('valid',{...expected,secret:observation.secret},observation.observedAt).catch(()=>{});
+      const expected={profileId:observation?.profileId||loginRecovery.pendingProfile,
+        accountKey:observation?.accountKey||loginRecovery.pendingAccount};
+      if(status==='登录已恢复'||status==='登录已恢复，验证待确认'){
+        if(observation?.verificationVisible)void sessionObserver?.observe(observation.challengeObserved?'needs_verification':'unknown',
+          {...expected,secret:observation.secret},observation.observedAt||null).catch(()=>{});
+        else if(observation?.observedAt)void sessionObserver?.observe('valid',
+          {...expected,secret:observation.secret},observation.observedAt).catch(()=>{});
         else sessionObserver?.refreshSoon();
-        setTimeout(()=>{retryResumeNow();startCarrierPreparation();},0);
+        if(status==='登录已恢复')setTimeout(()=>{retryResumeNow();startCarrierPreparation();},0);
       }
     },
     notify:notifyLoginFailure});
-  const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port),
+  const loginWriteGate=createLoginWriteGate({store,credentialsStore:notificationStore,requestProbe:()=>loginRecovery.checkExpired()});
+  const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port),waitForWrite:loginWriteGate,
     recoverLogin:auth=>loginRecovery.recover(auth),
     activeRecovery:auth=>loginRecovery.pendingAccount===auth.accountKey?loginRecovery.pending:null});
   if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,
+    hasPendingVerification:id=>{
+      const login=notificationStore.readCurrent().autoLogin?.[id];
+      const state=store.readCurrent(),saved=JSON.parse(store.decrypt(state.vendor?.secret||'')),account=identity(saved.token);
+      return state.vendor?.profileId!==id||hasPendingLoginVerification(login)||
+        isInMemoryLoginPending(id,account.key,state.vendor.secret,saved.token);
+    },
     isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending||loginRecovery.pending||
       localTasks.busy||remoteAgent?.executions?.size),
-    onExpired:(auth,binding)=>loginRecovery.recover(auth,binding)});
+    observationEpoch:loginObservationEpoch,
+    reserveExpiredObservation:(auth,binding)=>reserveLoginObservation(binding.profileId,auth.accountKey),
+    onExpiredObservationUnknown:(auth,binding)=>markLoginObservationUnknown(binding.profileId,auth.accountKey),
+    onExpiredObserved:(auth,binding)=>{
+      // Keep the reservation if this state is still being written or cannot
+      // be read. A definite different token/profile is a stale observation.
+      const current=store.readCurrent();
+      if(current.vendor?.profileId!==binding.profileId)return false;
+      const saved=JSON.parse(store.decrypt(current.vendor?.secret||'')),account=identity(saved.token);
+      if(saved.token!==auth.token||account.key!==auth.accountKey)return false;
+      markExpiredLogin(binding.profileId,auth.accountKey,current.vendor.secret,saved.token);return true;
+    },
+    onValidated:(auth,binding,epoch)=>clearExpiredLogin(binding.profileId,auth.accountKey,binding.secret,epoch,auth.token),
+    onExpired:(auth,binding)=>loginRecovery.recover(auth,binding,{platformExpired:true})});
   function observeVerification(state,auth,profileId){
     const expected={profileId,accountKey:auth?.accountKey,token:auth?.token};
     if(state==='waiting'||state==='automatic')void sessionObserver?.observe('needs_verification',expected).catch(()=>{});
     else if(state==='resolved')void sessionObserver?.observe('valid',expected).catch(()=>{});
   }
-  const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
-    recoverLogin:(auth,binding)=>loginRecovery.recover(auth,binding),currentLogin:()=>loginRecovery.current,
+  const mayAutoVerify=async(profileId,accountKey)=>{
+    try{
+      const current=await store.read();
+      if(current.vendor?.profileId!==profileId||!current.vendor.secret)return false;
+      const saved=JSON.parse(store.decrypt(current.vendor.secret));
+      if(identity(saved.token).key!==accountKey)return false;
+      const login=(await notificationStore.read()).autoLogin?.[profileId];
+      return !hasPendingLoginVerification(login)&&!isInMemoryLoginPending(profileId,accountKey,current.vendor.secret,saved.token);
+    }catch{return false;}
+  };
+  const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,mayAutoVerify,
+    waitForWrite:loginWriteGate,
+    recoverLogin:(auth,binding)=>loginRecovery.recover(auth,binding,{platformExpired:true}),currentLogin:()=>loginRecovery.current,
     onSessionStatus:(status,auth,binding)=>sessionObserver?.observe(status,{...binding,accountKey:auth?.accountKey,token:auth?.token})});
   const vendorFetcher=async (...args)=>{await vendorPacerReady;return openVendorFetcher(...args);};
   const carrierPreparation=new CarrierPreparation({directoryFor,
@@ -277,6 +314,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     let workerInput=chosen;
     if(publisherScript){
       runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
+        mayAutoVerify:()=>mayAutoVerify(vendor.profileId,auth.accountKey),
         acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
         onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),

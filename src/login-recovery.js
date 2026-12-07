@@ -1,4 +1,5 @@
 import {setTimeout as delay} from 'node:timers/promises';
+import {createHash,randomUUID} from 'node:crypto';
 import {CdpConnection} from './cdp.js';
 import {VendorSession} from './vendor.js';
 import {listShops} from './shops.js';
@@ -7,8 +8,13 @@ import {loginPageState,submitLoginForm} from './login-page.js';
 import {loginChallengeSnapshot,shouldAttemptLoginChallenge,verifyLoginChallenge,MAX_LOGIN_CHALLENGES,
   MAX_LOGIN_ATTEMPTS} from './login-verification.js';
 import {RETRY_DELAY_MS} from './verification-auto.js';
+import {sliderWorkersIdle} from './slider-run.js';
 
 const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
+// The platform redirects an expired channel page to this login URL with the
+// channel URL double-encoded. Open it directly so our owned tab has one
+// verifiable navigation instead of a subsequent JavaScript redirect.
+const ACCOUNT_LOGIN_URL='https://account.scm121.com/user/login?redirect='+encodeURIComponent(encodeURIComponent(CHANNEL_URL));
 const profilePattern=/^[a-f0-9]{32}$/i;
 const isLoginPage=page=>{
   try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}
@@ -19,12 +25,86 @@ const isOwnedLoginForm=page=>{
     /^\/(?:user\/)?login\/?$/.test(url.pathname);}
   catch{return false;}
 };
+const isFreshLoginDestination=page=>{
+  if(isOwnedLoginForm(page))return true;
+  try{const url=new URL(page.url);return url.origin==='https://gyl.scm121.com'&&
+    url.pathname===new URL(CHANNEL_URL).pathname;}catch{return false;}
+};
+// Evaluated only in a login target created by this process. The result is a
+// boolean; no page contents or user input are read back into the application.
+export function backgroundRedirectIsClean(expectedUrl){
+  if(location.href!==expectedUrl||document.visibilityState!=='hidden'||document.hasFocus()||
+    typeof window.onbeforeunload==='function'||document.querySelector('[contenteditable]:not([contenteditable="false"])'))return false;
+  for(const input of document.querySelectorAll('input,textarea,select')){
+    if(input.disabled||input.type==='hidden'||input.type==='submit'||input.type==='button')continue;
+    if(input.type==='checkbox'||input.type==='radio'){if(input.checked!==input.defaultChecked)return false;}
+    else if(input.tagName==='SELECT'){
+      const options=[...input.options];
+      if(input.multiple){if(options.some(option=>option.selected!==option.defaultSelected))return false;}
+      else{
+        const marked=options.filter(option=>option.defaultSelected);
+        const initial=marked.length?marked[marked.length-1]:input.size>1?null:options.find(option=>!option.matches(':disabled'));
+        if(input.selectedIndex!==(initial?options.indexOf(initial):-1))return false;
+      }
+    }else if(input.value!==input.defaultValue)return false;
+  }
+  return true;
+}
+const originalPageClearlyNotLogin=(page,view)=>{
+  if(view?.kind==='other')return true;
+  try{const url=new URL(page.url);return url.origin==='https://account.scm121.com'&&url.pathname!=='/'&&
+    !/(?:login|signin|auth|passport|verify|captcha)/i.test(url.pathname)&&view?.kind==='loading';}catch{return false;}
+};
 const IDLE_LOGIN_RETRY_MS=60000;
 const IDLE_LOGIN_WAIT_MS=120000;
 const CHALLENGE_OBSERVATION_MS=60000;
+const UNCONFIRMED_CHALLENGE_WAIT_MS=60000;
+const UNCONFIRMED_CHALLENGE_STABLE_MS=5000;
 const REJECTED_LOGIN_MESSAGES={password:'聚水潭账号或密码错误，请更新已保存的账号密码',
   account:'聚水潭账号不存在，请检查已保存的账号',locked:'聚水潭账号已锁定，请检查账号状态'};
+export const hasPendingLoginVerification=setting=>!!(setting?.pendingLoginVerification||
+  setting?.unconfirmedRetryUsed&&!setting.unconfirmedChallengeCleared);
+const loginReservations=new Map(),loginPersistenceFailures=new Set(),expiredLogins=new Map(),loginEpochs=new Map();
+const pendingKey=(profileId,accountKey)=>String(profileId)+'\0'+String(accountKey);
+export function reserveLoginObservation(profileId,accountKey){
+  const key=pendingKey(profileId,accountKey),ticket=Symbol('login-observation');
+  if(!loginReservations.has(key))loginReservations.set(key,new Set());
+  loginReservations.get(key).add(ticket);
+  return ()=>{const items=loginReservations.get(key);items?.delete(ticket);if(!items?.size)loginReservations.delete(key);};
+}
+// A received 401 whose binding could not be read must survive cancellation.
+// checkExpired persists and rechecks it when the window settings are readable.
+export function markLoginObservationUnknown(profileId,accountKey){
+  const key=pendingKey(profileId,accountKey);
+  loginEpochs.set(key,(loginEpochs.get(key)||0)+1);
+  loginPersistenceFailures.add(key);
+}
+const tokenDigest=token=>typeof token==='string'&&token?createHash('sha256').update(token).digest('hex'):'';
+export function markExpiredLogin(profileId,accountKey,secret,token){
+  const key=pendingKey(profileId,accountKey),epoch=(loginEpochs.get(key)||0)+1;
+  loginEpochs.set(key,epoch);expiredLogins.set(key,{secret,tokenDigest:tokenDigest(token),epoch});return epoch;
+}
+export const loginObservationEpoch=(profileId,accountKey)=>loginEpochs.get(pendingKey(profileId,accountKey))||0;
+const clearPersistenceFailure=(profileId,accountKey,epoch)=>{
+  if(loginObservationEpoch(profileId,accountKey)===epoch)loginPersistenceFailures.delete(pendingKey(profileId,accountKey));
+};
+export function clearExpiredLogin(profileId,accountKey,secret,epoch,token){
+  const key=pendingKey(profileId,accountKey),item=expiredLogins.get(key);
+  if(item?.epoch===epoch&&(item.secret===secret||item.tokenDigest&&item.tokenDigest===tokenDigest(token)))expiredLogins.delete(key);
+}
+export function isInMemoryLoginPending(profileId,accountKey,secret,token){
+  const key=pendingKey(profileId,accountKey),expired=expiredLogins.get(key);
+  return loginPersistenceFailures.has(key)||!!loginReservations.get(key)?.size||
+    !!expired&&(!!secret&&expired.secret===secret||!!expired.tokenDigest&&expired.tokenDigest===tokenDigest(token));
+}
 const pageSignature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
+const relatedVendorHost=host=>['account.scm121.com','gyl.scm121.com','innerorder.scm121.com',
+  'gyl.ttdahuo.com','pinpai-jteyamg1.scm121.com'].includes(String(host||'').toLowerCase());
+const verificationHost=host=>String(host||'').toLowerCase().includes('-verify.')&&/captcha/i.test(host);
+const opaqueBlankFrame=frame=>{
+  try{const url=new URL(frame?.url);return url.protocol==='about:'&&url.pathname==='blank'&&
+    ['://','null','',undefined,null].includes(frame.securityOrigin);}catch{return false;}
+};
 
 function stopped(){
   return Object.assign(new Error('自动登录已停止'),{code:'STOPPED',beforeRequest:true});
@@ -32,7 +112,10 @@ function stopped(){
 
 const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challengeHidden:false,
   challengeKey:'',challengeRounds:0,challengeAttempts:0,challengeAt:0,challengeOutcome:'',
-  challengeReason:'',legacyRenderRetryUsed:false,challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:''});
+  challengeReason:'',legacyRenderRetryUsed:false,unconfirmedRetryUsed:false,unconfirmedRetryAt:0,
+  unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false,
+  challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:'',freshOwnedGeneration:false,
+  freshOwnedFrame:'',freshOwnedLoader:'',freshOwnedBrowser:'',freshOwnedBrowserPid:0,freshOwnedNonce:''});
 
 async function browserJson(port,path){
   const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
@@ -46,12 +129,15 @@ export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
     allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
     openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
+    isSliderWorkerIdle=sliderWorkersIdle,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,isSliderWorkerIdle,probeChallenge,verifyChallenge});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
+    this.expiredEvidence=null;
     this.rejectedProbe=null;
+    this.verificationProbe=null;
   }
 
   setStatus(status,observation){
@@ -89,14 +175,23 @@ export class LoginRecovery {
     await this.credentialsStore.update(shared=>{
       shared.autoLogin ||= {};
       const previous=shared.autoLogin[profileId];
-      const pending=!!previous&&(previous.submitted===true||previous.challengeAttempted===true)&&
-        !REJECTED_LOGIN_MESSAGES[previous.loginRejected];
+      const rejected=!!REJECTED_LOGIN_MESSAGES[previous?.loginRejected];
+      const correcting=rejected&&previous?.accountKey===accountKey&&!previous.freshLoginNonce&&!previous.bitOpenNonce;
+      const pending=!correcting&&!!previous&&(!!previous.freshLoginNonce||!!previous.bitOpenNonce||hasPendingLoginVerification(previous)||
+        (previous.freshOwnedGeneration===true||previous.submitted===true||previous.challengeAttempted===true)&&!rejected);
       if(pending&&previous.accountKey!==accountKey)
         throw new Error('原账号的登录结果尚未确认，暂不能切换自动登录');
       // Re-saving credentials must not erase an in-flight submission or the
       // durable one-time retry marker. An explicit rejection is terminal.
-      shared.autoLogin[profileId]=pending?{...previous,secret,accountKey,enabled:true}:
-        {submitted:false,secret,accountKey,enabled:true};
+      const sameOwnedRejected=correcting&&previous?.freshOwnedGeneration===true;
+      shared.autoLogin[profileId]=pending?{...previous,secret,accountKey,enabled:true}:sameOwnedRejected?
+        {...previous,secret,accountKey,enabled:true,submitted:false,...resetChallenge(),freshOwnedGeneration:true,
+          freshOwnedFrame:previous.freshOwnedFrame,freshOwnedLoader:previous.freshOwnedLoader,
+          freshOwnedBrowser:previous.freshOwnedBrowser,freshOwnedBrowserPid:previous.freshOwnedBrowserPid,
+          freshOwnedNonce:previous.freshOwnedNonce,
+          lastLoginVerified:false,loginCredentialUpdatedAfterReject:true}:
+        {submitted:false,secret,accountKey,enabled:true,...(correcting&&hasPendingLoginVerification(previous)?
+          {pendingLoginVerification:true,pendingLoginGeneration:previous.pendingLoginGeneration}: {})};
     });
     this.failedSecret='';this.rejectedProbe=null;this.controller?.abort();this.setStatus('已启用');
   }
@@ -121,41 +216,62 @@ export class LoginRecovery {
   async checkExpired(){
     try{
       const state=await this.store.read(),id=String(state.vendor?.profileId||'');
-      const setting=await this.settings(id);
-      if(!setting?.enabled||!setting.secret||!state.vendor?.secret||this.pending)return;
+      let setting=await this.settings(id);
+      if(!setting||!state.vendor?.secret||this.pending)return;
       const saved=JSON.parse(this.store.decrypt(state.vendor.secret));
       const account=identity(saved.token);
-      if(REJECTED_LOGIN_MESSAGES[setting.loginRejected]||Number.isFinite(account.expires)&&account.expires<=Date.now()/1000)
-        void this.recover({...saved,accountKey:account.key,companyKey:account.companyKey}).catch(()=>{});
+      if(loginPersistenceFailures.has(pendingKey(id,account.key))&&!hasPendingLoginVerification(setting)){
+        const epoch=loginObservationEpoch(id,account.key);
+        await this.remember(id,setting.secret,{pendingLoginVerification:true,pendingLoginGeneration:randomUUID()},account.key,
+          {allowDisabled:true});
+        clearPersistenceFailure(id,account.key,epoch);setting=await this.settings(id);
+      }
+      if(hasPendingLoginVerification(setting)&&!this.verificationProbe){
+        const probe=this.clearConfirmedVerification({state,setting,profileId:id,
+          auth:{...saved,accountKey:account.key,companyKey:account.companyKey}});
+        this.verificationProbe=probe;
+        void probe.catch(()=>{}).finally(()=>{if(this.verificationProbe===probe)this.verificationProbe=null;});
+      }
+      if(!setting.enabled||!setting.secret)return;
+      const evidence=this.expiredEvidence,observedExpired=!!evidence&&evidence.profileId===id&&
+        evidence.token===saved.token&&Date.now()<evidence.until;
+      if(hasPendingLoginVerification(setting)&&Number.isFinite(account.expires)&&account.expires>Date.now()/1000&&!observedExpired)return;
+      if(REJECTED_LOGIN_MESSAGES[setting.loginRejected]||observedExpired||Number.isFinite(account.expires)&&account.expires<=Date.now()/1000)
+        void this.recover({...saved,accountKey:account.key,companyKey:account.companyKey},
+          observedExpired?{profileId:id,secret:state.vendor.secret}:null,{platformExpired:observedExpired}).catch(()=>{});
     }catch{}
   }
 
-  async recover(auth,expectedBinding=null){
+  async recover(auth,expectedBinding=null,{platformExpired=false}={}){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
     if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)
       throw Object.assign(new Error('当前工作区的比特窗口已变化'),{code:'AUTH'});
     if(!profilePattern.test(profileId)||!auth?.accountKey)throw Object.assign(new Error('聚水潭登录不可用'),{code:'AUTH'});
     if(expectedBinding&&expectedBinding.profileId!==profileId)
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
-    let replacement=null;
+    let replacement=null,sameToken=false;
     if(auth.token&&state.vendor.secret){
       let saved,account;
       try{saved=JSON.parse(this.store.decrypt(state.vendor.secret));account=identity(saved.token);}
       catch{throw Object.assign(new Error('聚水潭登录信息无法读取'),{code:'AUTH'});}
+      sameToken=saved.token===auth.token&&account.key===auth.accountKey;
       if(saved.token!==auth.token){
         if(account.key!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
         replacement={...saved,accountKey:account.key,companyKey:account.companyKey};
       }
     }
-    if(expectedBinding&&expectedBinding.secret!==state.vendor.secret&&!replacement)
+    if(expectedBinding&&expectedBinding.secret!==state.vendor.secret&&!replacement&&!sameToken)
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
     if(replacement)return replacement;
+    if(platformExpired===true&&sameToken&&expectedBinding?.profileId===profileId){
+      this.expiredEvidence={profileId,secret:state.vendor.secret,token:auth.token,until:Date.now()+120000};
+    }
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       return this.pending;
     }
-    const setting=await this.settings(profileId);
+    let setting=await this.settings(profileId);
     const latest=await this.store.read();
     if(latest.vendor?.profileId!==profileId||latest.vendor?.secret!==state.vendor.secret)
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
@@ -166,10 +282,24 @@ export class LoginRecovery {
     }
     if(!setting?.enabled||!setting.secret)throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
     if(setting.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请重新设置自动登录'),{code:'AUTH'});
-    if(REJECTED_LOGIN_MESSAGES[setting.loginRejected])return this.recoverRejected({state,auth,profileId,setting});
     if(setting.secret===this.failedSecret&&Date.now()<this.failedUntil)
       throw Object.assign(new Error(this.status||'自动登录需要处理'),{code:'AUTH'});
     if(this.closed)throw stopped();
+    const releaseReservation=reserveLoginObservation(profileId,auth.accountKey);
+    const persistenceEpoch=loginObservationEpoch(profileId,auth.accountKey);
+    try{
+      await this.remember(profileId,setting.secret,{pendingLoginVerification:true,pendingLoginGeneration:randomUUID()},auth.accountKey);
+      setting=await this.settings(profileId);
+      if(!setting?.pendingLoginVerification)throw new Error('登录验证状态无法保存');
+      clearPersistenceFailure(profileId,auth.accountKey,persistenceEpoch);
+    }catch(error){markLoginObservationUnknown(profileId,auth.accountKey);this.setStatus('登录验证状态无法保存，任务等待');throw error;}
+    finally{releaseReservation();}
+    if(this.pending){
+      if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
+        throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
+      return this.pending;
+    }
+    if(REJECTED_LOGIN_MESSAGES[setting.loginRejected])return this.recoverRejected({state,auth,profileId,setting});
     // Login can also start from an idle background timer or a shop read. Keep
     // its platform submission and verification inside the same durable fence
     // as publishing, before any browser or platform interaction begins.
@@ -198,12 +328,96 @@ export class LoginRecovery {
     }
   }
 
-  async remember(profileId,secret,change,accountKey=''){
+  async remember(profileId,secret,change,accountKey='',{allowDisabled=false,expected=null,requireIdle=false,observationEpoch=null}={}){
     await this.credentialsStore.update(shared=>{
       const setting=shared.autoLogin?.[profileId];
-      if(!setting||setting.secret!==secret||!setting.enabled||(accountKey&&setting.accountKey!==accountKey))throw stopped();
+      if(!setting||setting.secret!==secret||(!setting.enabled&&!allowDisabled)||(accountKey&&setting.accountKey!==accountKey))throw stopped();
+      if(requireIdle&&this.pending)throw stopped();
+      if(observationEpoch!==null&&loginObservationEpoch(profileId,accountKey)!==observationEpoch)throw stopped();
+      if(expected&&Object.entries(expected).some(([key,value])=>setting[key]!==value))throw stopped();
       Object.assign(setting,change);
     });
+  }
+
+  // Reserve exactly once for the existing login generation. The shared store
+  // serializes updates across workspaces and persists before any browser input.
+  async reserveUnconfirmedRetry({profileId,secret,accountKey,tabId,key,at}){
+    let reserved=false;
+    await this.credentialsStore.update(shared=>{
+      const value=shared.autoLogin?.[profileId];
+      const outcome=value?.challengeOutcome||(value?.challengePassed?'passed':value?.challengeAttempted?'unconfirmed':'');
+      if(!value?.enabled||value.secret!==secret||value.accountKey!==accountKey||value.tabId!==tabId||
+        value.challengeKey!==key||Number(value.challengeAt)!==at||value.unconfirmedRetryUsed||
+        !value.challengeAttempted||value.challengePassed||!['pending','unconfirmed'].includes(outcome))return false;
+      value.unconfirmedRetryUsed=true;value.unconfirmedRetryAt=this.now();reserved=true;
+    });
+    return reserved;
+  }
+
+  // After authentication, a stale popup can remain visible. Keep the original
+  // retry marker until both the pages are clear and the account is rechecked.
+  async clearConfirmedVerification({state,setting,profileId,auth}){
+    if(this.closed||this.pending)return;
+    const observedEpoch=loginObservationEpoch(profileId,auth.accountKey);
+    const expectedVerification=Object.fromEntries(['tabId','unconfirmedRetryAt','unconfirmedRetryUsed',
+      'pendingLoginVerification','pendingLoginGeneration','freshLoginNonce','freshLoginTarget','freshLoginCreateStarted',
+      'freshLoginNavigationStarted','freshLoginNavigationAck','bitOpenNonce','bitOpenStarted'].map(key=>[key,setting[key]]));
+    const sameGeneration=value=>Object.entries(expectedVerification).every(([key,expected])=>value?.[key]===expected);
+    const intentSettled=pages=>{
+      if(setting.bitOpenNonce&&setting.bitOpenStarted===true&&
+        pages.filter(page=>page.url==='about:blank#siyu-jst-login-'+setting.bitOpenNonce).length!==1)return false;
+      if(setting.freshLoginNonce&&setting.freshLoginCreateStarted===true&&!setting.freshLoginTarget&&
+        pages.filter(page=>page.url==='about:blank#siyu-jst-login-'+setting.freshLoginNonce).length!==1)return false;
+      return !(setting.freshLoginNonce&&setting.freshLoginNavigationStarted===true&&setting.freshLoginNavigationAck!==true);
+    };
+    const bit=await this.bitService(),port=(await bit.ports())[profileId];
+    if(!port)return;
+    const browserId=await this.browserInstanceId(port);
+    if(!browserId)return;
+    const sameBrowser=async()=>{
+      bit.resetCache?.();
+      const ports=await bit.ports();
+      return Number(ports?.[profileId])===Number(port)&&
+        !Object.entries(ports||{}).some(([id,value])=>id.toLowerCase()!==profileId.toLowerCase()&&Number(value)===Number(port))&&
+        await this.browserInstanceId(port)===browserId;
+    };
+    const first=await this.pages(port),originalPages=pageSignature(first);
+    const noVisibleChallenge=async pages=>{
+      const supported=pages.some(page=>{try{return ['https://account.scm121.com','https://gyl.scm121.com']
+        .includes(new URL(page.url).origin);}catch{return false;}});
+      return (!supported||await this.windowChallengesClear(port))&&await this.frameScopeClear(port,pages);
+    };
+    for(let i=0;i<6;i++){
+      const pages=await this.pages(port);
+      if(this.closed||this.pending||!intentSettled(pages)||!await noVisibleChallenge(pages)||
+        pageSignature(await this.pages(port))!==originalPages)return;
+      if(i<5)await this.wait(1000);
+    }
+    const candidate=await this.readCandidate(port,auth);
+    if(!candidate?.token||candidate.waitReason||candidate.accountKey!==auth.accountKey||
+      !await this.isCandidateCookieCurrent(port,auth,candidate)||!intentSettled(await this.pages(port))||!await noVisibleChallenge(await this.pages(port))||
+      pageSignature(await this.pages(port))!==originalPages)return;
+    const latest=await this.store.read(),active=await this.settings(profileId);
+    if(this.closed||this.pending||latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+      !active||active.secret!==setting.secret||active.accountKey!==auth.accountKey||
+      !hasPendingLoginVerification(active)||!sameGeneration(active))return;
+    if(!await sameBrowser()||!await noVisibleChallenge(await this.pages(port))||
+      pageSignature(await this.pages(port))!==originalPages||!await sameBrowser())return;
+    const confirmClear=async encrypted=>{
+      if(loginObservationEpoch(profileId,auth.accountKey)!==observedEpoch||
+        !await sameBrowser()||!await this.isCandidateCookieCurrent(port,auth,candidate)||
+        !intentSettled(await this.pages(port))||!await noVisibleChallenge(await this.pages(port))||
+        pageSignature(await this.pages(port))!==originalPages||!await sameBrowser())return false;
+      const current=this.store.readCurrent(),shared=this.credentialsStore.readCurrent(),login=shared.autoLogin?.[profileId];
+      return !this.closed&&!this.pending&&current.vendor?.profileId===profileId&&current.vendor.secret===encrypted&&
+        !!login&&login.secret===setting.secret&&login.accountKey===auth.accountKey&&hasPendingLoginVerification(login)&&
+        sameGeneration(login);
+    };
+    const result=await this.acceptCandidate({candidate,state,auth,profileId,setting,port,
+      closeLoginPage:false,preserveGeneration:true,allowDisabled:!active.enabled,confirmClear,
+      expectedVerification,observationEpoch:observedEpoch});
+    if(result)clearExpiredLogin(profileId,auth.accountKey,state.vendor.secret,observedEpoch);
+    return result;
   }
 
   // A rejected password forbids another submission, but the same window may
@@ -241,7 +455,8 @@ export class LoginRecovery {
         if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
           !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||
           controller.signal.aborted||this.closed)throw stopped();
-        return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false});
+        return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+          ...(hasPendingLoginVerification(setting)?{verificationVisible:true,preserveGeneration:true}:{})});
       })();
       this.pending=work;
       return await work;
@@ -251,8 +466,27 @@ export class LoginRecovery {
     }
   }
 
-  async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true}){
+  async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true,verificationVisible=false,
+    challengeObservedAt=null,preserveGeneration=false,allowDisabled=false,confirmClear=null,expectedVerification=null,observationEpoch=null}){
     if(candidate.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
+    if(verificationVisible){
+      const releaseReservation=reserveLoginObservation(profileId,auth.accountKey);
+      const persistenceEpoch=loginObservationEpoch(profileId,auth.accountKey);
+      try{
+        await this.credentialsStore.update(shared=>{
+          const current=shared.autoLogin?.[profileId];
+          if(!current||current.secret!==setting.secret||current.accountKey!==auth.accountKey||
+            (!current.enabled&&!allowDisabled))throw stopped();
+          if(!current.pendingLoginVerification)current.pendingLoginGeneration=randomUUID();
+          current.pendingLoginVerification=true;
+        });
+        clearPersistenceFailure(profileId,auth.accountKey,persistenceEpoch);
+      }catch(error){markLoginObservationUnknown(profileId,auth.accountKey);this.setStatus('登录验证状态无法保存，任务等待');throw error;}
+      finally{releaseReservation();}
+    }
+    if(!verificationVisible&&!confirmClear)
+      await this.remember(profileId,setting.secret,{lastLoginVerified:true},auth.accountKey,
+        {allowDisabled,expected:{tabId:setting.tabId}});
     const {observedAt,...savedCandidate}=candidate;
     const encrypted=this.store.encrypt(JSON.stringify(savedCandidate));
     await this.store.update(next=>{
@@ -260,27 +494,55 @@ export class LoginRecovery {
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       next.vendor.secret=encrypted;
     });
-    if(!closeLoginPage){
+    if(confirmClear&&!await confirmClear(encrypted))return null;
+    if(!verificationVisible&&confirmClear)
+      await this.remember(profileId,setting.secret,{lastLoginVerified:true},auth.accountKey,
+        {allowDisabled,expected:expectedVerification,requireIdle:true,observationEpoch});
+    if(preserveGeneration){
+      // Do not forget which prompt consumed the bounded retry. It may still be
+      // a live challenge even though this account's shop read succeeded.
+      await this.remember(profileId,setting.secret,{unconfirmedSessionVerified:true,
+        unconfirmedChallengeCleared:!verificationVisible,pendingLoginVerification:verificationVisible,
+        ...(confirmClear?{loginRejected:''}:{})},auth.accountKey,
+        {allowDisabled,expected:expectedVerification,requireIdle:!!confirmClear,observationEpoch});
+      if(!verificationVisible&&confirmClear)clearPersistenceFailure(profileId,auth.accountKey,observationEpoch);
+    }else if(!closeLoginPage){
       // A read-only recovery must not close or refresh a page. If the local
       // marker cannot be saved, keep the error visible for a later retry.
-      await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+      if(setting.freshOwnedGeneration===true&&setting.owned&&setting.tabId)
+        await this.remember(profileId,setting.secret,{lastLoginVerified:true},auth.accountKey,{expected:{tabId:setting.tabId}});
+      else await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
     }else try{
       const latest=await this.settings(profileId);
       await this.closeOwned(port,profileId,setting.secret,latest);
       if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
     }catch{}
+    if(confirmClear&&!verificationVisible){
+      clearExpiredLogin(profileId,auth.accountKey,state.vendor.secret,observationEpoch,auth.token);
+      // The page belongs to this program only when its original target and
+      // browser identity were persisted at creation. Cleanup is best effort;
+      // uncertain or user-active pages remain untouched and occupy one slot.
+      try{await this.reclaimConfirmedRedirect({port,profileId,setting,auth,candidate:savedCandidate,encrypted,observationEpoch});}catch{}
+    }
     this.current=savedCandidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
-    this.setStatus('登录已恢复',{observedAt,secret:encrypted});
-    return savedCandidate;
+    const waitingAgain=!!confirmClear&&(loginObservationEpoch(profileId,auth.accountKey)!==observationEpoch||
+      loginPersistenceFailures.has(pendingKey(profileId,auth.accountKey)));
+    const stillWaiting=verificationVisible||waitingAgain;
+    const challengeObserved=stillWaiting&&typeof challengeObservedAt==='string'&&Number.isFinite(Date.parse(challengeObservedAt));
+    this.setStatus(stillWaiting?'登录已恢复，验证待确认':'登录已恢复',
+      {observedAt:stillWaiting?(challengeObserved?challengeObservedAt:null):observedAt,
+        profileId,accountKey:auth.accountKey,secret:encrypted,verificationVisible:stillWaiting,challengeObserved});
+    return waitingAgain?null:savedCandidate;
   }
 
   // A login page can remain open after the platform has issued a new cookie.
   // Read only this profile's cookie, and never expose or log its value.
   async loginCookie(cdp,expected){
     let response;
-    try{response=await cdp.send('Network.getCookies',{urls:['https://gyl.scm121.com']});}
+    try{response=await cdp.send('Network.getCookies',{urls:['https://gyl.scm121.com/api/company/shop/queryUserAuthShops']});}
     catch{return {state:'unknown'};}
     if(!Array.isArray(response?.cookies))return {state:'unknown'};
+    if(response.cookies.some(item=>item.name==='DISTRYBUTION_TOKEN'&&(item.partitionKey||item.partitionKeyOpaque)))return {state:'unknown'};
     const tokens=[...new Set(response.cookies.filter(item=>item.name==='DISTRYBUTION_TOKEN')
       .map(item=>item.value).filter(Boolean))];
     if(!tokens.length)return {state:'absent'};
@@ -307,12 +569,45 @@ export class LoginRecovery {
     }finally{cdp.close();}
   }
 
+  // When every platform tab is closed, read the existing browser cookie at the
+  // browser target and still require the same-account shop API to succeed.
+  // No page is created and cookie values never leave this process.
+  async browserCookieSession(port,expected){
+    if(typeof expected.gwfp!=='string'||!expected.gwfp)return null;
+    let cdp;
+    try{
+      cdp=await this.connectBrowser(port);
+      const result=await cdp.send('Storage.getCookies',{},5000);
+      if(!Array.isArray(result?.cookies))return null;
+      const tokens=[...new Set(result.cookies.filter(item=>{
+        const domain=String(item?.domain||'').toLowerCase(),cookiePath=String(item?.path||''),
+          requestPath='/api/company/shop/queryUserAuthShops',expires=item?.expires;
+        const domainMatches=domain==='gyl.scm121.com'||domain==='.gyl.scm121.com'||domain==='.scm121.com';
+        const pathMatches=cookiePath.startsWith('/')&&(requestPath===cookiePath||
+          requestPath.startsWith(cookiePath)&&(cookiePath.endsWith('/')||requestPath[cookiePath.length]==='/'));
+        const current=typeof expires==='number'&&Number.isFinite(expires)&&(expires===-1||expires>this.now()/1000);
+        return item?.name==='DISTRYBUTION_TOKEN'&&typeof item.value==='string'&&item.value&&
+          domainMatches&&pathMatches&&current&&!item.partitionKey&&!item.partitionKeyOpaque;
+      }).map(item=>item.value))];
+      if(tokens.length!==1)return null;
+      const account=identity(tokens[0]);
+      if(account.key!==expected.accountKey||!Number.isFinite(account.expires)||account.expires<=this.now()/1000)return null;
+      return {token:tokens[0],account,env:{gwfp:expected.gwfp,version:expected.version||''},close(){}};
+    }catch{return null;}finally{cdp?.close();}
+  }
+
+  async isCandidateCookieCurrent(port,expected,candidate){
+    const current=await this.browserCookieSession(port,{...expected,gwfp:candidate.gwfp||expected.gwfp});
+    try{return !!current&&current.account.key===expected.accountKey&&current.token===candidate.token;}
+    finally{current?.close();}
+  }
+
   async readCandidate(port,expected){
     let session;
     try{session=await this.openSession(port);}
     catch(error){
       if(/请在该比特窗口打开聚水潭分销商品页|未找到聚水潭登录状态|聚水潭页面尚未准备好/.test(error?.message||'')){
-        session=await this.loginPageSession(port,expected);
+        session=await this.loginPageSession(port,expected)||await this.browserCookieSession(port,expected);
         if(!session)return null;
       }else{
         throw error;
@@ -337,6 +632,7 @@ export class LoginRecovery {
         return {waitReason:'聚水潭登录状态暂时无法确认',observedAt:new Date(this.now()).toISOString()};
       }
       this.lastInvalidToken='';this.lastInvalidUntil=0;
+      this.expiredEvidence=null;
       return {...auth,observedAt:new Date(this.now()).toISOString()};
     }finally{session.close();}
   }
@@ -354,6 +650,382 @@ export class LoginRecovery {
   async connectBrowser(port){
     const info=await browserJson(port,'/json/version');
     return CdpConnection.connect(info.webSocketDebuggerUrl,port);
+  }
+
+  async browserInstanceId(port){
+    try{
+      const info=await browserJson(port,'/json/version'),url=new URL(info.webSocketDebuggerUrl);
+      if(url.protocol!=='ws:'||!['127.0.0.1','localhost'].includes(url.hostname)||Number(url.port)!==Number(port)||
+        !/^\/devtools\/browser\/[a-z0-9-]{1,100}$/i.test(url.pathname)||url.search||url.hash)return '';
+      return url.pathname;
+    }catch{return '';}
+  }
+
+  async browserProcessId(port){
+    let browser;
+    try{
+      browser=await this.connectBrowser(port);
+      const result=await browser.send('SystemInfo.getProcessInfo',{},5000);
+      const ids=(result?.processInfo||[]).filter(item=>item.type==='browser'&&Number.isInteger(item.id)&&item.id>0);
+      return ids.length===1?ids[0].id:0;
+    }catch{return 0;}finally{browser?.close();}
+  }
+
+  browserProcessExited(pid){
+    if(!Number.isInteger(pid)||pid<=0)return false;
+    try{process.kill(pid,0);return false;}catch(error){return error?.code==='ESRCH';}
+  }
+
+  async freshPageMatchesNavigation(cdp,page,setting){
+    if(!setting?.freshOwnedGeneration||!isFreshLoginDestination(page)||
+      !setting.freshOwnedFrame||!setting.freshOwnedLoader)return false;
+    try{
+      const result=await cdp.send('Page.getFrameTree',{},3000),frame=result?.frameTree?.frame;
+      return frame?.id===setting.freshOwnedFrame&&frame?.loaderId===setting.freshOwnedLoader&&frame?.url===page.url;
+    }catch{return false;}
+  }
+
+  async freshErrorPage(cdp,setting){
+    if(!setting?.freshLoginErrorFrame||!setting.freshLoginErrorLoader)return false;
+    try{
+      const result=await cdp.send('Page.getFrameTree',{},3000),frame=result?.frameTree?.frame;
+      return frame?.id===setting.freshLoginErrorFrame&&frame?.loaderId===setting.freshLoginErrorLoader&&
+        frame?.url==='chrome-error://chromewebdata/';
+    }catch{return false;}
+  }
+
+  // A missing page or a failed network request alone does not prove that the
+  // account is logged out. Require both an expired/rejected saved token and a
+  // readable browser cookie set with no different or usable account token.
+  async expiredSessionWithoutCookie(port,auth,profileId='',secret=''){
+    let old;
+    try{old=identity(auth.token);}catch{return false;}
+    const knownExpired=Number.isFinite(old.expires)&&old.expires<=this.now()/1000;
+    const evidence=this.expiredEvidence;
+    const knownRejected=auth.token===this.lastInvalidToken&&Date.now()<this.lastInvalidUntil||
+      !!evidence&&evidence.profileId===profileId&&evidence.token===auth.token&&Date.now()<evidence.until;
+    if(!knownExpired&&!knownRejected)return false;
+    let browser;
+    try{
+      browser=await this.connectBrowser(port);
+      const result=await browser.send('Storage.getCookies',{},5000);
+      if(!Array.isArray(result?.cookies))return false;
+      const cookies=result.cookies.filter(item=>item?.name==='DISTRYBUTION_TOKEN'&&
+        ['gyl.scm121.com','.gyl.scm121.com','.scm121.com'].includes(String(item.domain||'').toLowerCase()));
+      for(const cookie of cookies){
+        if(cookie.partitionKey||cookie.partitionKeyOpaque||typeof cookie.value!=='string'||!cookie.value)return false;
+        const account=identity(cookie.value);
+        if(account.key!==auth.accountKey||!Number.isFinite(account.expires))return false;
+        if(account.expires>this.now()/1000&&!(knownRejected&&cookie.value===auth.token))return false;
+      }
+      return true;
+    }catch{return false;}finally{browser?.close();}
+  }
+
+  // Starting Bit itself can also lose its response. Persist a unique marker
+  // before the request and never issue another open while its result is unknown.
+  async ensureProfilePort({bit,profileId,state,auth,setting,signal}){
+    bit.resetCache?.();let port=(await bit.ports())[profileId];
+    if(port)return port;
+    let active=await this.settings(profileId),nonce=active?.bitOpenNonce;
+    if(!active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)return 0;
+    if(nonce&&!/^[0-9a-f-]{36}$/.test(nonce))return 0;
+    if(!nonce){
+      nonce=randomUUID();
+      await this.remember(profileId,setting.secret,{bitOpenNonce:nonce,bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0},auth.accountKey,
+        {expected:{bitOpenNonce:active.bitOpenNonce}});
+      active=await this.settings(profileId);
+    }
+    if(active.bitOpenStarted===true){
+      if(active.bitOpenRejected!==true)return 0;
+      // The preceding request was explicitly rejected. The successful port
+      // lookup above confirms the profile is still closed at this instant.
+      await this.remember(profileId,setting.secret,{bitOpenStarted:false,bitOpenRejected:false},auth.accountKey,
+        {expected:{bitOpenNonce:nonce,bitOpenStarted:true,bitOpenRejected:true}});
+      active=await this.settings(profileId);
+    }
+    if(active.bitOpenStarted!==false)return 0;
+    const attempts=Number(active.bitOpenAttempts)||0;
+    if(!Number.isInteger(attempts)||attempts<0||attempts>=3)
+      throw Object.assign(new Error('比特窗口多次拒绝启动，请检查比特状态'),{code:'AUTH'});
+    await this.remember(profileId,setting.secret,{bitOpenStarted:true,bitOpenRejected:false,bitOpenAttempts:attempts+1},auth.accountKey,
+      {expected:{bitOpenNonce:nonce,bitOpenStarted:false,bitOpenAttempts:active.bitOpenAttempts}});
+    const abandonUnsent=async()=>{try{await this.credentialsStore.update(shared=>{
+      const current=shared.autoLogin?.[profileId];
+      if(current?.accountKey===auth.accountKey&&current.bitOpenNonce===nonce&&current.bitOpenStarted===true){
+        current.bitOpenNonce='';current.bitOpenStarted=false;current.bitOpenRejected=false;current.bitOpenAttempts=0;
+      }
+    });}catch{}};
+    let sent=false;
+    try{
+      bit.resetCache?.();port=(await bit.ports())[profileId];
+      if(port){await abandonUnsent();return port;}
+      const current=this.store.readCurrent(),login=this.credentialsStore.readCurrent().autoLogin?.[profileId];
+      if(signal.aborted||this.closed||current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret||
+        !login?.enabled||login.secret!==setting.secret||login.accountKey!==auth.accountKey||
+        login.bitOpenNonce!==nonce||login.bitOpenStarted!==true){await abandonUnsent();return 0;}
+      sent=true;port=await bit.open(profileId,'about:blank#siyu-jst-login-'+nonce);
+      return Number.isInteger(Number(port))?Number(port):0;
+    }catch(error){
+      if(!sent)await abandonUnsent();
+      else if(error?.code==='BIT_OPEN_REJECTED'){
+        try{
+          await this.credentialsStore.update(shared=>{
+            const current=shared.autoLogin?.[profileId];
+            if(current?.accountKey===auth.accountKey&&current.bitOpenNonce===nonce&&current.bitOpenStarted===true&&
+              current.bitOpenAttempts===attempts+1)current.bitOpenRejected=true;
+          });
+          bit.resetCache?.();port=(await bit.ports())[profileId];
+          if(port)return port;
+          await this.credentialsStore.update(shared=>{
+            const current=shared.autoLogin?.[profileId];
+            if(current?.accountKey===auth.accountKey&&current.bitOpenNonce===nonce&&current.bitOpenStarted===true&&
+              current.bitOpenAttempts===attempts+1&&current.bitOpenRejected===true){
+              current.bitOpenStarted=false;current.bitOpenRejected=false;
+            }
+          });
+        }catch{}
+        if(attempts+1>=3)throw Object.assign(new Error('比特窗口多次拒绝启动，请检查比特状态'),{code:'AUTH'});
+      }
+      return 0;
+    }
+  }
+
+  // Only an already authenticated and cleared generation may open a new
+  // owned tab. The nonce and the one creation request are persisted first;
+  // an unanswered request is recovered by finding that exact tab, not by
+  // issuing a second request or adopting someone else's page.
+  async freshLoginPage({port,profileId,state,auth,setting,bit,signal,initial=false}){
+    const stoppedNow=()=>signal.aborted||this.closed;
+    const sameBrowser=async id=>{
+      bit.resetCache?.();const ports=await bit.ports();
+      return Number(ports?.[profileId])===Number(port)&&
+        !Object.entries(ports||{}).some(([key,value])=>key.toLowerCase()!==profileId.toLowerCase()&&Number(value)===Number(port))&&
+        await this.browserInstanceId(port)===id;
+    };
+    const browserId=await this.browserInstanceId(port);
+    const browserPid=await this.browserProcessId(port);
+    if(!browserId||!browserPid||stoppedNow()||!await sameBrowser(browserId))return null;
+    let active=await this.settings(profileId),nonce=active?.freshLoginNonce;
+    if(!active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)return null;
+    if(nonce&&!/^[0-9a-f-]{36}$/.test(nonce))return null;
+    const kind=initial?'initial':'verified';
+    if(nonce&&active.freshLoginIntentKind!==kind)return null;
+    if(nonce&&(active.freshLoginBrowser!==browserId||active.freshLoginBrowserPid!==browserPid)){
+      // A different endpoint alone is not evidence that the prior browser has
+      // stopped. Never issue another request while that process may still run.
+      if(!this.browserProcessExited(active.freshLoginBrowserPid))return null;
+      const pages=await this.pages(port),marker='about:blank#siyu-jst-login-'+nonce;
+      const matches=pages.filter(page=>page.url===marker);
+      if(matches.length>1||active.freshLoginNavigationStarted&&matches.length!==1||
+        !await sameBrowser(browserId)||!this.browserProcessExited(active.freshLoginBrowserPid)||
+        pageSignature(pages)!==pageSignature(await this.pages(port)))return null;
+      const change=matches.length===1?{freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
+        freshLoginTarget:matches[0].id,freshLoginCreateStarted:true,freshLoginNavigationStarted:false,freshLoginNavigationAck:false,
+        freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:''}:{freshLoginNonce:'',freshLoginBrowser:'',freshLoginBrowserPid:0,
+        freshLoginTarget:'',freshLoginCreateStarted:false,freshLoginNavigationStarted:false,freshLoginNavigationAck:false,
+        freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:''};
+      await this.remember(profileId,setting.secret,change,auth.accountKey,{expected:{freshLoginNonce:nonce,
+        freshLoginBrowser:active.freshLoginBrowser,freshLoginBrowserPid:active.freshLoginBrowserPid,
+        freshLoginTarget:active.freshLoginTarget,freshLoginNavigationStarted:active.freshLoginNavigationStarted}});
+      active=await this.settings(profileId);nonce=active.freshLoginNonce;
+    }
+    const initialReady=initial&&!active.tabId&&!active.submitted&&!active.challengeAttempted&&!active.loginReopened;
+    const previousReady=!initial&&active.tabId===setting.tabId&&
+      ((active.lastLoginVerified===true||active.unconfirmedRetryUsed&&active.unconfirmedSessionVerified&&
+        active.unconfirmedChallengeCleared)&&active.submitted||active.loginCredentialUpdatedAfterReject===true&&!active.submitted);
+    if(!nonce&&!initialReady&&!previousReady)return null;
+    if(!nonce&&active.bitOpenNonce){
+      const bitNonce=active.bitOpenNonce;
+      if(!/^[0-9a-f-]{36}$/.test(bitNonce))return null;
+      if(active.bitOpenStarted===false){
+        await this.remember(profileId,setting.secret,{bitOpenNonce:'',bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0},auth.accountKey,
+          {expected:{bitOpenNonce:bitNonce,bitOpenStarted:false}});
+        active=await this.settings(profileId);
+      }else if(active.bitOpenStarted===true){
+        const marker='about:blank#siyu-jst-login-'+bitNonce,pages=await this.pages(port);
+        const matches=pages.filter(page=>page.url===marker);
+        if(matches.length!==1||!await sameBrowser(browserId)||
+          pageSignature(pages)!==pageSignature(await this.pages(port)))return null;
+        await this.remember(profileId,setting.secret,{bitOpenNonce:'',bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0,
+          freshLoginNonce:bitNonce,freshLoginIntentKind:kind,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
+          freshLoginTarget:matches[0].id,freshLoginCreateStarted:true,freshLoginNavigationStarted:false,
+          freshLoginNavigationAck:false,freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:''},
+          auth.accountKey,{expected:{bitOpenNonce:bitNonce,bitOpenStarted:true,freshLoginNonce:active.freshLoginNonce,
+            tabId:active.tabId,submitted:active.submitted}});
+        active=await this.settings(profileId);nonce=active.freshLoginNonce;
+      }else return null;
+    }
+    const ready=async()=>{
+      const pages=await this.pages(port),latest=await this.store.read(),current=await this.settings(profileId);
+      const original=pages.find(item=>item.id===setting.tabId);
+      // Keep at most one program-owned target. If it became a business page
+      // and could not be safely reclaimed, never accumulate replacements.
+      if(!nonce&&original&&!isOwnedLoginForm(original)&&current?.owned&&current.freshOwnedGeneration&&current.tabId===original.id)
+        throw Object.assign(new Error('软件自建登录页已转为业务页，等待该页关闭后再登录'),{code:'AUTH'});
+      const originalIsLogin=!!original&&isOwnedLoginForm(original);
+      const otherLogin=pages.some(item=>item.id!==current?.freshLoginTarget&&isOwnedLoginForm(item));
+      const owned=pages.find(item=>item.id===current?.freshLoginTarget);
+      let inspectPages=pages,ownError=false;
+      if(owned&&nonce&&owned.url==='about:blank#siyu-jst-login-'+nonce)inspectPages=pages.filter(item=>item.id!==owned.id);
+      else if(owned&&current?.freshLoginErrorFrame&&current?.freshLoginErrorLoader){
+        let cdp;
+        try{cdp=await this.connectPage(port,owned);ownError=await this.freshErrorPage(cdp,current);}
+        finally{cdp?.close();}
+        if(ownError)inspectPages=pages.filter(item=>item.id!==owned.id);
+      }
+      if(stoppedNow()||latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+        !current?.enabled||current.secret!==setting.secret||current.accountKey!==auth.accountKey||
+        originalIsLogin||otherLogin||(nonce&&(current.freshLoginNonce!==nonce||current.freshLoginIntentKind!==kind||current.freshLoginBrowser!==browserId||
+          current.freshLoginBrowserPid!==browserPid))||
+        !await sameBrowser(browserId)||!await this.expiredSessionWithoutCookie(port,auth,profileId,state.vendor.secret)||
+        !await this.otherChallengesClear(port,inspectPages,'')||!await this.frameScopeClear(port,inspectPages)||
+        pageSignature(pages)!==pageSignature(await this.pages(port))||!await this.isSliderWorkerIdle())return false;
+      return sameBrowser(browserId);
+    };
+    const bindingCurrent=()=>{
+      try{
+        const current=this.store.readCurrent(),login=this.credentialsStore.readCurrent().autoLogin?.[profileId];
+        return !stoppedNow()&&current.vendor?.profileId===profileId&&current.vendor.secret===state.vendor.secret&&
+          !!login?.enabled&&login.secret===setting.secret&&login.accountKey===auth.accountKey&&
+          login.freshLoginNonce===nonce&&login.freshLoginIntentKind===kind&&login.freshLoginBrowser===browserId&&login.freshLoginBrowserPid===browserPid;
+      }catch{return false;}
+    };
+    if(!await ready())return null;
+    if(!nonce){
+      nonce=randomUUID();
+      const expected=initial?{tabId:active.tabId,submitted:active.submitted,challengeAttempted:active.challengeAttempted,
+        loginReopened:active.loginReopened,freshLoginNonce:active.freshLoginNonce}:
+        {tabId:setting.tabId,unconfirmedRetryUsed:active.unconfirmedRetryUsed,
+          unconfirmedSessionVerified:active.unconfirmedSessionVerified,unconfirmedChallengeCleared:active.unconfirmedChallengeCleared,
+          lastLoginVerified:active.lastLoginVerified,submitted:active.submitted,
+          loginCredentialUpdatedAfterReject:active.loginCredentialUpdatedAfterReject,freshLoginNonce:active.freshLoginNonce};
+      await this.remember(profileId,setting.secret,{freshLoginNonce:nonce,freshLoginIntentKind:kind,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
+        freshLoginTarget:'',freshLoginCreateStarted:false,freshLoginNavigationStarted:false,freshLoginNavigationAck:false,
+        freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:''},auth.accountKey,{expected});
+      active=await this.settings(profileId);
+    }
+    const marker='about:blank#siyu-jst-login-'+nonce;
+    let targetId=active.freshLoginTarget||'';
+    if(!targetId){
+      if(active.freshLoginCreateStarted===false){
+        if(!await ready())return null;
+        await this.remember(profileId,setting.secret,{freshLoginCreateStarted:true},auth.accountKey,
+          {expected:{freshLoginNonce:nonce,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
+            freshLoginTarget:'',freshLoginCreateStarted:false}});
+        const abandonUnsent=async()=>{try{await this.credentialsStore.update(shared=>{
+          const current=shared.autoLogin?.[profileId];
+          if(current?.accountKey===auth.accountKey&&current.freshLoginNonce===nonce&&current.freshLoginBrowser===browserId&&
+            current.freshLoginBrowserPid===browserPid&&current.freshLoginTarget===''&&current.freshLoginCreateStarted===true)
+            current.freshLoginCreateStarted=false;
+        });}catch{}};
+        let browser,sent=false;
+        try{browser=await this.connectBrowser(port);
+          if(!await ready()||!bindingCurrent()){await abandonUnsent();return null;}
+          sent=true;
+          targetId=(await browser.send('Target.createTarget',
+          {url:marker,background:true},8000))?.targetId||'';}
+        catch{if(!sent)await abandonUnsent();return null;}finally{browser?.close();}
+      }else{
+        const matches=(await this.pages(port)).filter(page=>page.url===marker);
+        if(matches.length!==1)return null;
+        targetId=matches[0].id;
+      }
+      if(!targetId)return null;
+      await this.remember(profileId,setting.secret,{freshLoginTarget:targetId},auth.accountKey,
+        {expected:{freshLoginNonce:nonce,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,freshLoginTarget:'',
+          freshLoginCreateStarted:true}});
+      active=await this.settings(profileId);
+    }
+    let page;
+    for(let i=0;i<20;i++){
+      page=(await this.pages(port)).find(item=>item.id===targetId);
+      if(page)break;
+      if(stoppedNow())throw stopped();
+      await this.wait(250);
+    }
+    if(!page)return null;
+    let ownedError=false;
+    if(active.freshLoginErrorFrame&&active.freshLoginErrorLoader){
+      let cdp;try{cdp=await this.connectPage(port,page);ownedError=await this.freshErrorPage(cdp,active);}
+      finally{cdp?.close();}
+    }
+    if((page.url===marker||ownedError)&&!active.freshLoginNavigationStarted){
+      if(!await ready())return null;
+      await this.remember(profileId,setting.secret,{freshLoginNavigationStarted:true},auth.accountKey,
+        {expected:{freshLoginNonce:nonce,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,freshLoginTarget:targetId,
+          freshLoginNavigationStarted:false}});
+      const abandonUnsent=async(errorFrame='',errorLoader='')=>{try{await this.credentialsStore.update(shared=>{
+        const current=shared.autoLogin?.[profileId];
+        if(current?.accountKey===auth.accountKey&&current.freshLoginNonce===nonce&&current.freshLoginBrowser===browserId&&
+          current.freshLoginBrowserPid===browserPid&&current.freshLoginTarget===targetId&&
+          current.freshLoginNavigationStarted===true&&current.freshLoginNavigationAck===false){
+          current.freshLoginNavigationStarted=false;
+          if(errorFrame&&errorLoader){current.freshLoginErrorFrame=errorFrame;current.freshLoginErrorLoader=errorLoader;}
+        }
+      });}catch{}};
+      if(!await ready()){await abandonUnsent();return null;}
+      let cdp,sent=false;
+      try{
+        const current=(await this.pages(port)).find(item=>item.id===targetId);
+        if(!current){await abandonUnsent();return null;}
+        cdp=await this.connectPage(port,current);
+        const sourceOk=current.url===marker?await cdp.evaluate('location.href')===marker:
+          ownedError&&await this.freshErrorPage(cdp,active);
+        if(!sourceOk||!await ready()||!bindingCurrent()){
+          await abandonUnsent();return null;
+        }
+        sent=true;
+        const result=await cdp.send('Page.navigate',{url:ACCOUNT_LOGIN_URL},8000);
+        if(result?.errorText){
+          const current=(await this.pages(port)).find(item=>item.id===targetId);
+          if(current?.url===marker)await abandonUnsent();
+          else if(result.frameId&&result.loaderId){
+            for(let i=0;i<8;i++){
+              if(await this.freshErrorPage(cdp,{freshLoginErrorFrame:result.frameId,freshLoginErrorLoader:result.loaderId})){
+                await abandonUnsent(result.frameId,result.loaderId);break;
+              }
+              await this.wait(250);
+            }
+          }
+          return null;
+        }
+        if(typeof result?.frameId!=='string'||!result.frameId||typeof result?.loaderId!=='string'||!result.loaderId)return null;
+        await this.remember(profileId,setting.secret,{freshLoginNavigationAck:true,freshLoginFrame:result.frameId,
+          freshLoginLoader:result.loaderId,freshLoginErrorFrame:'',freshLoginErrorLoader:''},auth.accountKey,{expected:{freshLoginNonce:nonce,freshLoginBrowser:browserId,
+          freshLoginBrowserPid:browserPid,freshLoginTarget:targetId,freshLoginNavigationStarted:true,
+          freshLoginNavigationAck:false}});
+      }catch{if(!sent)await abandonUnsent();return null;}finally{cdp?.close();}
+    }
+    for(let i=0;i<20;i++){
+      page=(await this.pages(port)).find(item=>item.id===targetId);
+      active=await this.settings(profileId);
+      if(page&&isFreshLoginDestination(page)&&active?.freshLoginNavigationAck===true){
+        const latest=await this.store.read(),current=await this.settings(profileId);
+        if(stoppedNow()||latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+          !current?.enabled||current.secret!==setting.secret||current.accountKey!==auth.accountKey||
+          !await sameBrowser(browserId))return null;
+        let cdp;
+        try{
+          cdp=await this.connectPage(port,page);
+          if(!await this.freshPageMatchesNavigation(cdp,page,{freshOwnedGeneration:true,
+            freshOwnedFrame:active.freshLoginFrame,freshOwnedLoader:active.freshLoginLoader}))return null;
+        }finally{cdp?.close();}
+        await this.remember(profileId,setting.secret,{tabId:targetId,owned:true,submitted:false,...resetChallenge(),
+          freshLoginNonce:'',freshLoginIntentKind:'',freshLoginBrowser:'',freshLoginBrowserPid:0,freshLoginTarget:'',freshLoginCreateStarted:false,freshLoginNavigationStarted:false,
+          freshLoginNavigationAck:false,freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:'',
+          freshOwnedGeneration:true,lastLoginVerified:false,loginCredentialUpdatedAfterReject:false,
+          freshOwnedFrame:active.freshLoginFrame,freshOwnedLoader:active.freshLoginLoader,
+          freshOwnedBrowser:browserId,freshOwnedBrowserPid:browserPid,freshOwnedNonce:nonce},auth.accountKey,
+          {expected:{freshLoginNonce:nonce,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
+            freshLoginTarget:targetId,freshLoginNavigationStarted:true,freshLoginNavigationAck:true,
+            freshLoginFrame:active.freshLoginFrame,freshLoginLoader:active.freshLoginLoader}});
+        return this.settings(profileId);
+      }
+      if(stoppedNow())throw stopped();
+      await this.wait(250);
+    }
+    return null;
   }
 
   // A different tab may contain a verification already in progress. Do not
@@ -374,6 +1046,57 @@ export class LoginRecovery {
     return true;
   }
 
+  // The normal login probe observes top-level pages. The exceptional retry is
+  // stricter: unsupported vendor pages or relevant child frames are unknown.
+  async hiddenOpaqueBlankFrame(cdp,frame){
+    if(!opaqueBlankFrame(frame))return false;
+    let objectId='';
+    try{
+      await cdp.send('DOM.enable',{},3000);
+      const owner=await cdp.send('DOM.getFrameOwner',{frameId:frame.id},3000);
+      const node=await cdp.send('DOM.resolveNode',{backendNodeId:owner.backendNodeId},3000);
+      objectId=node?.object?.objectId;if(!objectId)return false;
+      const result=await cdp.send('Runtime.callFunctionOn',{objectId,returnByValue:true,
+        functionDeclaration:`function(){const r=this.getBoundingClientRect();
+          for(let node=this;node;node=node.parentElement){const s=getComputedStyle(node);
+            if(s.display==='none'||s.visibility==='hidden'||Number(s.opacity)===0)return false;}
+          return r.width>1&&r.height>1;}`},3000);
+      return !result?.exceptionDetails&&result?.result?.value===false;
+    }catch{return false;}finally{if(objectId)try{await cdp.send('Runtime.releaseObject',{objectId},3000);}catch{}}
+  }
+
+  async frameScopeClear(port,pages){
+    for(const page of pages){
+      let url;try{url=new URL(page.url);}catch{continue;}
+      if(verificationHost(url.hostname))return false;
+      if(!relatedVendorHost(url.hostname))continue;
+      if(!['https://account.scm121.com','https://gyl.scm121.com'].includes(url.origin))return false;
+      let cdp;
+      try{
+        cdp=await this.connectPage(port,page);
+        const result=await cdp.send('Page.getFrameTree',{},3000),root=result?.frameTree;
+        if(!root?.frame||!Array.isArray(root.childFrames||[]))return false;
+        const pending=[...(root.childFrames||[])];
+        while(pending.length){
+          const item=pending.pop();if(!item?.frame||!Array.isArray(item.childFrames||[]))return false;
+          if(opaqueBlankFrame(item.frame)){
+            if(!await this.hiddenOpaqueBlankFrame(cdp,item.frame))return false;
+            pending.push(...(item.childFrames||[]));continue;
+          }
+          // A blank/srcdoc/data frame with no origin cannot be attributed to
+          // another site, so its contents must not be assumed irrelevant.
+          if(!item.frame.securityOrigin&&/^(?:about:|data:|blob:|javascript:|$)/i.test(String(item.frame.url||'')))return false;
+          for(const value of [item.frame.url,item.frame.securityOrigin]){
+            if(!value)continue;
+            try{const host=new URL(value).hostname;if(relatedVendorHost(host)||verificationHost(host))return false;}catch{return false;}
+          }
+          pending.push(...(item.childFrames||[]));
+        }
+      }catch{return false;}finally{cdp?.close();}
+    }
+    return true;
+  }
+
   async windowChallengesClear(port){
     try{
       const first=await this.pages(port);
@@ -382,23 +1105,36 @@ export class LoginRecovery {
     }catch{return false;}
   }
 
-  async retryPageReady(port,page,cdp,auth,{expiredKey=''}={}){
+  async challengeScopeClear(port,pages){
+    try{
+      const supported=pages.some(page=>{try{return ['https://account.scm121.com','https://gyl.scm121.com']
+        .includes(new URL(page.url).origin);}catch{return false;}});
+      return (!supported||await this.otherChallengesClear(port,pages,''))&&await this.frameScopeClear(port,pages)&&
+        pageSignature(pages)===pageSignature(await this.pages(port));
+    }catch{return false;}
+  }
+
+  async retryPageReady(port,page,cdp,auth,{expiredKey='',strictFrames=false}={}){
     try{
       const first=await this.pages(port),current=first.find(item=>item.id===page.id);
       const origin=new URL(page.url).origin;
       if(!current||new URL(current.url).origin!==origin||
-        !['https://account.scm121.com','https://gyl.scm121.com'].includes(origin))return false;
+        !['https://account.scm121.com','https://gyl.scm121.com'].includes(origin)||
+        strictFrames&&first.some(item=>item.id!==page.id&&isOwnedLoginForm(item)))return false;
       const snapshot=await this.probeChallenge(cdp,{origin});
       const expired=snapshot.expired&&!!expiredKey&&snapshot.key===expiredKey;
       if(!snapshot.observed||(snapshot.visible&&!expired)||(await this.loginCookie(cdp,auth)).state!=='absent'||
         !await this.otherChallengesClear(port,first,page.id))return false;
+      const last=await this.pages(port);
+      if(pageSignature(first)!==pageSignature(last)||strictFrames&&!await this.frameScopeClear(port,last))return false;
       return pageSignature(first)===pageSignature(await this.pages(port));
     }catch{return false;}
   }
 
   // Keep the actual selected tab unchanged. Chromium may suspend animations in
   // a background login tab, so enable rendering only on this CDP connection.
-  async verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,requireAbsent=false}){
+  async verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,requireAbsent=false,
+    refreshBeforeAttempt=true,requireIdleWorker=false,strictFrameScope=false}){
     const stoppedNow=()=>signal.aborted||this.closed;
     let focusRequested=false;
     try{
@@ -424,7 +1160,8 @@ export class LoginRecovery {
         const pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
         let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
         if(!sameOrigin||(await this.loginCookie(cdp,auth)).state!=='absent'||
-          !await this.otherChallengesClear(port,pages,page.id)||pageSignature(pages)!==pageSignature(await this.pages(port)))
+          !await this.otherChallengesClear(port,pages,page.id)||(strictFrameScope&&!await this.frameScopeClear(port,pages))||
+          pageSignature(pages)!==pageSignature(await this.pages(port)))
           return {status:'unconfirmed',key:snapshot.key};
         const final=await this.probeChallenge(cdp,{origin});
         if(!final.observed||!final.visible||!final.key||final.key!==snapshot.key||final.renderReady===false||final.pageHidden===true)
@@ -435,6 +1172,7 @@ export class LoginRecovery {
           const expectedKey=key||snapshot.key,pages=await this.pages(port),same=pages.find(item=>item.id===page.id);
           let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
           if(!sameOrigin||!await this.otherChallengesClear(port,pages,page.id)||
+            (strictFrameScope&&!await this.frameScopeClear(port,pages))||
             pageSignature(pages)!==pageSignature(await this.pages(port)))throw new Error('验证状态待确认');
           const latest=await this.store.read(),active=await this.settings(profileId);
           if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
@@ -448,68 +1186,107 @@ export class LoginRecovery {
           if(last.vendor?.profileId!==profileId||last.vendor.secret!==state.vendor.secret||
             !lastSetting?.enabled||lastSetting.secret!==setting.secret||lastSetting.accountKey!==auth.accountKey||stoppedNow())throw stopped();
         }
+        if(requireIdleWorker&&!await this.isSliderWorkerIdle())throw new Error('验证组件仍在运行');
         await beforeDispatch?.();if(stoppedNow())throw stopped();
-        return this.runSliderAttempt({port,targetId:page.id,expectedKey:key||''});
+        if(requireAbsent){
+          // The barrier and worker check are asynchronous. Repeat the binding
+          // and cookie checks after both, immediately before dispatch.
+          const latest=await this.store.read(),active=await this.settings(profileId);
+          if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
+            !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+          if((await this.loginCookie(cdp,auth)).state!=='absent'||stoppedNow())throw new Error('验证状态待确认');
+          if(typeof this.store.readCurrent!=='function'||typeof this.credentialsStore.readCurrent!=='function')
+            throw new Error('验证绑定无法确认');
+          const finalState=this.store.readCurrent(),finalSetting=this.credentialsStore.readCurrent().autoLogin?.[profileId];
+          if(finalState.vendor?.profileId!==profileId||finalState.vendor.secret!==state.vendor.secret||
+            !finalSetting?.enabled||finalSetting.secret!==setting.secret||finalSetting.accountKey!==auth.accountKey||stoppedNow())throw stopped();
+        }
+        return this.runSliderAttempt({port,targetId:page.id,expectedKey:key||'',
+          ...(requireAbsent?{expectedAccountKey:auth.accountKey}:{}),
+          ...(strictFrameScope?{bindingGuard:{profileId,accountKey:auth.accountKey,
+            vendorFile:this.store.file,credentialsFile:this.credentialsStore.file,
+            vendorSecretHash:createHash('sha256').update(state.vendor.secret).digest('hex'),
+            credentialsSecretHash:createHash('sha256').update(setting.secret).digest('hex')}}:{})});
       };
       return await this.verifyChallenge({cdp,origin,runAttempt,
-        isStopped:stoppedNow,maxAttempts:1});
+        isStopped:stoppedNow,maxAttempts:1,refreshBeforeAttempt});
     }finally{
       if(focusRequested)try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:false},3000);}catch{}
     }
   }
 
-  async createPage(port,profileId,secret){
-    const info=await browserJson(port,'/json/version');
-    const browser=await CdpConnection.connect(info.webSocketDebuggerUrl,port);
-    let createdId='';let registered=false;
-    try{
-      const created=await browser.send('Target.createTarget',{url:'about:blank',background:true});
-      if(!created?.targetId)throw new Error('无法打开聚水潭登录页');
-      createdId=created.targetId;
-      // Save ownership before navigation so a restart can reuse the same tab.
-      await this.remember(profileId,secret,{tabId:created.targetId,owned:true,submitted:false,...resetChallenge()});
-      registered=true;
-      for(let attempt=0;attempt<20;attempt++){
-        const page=(await this.pages(port)).find(item=>item.id===created.targetId);
-        if(page){
-          const cdp=await this.connectPage(port,page);
-          try{
-            const navigation=await cdp.send('Page.navigate',{url:CHANNEL_URL},8000);
-            if(navigation?.errorText)throw new Error('聚水潭登录页打开失败');
-          }finally{cdp.close();}
-          return created.targetId;
-        }
-        await this.wait(250);
-      }
-      throw new Error('无法连接聚水潭登录页');
-    }finally{
-      if(createdId&&!registered)try{await browser.send('Target.closeTarget',{targetId:createdId},3000);}catch{}
-      browser.close();
-    }
-  }
-
   async closeOwned(port,profileId,secret,setting){
     if(!setting?.owned||!setting.tabId)return;
-    // The user may have navigated the once-owned tab elsewhere. Never close a
-    // page after it leaves the platform, even if a later session read succeeds.
+    // Old versions did not persist sufficient creation identity. Treat their
+    // remaining page as user-owned, and leave new owned login forms in place
+    // for reuse. The separately verified redirect is the only cleanup case.
     let page;
     try{page=(await this.pages(port)).find(item=>item.id===setting.tabId);}
     catch{return;}
-    if(!page||!isOwnedLoginForm(page)){
+    if(!page||setting.freshOwnedGeneration!==true)
       await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
-      return;
-    }
-    let closed=false,changed=false;
+  }
+
+  async reclaimConfirmedRedirect({port,profileId,setting,auth,candidate,encrypted,observationEpoch}){
+    const active=await this.settings(profileId),id=active?.tabId;
+    if(!id||!active.enabled||!active.owned||active.freshOwnedGeneration!==true||!active.lastLoginVerified||
+      hasPendingLoginVerification(active)||!active.freshOwnedFrame||!active.freshOwnedBrowser||
+      !Number.isSafeInteger(active.freshOwnedBrowserPid)||active.freshOwnedBrowserPid<=0||
+      !/^[0-9a-f-]{36}$/.test(active.freshOwnedNonce||'')||
+      active.secret!==setting.secret||active.accountKey!==auth.accountKey||this.closed||this.pending)return false;
+    if(loginObservationEpoch(profileId,auth.accountKey)!==observationEpoch||
+      isInMemoryLoginPending(profileId,auth.accountKey,encrypted,candidate.token))return false;
+    const sameProfile=async()=>{
+      const bit=await this.bitService();bit.resetCache?.();const ports=await bit.ports();
+      return Number(ports?.[profileId])===Number(port)&&!Object.entries(ports||{}).some(([key,value])=>
+        key.toLowerCase()!==profileId.toLowerCase()&&Number(value)===Number(port));
+    };
+    const pages=await this.pages(port),page=pages.find(item=>item.id===id);
+    if(!page||page.url!==CHANNEL_URL||!await sameProfile()||await this.browserInstanceId(port)!==active.freshOwnedBrowser||
+      await this.browserProcessId(port)!==active.freshOwnedBrowserPid||!await this.challengeScopeClear(port,pages))return false;
+    let cdp,browser;
     try{
-      const browser=await this.connectBrowser(port);
-      try{
-        const current=await browser.send('Target.getTargetInfo',{targetId:setting.tabId},3000);
-        if(current?.targetInfo?.targetId!==setting.tabId||!isOwnedLoginForm(current.targetInfo))changed=true;
-        else{const result=await browser.send('Target.closeTarget',{targetId:setting.tabId},3000);closed=result?.success!==false;}
-      }
-      finally{browser.close();}
-    }catch{}
-    if(closed||changed)await this.remember(profileId,secret,{tabId:'',owned:false,submitted:false,...resetChallenge()});
+      cdp=await this.connectPage(port,page);browser=await this.connectBrowser(port);
+      const tree=await cdp.send('Page.getFrameTree',{},3000),frame=tree?.frameTree?.frame;
+      const history=await cdp.send('Page.getNavigationHistory',{},3000),entries=history?.entries,index=history?.currentIndex;
+      if(frame?.id!==active.freshOwnedFrame||frame.url!==CHANNEL_URL||typeof frame.loaderId!=='string'||!frame.loaderId||
+        !Array.isArray(entries)||!Number.isInteger(index)||index<1||index!==entries.length-1||
+        entries[index]?.url!==CHANNEL_URL||![ACCOUNT_LOGIN_URL,'about:blank#siyu-jst-login-'+active.freshOwnedNonce]
+          .includes(entries[index-1]?.url))return false;
+      const clean=()=>cdp.evaluate('('+backgroundRedirectIsClean.toString()+')('+JSON.stringify(CHANNEL_URL)+')',3000);
+      if(await clean()!==true||!await this.isCandidateCookieCurrent(port,auth,candidate))return false;
+      const finalPages=await this.pages(port);
+      if(pageSignature(finalPages)!==pageSignature(pages)||!await this.challengeScopeClear(port,finalPages)||
+        await this.browserInstanceId(port)!==active.freshOwnedBrowser||
+        await this.browserProcessId(port)!==active.freshOwnedBrowserPid||!await sameProfile()||
+        !await this.isCandidateCookieCurrent(port,auth,candidate)||this.closed||this.pending)return false;
+      // These target/document checks are intentionally after the slower
+      // cross-window, cookie and Bit checks, immediately before closing.
+      const info=await browser.send('Target.getTargetInfo',{targetId:id},3000);
+      const lastTree=await cdp.send('Page.getFrameTree',{},3000),lastFrame=lastTree?.frameTree?.frame;
+      if(info?.targetInfo?.targetId!==id||info.targetInfo.url!==CHANNEL_URL||lastFrame?.id!==frame.id||
+        lastFrame.loaderId!==frame.loaderId||lastFrame.url!==CHANNEL_URL||await clean()!==true)return false;
+      const finalInfo=await browser.send('Target.getTargetInfo',{targetId:id},3000);
+      const finalTree=await cdp.send('Page.getFrameTree',{},3000),finalFrame=finalTree?.frameTree?.frame;
+      if(finalInfo?.targetInfo?.targetId!==id||finalInfo.targetInfo.url!==CHANNEL_URL||
+        finalFrame?.id!==frame.id||finalFrame.loaderId!==frame.loaderId||finalFrame.url!==CHANNEL_URL)return false;
+      const state=this.store.readCurrent(),login=this.credentialsStore.readCurrent().autoLogin?.[profileId];
+      if(state.vendor?.profileId!==profileId||state.vendor.secret!==encrypted||!login?.enabled||login.tabId!==id||
+        login.secret!==setting.secret||login.accountKey!==auth.accountKey||!login.lastLoginVerified||
+        login.freshOwnedBrowser!==active.freshOwnedBrowser||login.freshOwnedBrowserPid!==active.freshOwnedBrowserPid||
+        login.freshOwnedNonce!==active.freshOwnedNonce||
+        loginObservationEpoch(profileId,auth.accountKey)!==observationEpoch||
+        isInMemoryLoginPending(profileId,auth.accountKey,encrypted,candidate.token)||
+        hasPendingLoginVerification(login))return false;
+      const closed=await browser.send('Target.closeTarget',{targetId:id},3000);
+      if(closed?.success===false)return false;
+      await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge(),lastLoginVerified:true},
+        auth.accountKey,{allowDisabled:true,requireIdle:true,expected:{tabId:id,freshOwnedGeneration:true,
+          freshOwnedBrowser:active.freshOwnedBrowser,freshOwnedBrowserPid:active.freshOwnedBrowserPid,
+          freshOwnedNonce:active.freshOwnedNonce,
+          pendingLoginVerification:false,lastLoginVerified:true}});
+      return true;
+    }finally{cdp?.close();browser?.close();}
   }
 
   async run({state,auth,profileId,setting,signal}){
@@ -521,8 +1298,8 @@ export class LoginRecovery {
       throw Object.assign(new Error('自动登录账号信息不完整'),{code:'AUTH'});
     this.setStatus('正在恢复聚水潭登录');
     const bit=await this.bitService();
-    let port=(await bit.ports())[profileId],opened=false;
-    if(!port){port=await bit.open(profileId,CHANNEL_URL);opened=true;}
+    const port=await this.ensureProfilePort({bit,profileId,state,auth,setting,signal});
+    if(!port)throw Object.assign(new Error('比特窗口启动结果待确认，正在检查'),{code:'AUTH'});
     check();
     let tabId=setting.tabId||'',submitted=!!setting.submitted,challengeAttempted=!!setting.challengeAttempted,
       challengePassed=!!setting.challengePassed,challengeHidden=!!setting.challengeHidden,
@@ -533,11 +1310,12 @@ export class LoginRecovery {
       challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
         (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
       challengeReason=typeof setting.challengeReason==='string'?setting.challengeReason.slice(0,120):'',
-      legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,
+      legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,unconfirmedRetryUsed=!!setting.unconfirmedRetryUsed,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
       emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
-      notified=false,loops=0,pageWait=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
+      notified=false,loops=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
       challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0,
+      unconfirmedKey='',unconfirmedSince=0,
       maintenanceReady=!this.requireLegacyReservation,maintenanceReservationMade=false;
     const reportChallenge=(status,observedAt)=>{
       if(status==='unknown'){riskObserved=false;lastRiskObservation=0;}
@@ -558,11 +1336,33 @@ export class LoginRecovery {
       challengeAt=this.now();
       await this.remember(profileId,setting.secret,{challengeAttempts,challengeAt,challengeOutcome});
     }
-    const finish=candidate=>this.acceptCandidate({candidate,state,auth,profileId,setting,port});
+    const finish=async candidate=>{
+      const active=await this.settings(profileId);
+      if(active?.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
+      if(hasPendingLoginVerification(active))return this.acceptCandidate({candidate,state,auth,profileId,setting:active,port,
+        closeLoginPage:false,verificationVisible:true,preserveGeneration:true});
+      let clear=false;
+      try{clear=await this.challengeScopeClear(port,await this.pages(port));}catch{}
+      return this.acceptCandidate({candidate,state,auth,profileId,setting,port,...(!clear?
+        {closeLoginPage:false,verificationVisible:true,preserveGeneration:true}:{})});
+    };
     const challengeState=snapshot=>({visible:snapshot.visible,key:snapshot.key,attempted:challengeAttempted,
       passed:challengePassed,hidden:challengeHidden,lastKey:challengeKey,rounds:challengeRounds});
     const canAttempt=snapshot=>shouldAttemptLoginChallenge(challengeState(snapshot));
     const isNewChallenge=snapshot=>shouldAttemptLoginChallenge({...challengeState(snapshot),rounds:0});
+    const freshGeneration=async()=>{
+      if(!maintenanceReady||!((setting.lastLoginVerified===true||setting.unconfirmedRetryUsed&&
+        setting.unconfirmedSessionVerified&&setting.unconfirmedChallengeCleared)&&submitted||
+        setting.loginCredentialUpdatedAfterReject===true&&!submitted))return null;
+      const next=await this.freshLoginPage({port,profileId,state,auth,setting,bit,signal});
+      if(next)return next;
+      const pending=await this.settings(profileId);
+      if(pending?.freshLoginNonce||pending?.bitOpenNonce&&pending.bitOpenStarted){
+        this.setStatus('登录页创建结果待确认，正在检查');
+        throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
+      }
+      return null;
+    };
     try{for(;;){
       check();
       const currentState=await this.store.read();
@@ -613,8 +1413,19 @@ export class LoginRecovery {
       // replacement. Observe the account while the original is unavailable,
       // including after restart; never refresh or submit someone else's page.
       if(!page&&(tabId||submitted||loginReopened||challengeAttempted)){
+        // A missing or navigated page breaks the uninterrupted observation.
+        unconfirmedKey='';unconfirmedSince=0;
         if(challengeObserved){challengeObserved=false;lastChallengeObservation=0;reportChallenge('unknown');}
-        if(candidate)return finish(candidate);
+        if(candidate){
+          if(setting.freshLoginNonce||setting.bitOpenNonce||unconfirmedRetryUsed&&['pending','unconfirmed'].includes(challengeOutcome))
+            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+              verificationVisible:true,preserveGeneration:true});
+          return finish(candidate);
+        }
+        if(!readSlot&&!waitingReason){
+          const next=await freshGeneration();
+          if(next)return this.run({state,auth,profileId,setting:next,signal});
+        }
         if(++loops>=(challengePassed?60:12)&&!notified){
           notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
           await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
@@ -622,42 +1433,41 @@ export class LoginRecovery {
         continue;
       }
       if(!page){
-        page=pages.find(item=>{try{return new URL(item.url).origin==='https://account.scm121.com';}catch{return false;}});
-        if(!page&&candidate)return finish(candidate);
-        if(!page&&!submitted&&waitingReason?.security){
+        if(candidate){
+          if(setting.freshLoginNonce||setting.bitOpenNonce)
+            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+              verificationVisible:true,preserveGeneration:true});
+          return finish(candidate);
+        }
+        if(!submitted&&waitingReason?.security){
           if(++loops>=12&&!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
           try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
           continue;
         }
-        if(!page&&!submitted&&readSlot){
+        if(!submitted&&readSlot){
           try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
           continue;
         }
-        if(!page&&opened&&!submitted){
-          page=pages.find(item=>{try{return new URL(item.url).origin==='https://gyl.scm121.com';}catch{return false;}});
-          if(!page&&pageWait++<4){await this.wait(1000,undefined,{signal});continue;}
+        if(setting.freshLoginNonce&&setting.freshLoginIntentKind==='initial'){
+          const next=await this.freshLoginPage({port,profileId,state,auth,setting,bit,signal,initial:true});
+          if(next)return this.run({state,auth,profileId,setting:next,signal});
+          throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
         }
-        // A submitted login may navigate or open a verification tab. Observe
-        // it without submitting a second time or creating additional tabs.
-        if(submitted){
-          if(page)tabId=page.id;
-          else{
-            if(++loops>=(challengePassed?60:12)&&!notified){
-              notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
-              await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
-            try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
-            continue;
-          }
+        // An existing account page belongs to the user unless the exact tab
+        // was recorded by this recovery. Observe it; never fill or close it.
+        if(pages.some(item=>isOwnedLoginForm(item))){
+          this.setStatus('检测到已有登录页，等待登录结果');
+          try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
+          continue;
         }
-        if(page){
-          tabId=page.id;
-          await this.remember(profileId,setting.secret,{tabId,owned:false,submitted,challengeAttempted,challengePassed,
-            challengeHidden,challengeKey,challengeRounds,challengeAttempts,challengeAt,challengeOutcome,
-            challengeReloaded,challengeReloadedAt,loginReopened});
-        }else{
-          tabId=await this.createPage(port,profileId,setting.secret);
-          submitted=false;page=(await this.pages(port)).find(item=>item.id===tabId);
-        }
+        const next=await this.freshLoginPage({port,profileId,state,auth,setting,bit,signal,initial:true});
+        if(next)return this.run({state,auth,profileId,setting:next,signal});
+        const pendingPage=await this.settings(profileId);
+        if(pendingPage?.freshLoginNonce||pendingPage?.bitOpenNonce&&pendingPage.bitOpenStarted)
+          throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
+        this.setStatus('登录状态暂时无法确认');
+        try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
+        continue;
       }
       if(page){
         const cdp=await this.connectPage(port,page);
@@ -666,6 +1476,11 @@ export class LoginRecovery {
           let origin='';try{origin=new URL(page.url).origin;}catch{}
           const snapshot=await this.probeChallenge(cdp,{origin});
           const challenge=snapshot.observed&&snapshot.visible;
+          if(originalPageClearlyNotLogin(page,view)&&snapshot.observed&&!challenge&&!candidate&&!waitingReason&&!readSlot){
+            const next=await freshGeneration();
+            if(next)return this.run({state,auth,profileId,setting:next,signal});
+          }
+          const challengeObservedAt=challenge?new Date(this.now()).toISOString():null;
           if(snapshot.observed&&challenge&&(!challengeObserved||this.now()-lastChallengeObservation>=CHALLENGE_OBSERVATION_MS)){
             challengeObserved=true;lastChallengeObservation=this.now();reportChallenge('needs_verification');
           }else if(!challenge&&challengeObserved){
@@ -701,6 +1516,12 @@ export class LoginRecovery {
           if(!maintenanceReady&&maintenanceReservationMade&&advancedPrompt&&waitingReason?.security&&
             waitingReason.freshSession&&snapshot.key&&challengeKey&&snapshot.key!==challengeKey)maintenanceReady=true;
           const unresolvedPrompt=challengeAttempted&&!challengePassed&&!(freshAccount&&unchangedPrompt);
+          // This bounded compensation can overlap a late old CAPTCHA result.
+          // A same-account shop read is authoritative for login even when a
+          // prompt remains visible; preserve that page for further observation.
+          if(candidate&&unconfirmedRetryUsed&&['pending','unconfirmed'].includes(challengeOutcome))
+            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+              verificationVisible:true,challengeObservedAt,preserveGeneration:true});
           if(candidate&&!(challenge&&(isNewChallenge(snapshot)||unresolvedPrompt||advancedPrompt)))return finish(candidate);
           // An explicitly expired challenge, or a blocked challenge that has
           // returned to an idle form, cannot complete on its own. Reopen the
@@ -720,8 +1541,10 @@ export class LoginRecovery {
           const formStalled=idleSubmitted&&(!challengeAttempted||['blocked','not_attempted'].includes(challengeOutcome))&&
             this.now()-idleSubmittedSince>=IDLE_LOGIN_RETRY_MS;
           const failedChallenge=challengeAttempted&&!challengePassed&&challengeRounds<MAX_LOGIN_CHALLENGES&&
+            ['blocked','not_attempted'].includes(challengeOutcome)&&
             (snapshot.expired||idleFailedForm&&this.now()-emptyFormSince>=10000);
-          const reopenDue=maintenanceReady&&!loginReopened&&(failedChallenge||formStalled)&&!candidate&&!readSlot&&
+          const reopenDue=maintenanceReady&&!loginReopened&&!(setting.freshOwnedGeneration===true&&submissionVersion===1)&&
+            (failedChallenge||formStalled)&&!candidate&&!readSlot&&
             this.now()>=nextCookieCheckAt;
           if(reopenDue){
             nextCookieCheckAt=this.now()+5000;
@@ -764,6 +1587,9 @@ export class LoginRecovery {
             if(currentCookie.state==='absent'&&await this.otherChallengesClear(port,pages,page.id))
               throw Object.assign(new Error('聚水潭登录未完成，需要处理'),{code:'AUTH'});
           }
+          if(setting.freshOwnedGeneration===true&&submissionVersion===1&&idleSubmitted&&!readSlot&&
+            this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS)
+            throw Object.assign(new Error('登录结果待确认，正在检查'),{code:'AUTH'});
           const settledRejection=setting.owned===true&&submissionVersion===1&&submitted&&
             snapshot.observed&&!snapshot.visible&&view?.kind==='rejected'&&!!REJECTED_LOGIN_MESSAGES[view.reason]&&
             !view.submitting&&!candidate&&!waitingReason;
@@ -780,19 +1606,39 @@ export class LoginRecovery {
             this.setStatus('聚水潭登录失败，请检查账号密码');
             if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
           }
+          // A verified previous generation retains its retry evidence. Start a
+          // new generation only at a confirmed idle form after it expired.
+          if(maintenanceReady&&setting.owned===true&&
+            (setting.lastLoginVerified===true||unconfirmedRetryUsed&&setting.unconfirmedSessionVerified&&setting.unconfirmedChallengeCleared)&&
+            submitted&&snapshot.observed&&!challenge&&view?.kind==='form'&&!view.submitting&&!candidate&&!waitingReason&&!readSlot&&
+            await this.expiredSessionWithoutCookie(port,auth,profileId,state.vendor.secret)&&
+            await this.retryPageReady(port,page,cdp,auth,{strictFrames:true})&&await this.isSliderWorkerIdle()&&
+            (setting.freshOwnedGeneration!==true||await this.freshPageMatchesNavigation(cdp,page,setting))){
+            const ownership={freshOwnedGeneration:setting.freshOwnedGeneration===true,
+              freshOwnedFrame:setting.freshOwnedFrame||'',freshOwnedLoader:setting.freshOwnedLoader||'',
+              freshOwnedBrowser:setting.freshOwnedBrowser||'',freshOwnedBrowserPid:setting.freshOwnedBrowserPid||0,
+              freshOwnedNonce:setting.freshOwnedNonce||''};
+            await this.remember(profileId,setting.secret,{submitted:false,...resetChallenge(),...ownership,lastLoginVerified:false},auth.accountKey);
+            submitted=false;challengeAttempted=false;challengePassed=false;challengeHidden=false;challengeKey='';
+            challengeRounds=0;challengeAttempts=0;challengeAt=0;challengeOutcome='';challengeReason='';
+            challengeReloaded=false;challengeReloadedAt=0;loginReopened=false;unconfirmedRetryUsed=false;
+            setting.lastLoginVerified=false;setting.unconfirmedSessionVerified=false;setting.unconfirmedChallengeCleared=false;
+          }
           if(maintenanceReady&&view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
             let canSubmit=true;
-            if(loginReopened){
+            if(loginReopened||setting.freshOwnedGeneration===true){
               // Recheck other pages and the account immediately before the
               // single bounded retry. An unknown/new session is not absence.
-              if(!await this.retryPageReady(port,page,cdp,auth)){
+              if(!await this.retryPageReady(port,page,cdp,auth,{strictFrames:setting.freshOwnedGeneration===true})){
                 this.setStatus('验证结果待确认，正在检查登录');
                 canSubmit=false;
               }
             }
+            if(canSubmit&&setting.freshOwnedGeneration===true&&!await this.freshPageMatchesNavigation(cdp,page,setting))
+              throw Object.assign(new Error('登录页已变化，自动登录待确认'),{code:'AUTH'});
             if(canSubmit){
             // Mark before clicking. Restarting cannot submit the same form twice.
-            await this.remember(profileId,setting.secret,{submitted:true,loginSubmissionVersion:1});
+            await this.remember(profileId,setting.secret,{submitted:true,loginSubmissionVersion:1,loginCredentialUpdatedAfterReject:false});
             submitted=true;submissionVersion=1;
             check();
             const current=await this.store.read();
@@ -802,23 +1648,62 @@ export class LoginRecovery {
             if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
             // The page list is read again after reserving submission; if a
             // new page or verification appeared, consume the retry safely.
-            let ready=!loginReopened||await this.retryPageReady(port,page,cdp,auth);
-            if(ready&&loginReopened){
+            let ready=!(loginReopened||setting.freshOwnedGeneration===true)||await this.retryPageReady(port,page,cdp,auth,
+              {strictFrames:setting.freshOwnedGeneration===true});
+            if(ready&&(loginReopened||setting.freshOwnedGeneration===true)){
               const finalState=await this.store.read(),finalSetting=await this.settings(profileId);
               if(finalState.vendor?.profileId!==profileId||finalState.vendor.secret!==state.vendor.secret||
                 !finalSetting?.enabled||finalSetting.secret!==setting.secret||finalSetting.accountKey!==auth.accountKey)throw stopped();
-              ready=await this.retryPageReady(port,page,cdp,auth);
+              ready=await this.retryPageReady(port,page,cdp,auth,{strictFrames:setting.freshOwnedGeneration===true});
+            }
+            if(ready&&setting.freshOwnedGeneration===true)ready=await this.freshPageMatchesNavigation(cdp,page,setting);
+            if(!ready&&setting.freshOwnedGeneration===true){
+              // The page function was not called; the persisted submission
+              // reservation can safely be returned to the same generation.
+              await this.remember(profileId,setting.secret,{submitted:false},auth.accountKey,
+                {allowDisabled:true,expected:{tabId:page.id,submitted:true,loginSubmissionVersion:1,
+                  freshOwnedGeneration:true,freshOwnedFrame:setting.freshOwnedFrame,freshOwnedLoader:setting.freshOwnedLoader}});
+              submitted=false;this.setStatus('验证结果待确认，正在检查登录');continue;
             }
             const result=ready?await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')'):'verification_active';
-            if(result==='page_changed'){
-              submitted=false;await this.remember(profileId,setting.secret,{submitted:false});
+            if(result==='page_changed'||result==='verification_active'&&setting.freshOwnedGeneration===true){
+              submitted=false;await this.remember(profileId,setting.secret,{submitted:false},auth.accountKey,
+                {allowDisabled:true,expected:setting.freshOwnedGeneration===true?
+                  {tabId:page.id,submitted:true,loginSubmissionVersion:1,freshOwnedGeneration:true,
+                    freshOwnedFrame:setting.freshOwnedFrame,freshOwnedLoader:setting.freshOwnedLoader}:null});
             }else if(result!=='submitted'){
               this.setStatus('聚水潭登录页需要处理');
               if(!notified){notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);}
             }
             }
           }
-          let attemptedNow=false,retry=false,cookie=null;
+          let attemptedNow=false,retry=false,unconfirmedRetry=false,cookie=null;
+          const unconfirmedVisible=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&
+            ['pending','unconfirmed'].includes(challengeOutcome)&&!unconfirmedRetryUsed&&
+            challengeRounds<MAX_LOGIN_CHALLENGES&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&isOwnedLoginForm(page)&&
+            !!challengeKey&&!!snapshot.key&&
+            !snapshot.expired&&Number.isFinite(challengeAt)&&challengeAt>0;
+          if(unconfirmedVisible){
+            if(unconfirmedKey!==snapshot.key){unconfirmedKey=snapshot.key;unconfirmedSince=this.now();}
+          }else{unconfirmedKey='';unconfirmedSince=0;}
+          if(this.runSliderAttempt&&unconfirmedVisible&&this.now()-challengeAt>=UNCONFIRMED_CHALLENGE_WAIT_MS&&
+            this.now()-unconfirmedSince>=UNCONFIRMED_CHALLENGE_STABLE_MS&&!candidate&&!readSlot&&!waitingReason?.freshSession&&
+            this.now()>=nextCookieCheckAt){
+            nextCookieCheckAt=this.now()+5000;
+            const pagesNow=await this.pages(port),same=pagesNow.find(item=>item.id===page.id);
+            let sameOrigin=false;try{sameOrigin=new URL(same?.url).origin===origin;}catch{}
+            if(sameOrigin&&(await this.loginCookie(cdp,auth)).state==='absent'&&
+              await this.otherChallengesClear(port,pagesNow,page.id)&&
+              await this.frameScopeClear(port,pagesNow)&&
+              pageSignature(pagesNow)===pageSignature(await this.pages(port))&&await this.isSliderWorkerIdle()){
+              const current=await this.store.read(),active=await this.settings(profileId);
+              if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret||
+                !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
+              unconfirmedRetry=await this.reserveUnconfirmedRetry({profileId,secret:setting.secret,accountKey:auth.accountKey,
+                tabId:page.id,key:challengeKey,at:challengeAt});
+              if(unconfirmedRetry)unconfirmedRetryUsed=true;
+            }
+          }
           const retryDue=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&
             ['blocked','not_attempted'].includes(challengeOutcome)&&this.now()-challengeAt>=RETRY_DELAY_MS&&
             !candidate&&!readSlot&&this.now()>=nextCookieCheckAt;
@@ -840,7 +1725,8 @@ export class LoginRecovery {
             }
             if(cookie.state!=='absent')this.setStatus('验证结果待确认，正在检查登录');
           }
-          const newChallenge=maintenanceReady&&(canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES));
+          const newChallenge=maintenanceReady&&!(unconfirmedRetryUsed&&['pending','unconfirmed'].includes(challengeOutcome))&&
+            (canAttempt(snapshot)||(advancedPrompt&&challengeRounds<MAX_LOGIN_CHALLENGES));
           let legacyRetry=false;
           // Older builds did not retain why the last attempt was not executed.
           // Permit one additional attempt only for this same hidden challenge;
@@ -861,7 +1747,7 @@ export class LoginRecovery {
               maintenanceReservationMade=legacyRetry;
             }
           }
-          if(this.runSliderAttempt&&(newChallenge||retry||legacyRetry)){
+          if(this.runSliderAttempt&&(newChallenge||retry||legacyRetry||unconfirmedRetry)){
             attemptedNow=true;
             if(newChallenge){challengeRounds++;challengeAttempts=0;challengeReloaded=false;challengeReloadedAt=0;}
             challengeAttempted=true;challengePassed=false;challengeHidden=false;
@@ -873,13 +1759,16 @@ export class LoginRecovery {
               challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,legacyRenderRetryUsed,challengeReloaded,challengeReloadedAt});
             this.setStatus('正在验证聚水潭登录');
             const result=await this.verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,
-              requireAbsent:legacyRetry});
+              requireAbsent:legacyRetry||unconfirmedRetry,refreshBeforeAttempt:!unconfirmedRetry,
+              requireIdleWorker:unconfirmedRetry,strictFrameScope:unconfirmedRetry});
             check();
             challengeKey=result.key||challengeKey;challengeAt=this.now();
-            challengeOutcome=result.status;
+            // A late result from the old request can overlap this compensation.
+            // Only the subsequent same-account shop read confirms the session.
+            challengeOutcome=unconfirmedRetry?'unconfirmed':result.status;
             challengeReason=result.status==='not_attempted'&&typeof result.reason==='string'?result.reason.slice(0,120):'';
             await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason});
-            if(result.status==='passed'){
+            if(result.status==='passed'&&!unconfirmedRetry){
               maintenanceReady=true;
               challengePassed=true;loops=0;nextReadAt=0;waitingReason=null;readSlot=null;
               this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -887,9 +1776,11 @@ export class LoginRecovery {
               this.setStatus('验证已通过，正在确认登录');
             }
             if(result.status==='stopped')throw stopped();
-            if(result.status==='not_attempted')this.setStatus('自动验证未执行：'+(result.reason||'请检查验证组件'));
-            if(result.status==='blocked')this.setStatus('聚水潭登录验证未通过，正在确认');
-            if(result.status==='unconfirmed')this.setStatus('聚水潭登录验证未确认');
+            if(unconfirmedRetry)this.setStatus(result.status==='not_attempted'?'自动验证未执行：'+(result.reason||'请检查验证组件'):
+              '验证结果待确认，正在检查登录');
+            else if(result.status==='not_attempted')this.setStatus('自动验证未执行：'+(result.reason||'请检查验证组件'));
+            if(!unconfirmedRetry&&result.status==='blocked')this.setStatus('聚水潭登录验证未通过，正在确认');
+            if(!unconfirmedRetry&&result.status==='unconfirmed')this.setStatus('聚水潭登录验证未确认');
             if(result.status!=='passed'&&challengeAttempts>=MAX_LOGIN_ATTEMPTS&&result.status!=='blocked'){
               notified=true;await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
             }

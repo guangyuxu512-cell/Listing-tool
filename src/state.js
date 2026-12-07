@@ -19,17 +19,26 @@ export class StateStore {
       throw new Error('本地设置文件无法读取');
     }
     this.pending = Promise.resolve();
+    this.pendingUpdates = 0;
   }
   async read() { await this.pending; return structuredClone(this.data); }
+  // Used immediately before dispatch, in the same event-loop turn as spawn.
+  readCurrent() {
+    if(this.pendingUpdates)throw new Error('账号设置正在更新');
+    return structuredClone(this.data);
+  }
   update(fn) {
+    this.pendingUpdates++;
     const next = this.pending.then(() => {
-      const state = structuredClone(this.data);
-      const result = fn(state);
-      const temp = this.file + '.tmp';
-      fs.writeFileSync(temp, JSON.stringify(state, null, 2), {encoding:'utf8', mode:0o600});
-      fs.renameSync(temp, this.file);
-      this.data = state;
-      return result;
+      try {
+        const state = structuredClone(this.data);
+        const result = fn(state);
+        const temp = this.file + '.tmp';
+        fs.writeFileSync(temp, JSON.stringify(state, null, 2), {encoding:'utf8', mode:0o600});
+        fs.renameSync(temp, this.file);
+        this.data = state;
+        return result;
+      } finally { this.pendingUpdates--; }
     });
     this.pending = next.catch(() => {});
     return next;
