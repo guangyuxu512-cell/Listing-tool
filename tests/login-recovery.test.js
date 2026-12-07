@@ -854,21 +854,35 @@ test('未知验证结果不会重复拖动，也不会在弹窗仍存在时关�
   visible=false;assert.equal((await task).token,f.newToken);assert.equal(f.counts().opens,0);
 });
 
-test('旧版留下的未确认验证在等待并确认没有登录后，限次重新尝试',async()=>{
+test('旧版留下的未确认验证持续观察，不因等待超时再次拖动',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],
     {submitted:true,tabId:'tab',challengeAttempted:true,challengePassed:false,challengeKey:'same',challengeRounds:1}));
-  let clock=1000,attempts=0;
-  f.service.now=()=>clock;f.service.wait=async()=>{clock+=5000;await tick();};
+  let clock=1000,attempts=0,waits=0;
+  f.service.now=()=>clock;f.service.wait=async()=>{clock+=5000;if(++waits>=20)f.service.close();await tick();};
   f.service.loginCookie=async()=>({state:'absent'});
   f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same'});
   f.service.runSliderAttempt=async()=>{attempts++;return {attempted:true};};
   f.service.verifyChallenge=async({runAttempt,maxAttempts})=>{assert.equal(maxAttempts,1);await runAttempt();return {status:'passed',key:'same'};};
-  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+  f.service.readCandidate=async()=>null;
   const auth={accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'};
-  assert.equal((await f.service.recover(auth)).token,f.newToken);
-  assert.equal(attempts,1);assert.ok(clock>=46000);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
+  await assert.rejects(f.service.recover(auth),error=>error.code==='STOPPED');
+  assert.equal(attempts,0);assert.ok(clock>=46000);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
   assert.deepEqual((await f.store.read()).selected,{shopIds:['1','2'],freightByShop:{'1':'3'}});
+});
+
+test('验证结果未确认且回到空闲表单，不因超时刷新或重新提交',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',
+    challengeAttempted:true,challengePassed:false,challengeOutcome:'unconfirmed',challengeAt:1,challengeAttempts:1}));
+  let clock=1000,waits=0,reloads=0,submits=0;
+  f.service.now=()=>clock;f.service.readCandidate=async()=>null;f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:false,key:''});
+  f.service.connectPage=async()=>({evaluate:async expression=>{if(expression.includes('submitLoginForm'))submits++;return {kind:'form'};},
+    send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
+  f.service.wait=async()=>{clock+=10000;if(++waits>=20)f.service.close();await tick();};
+  await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
+  assert.equal(reloads,0);assert.equal(submits,0);assert.ok(clock>60000);
 });
 
 test('旧弹窗未消失，但新登录凭据经店铺接口确认后立即继续',async()=>{
@@ -948,14 +962,14 @@ test('无法确认的旧会话仍存在时，即使超时也不重复拖动',asy
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],
     {submitted:true,tabId:'tab',challengeAttempted:true,challengePassed:false,challengeKey:'same',challengeRounds:1}));
-  let clock=1000,checks=0,attempts=0;
-  f.service.now=()=>clock;f.service.wait=async()=>{clock+=10000;await tick();};
+  let clock=1000,checks=0,attempts=0,waits=0;
+  f.service.now=()=>clock;f.service.wait=async()=>{clock+=10000;waits++;await tick();};
   f.service.loginCookie=async()=>{checks++;return {state:'present'};};
   f.service.runSliderAttempt=async()=>{attempts++;};
   f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same'});
   f.service.readCandidate=async()=>null;
   const task=f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken,gwfp:'old'});
-  await until(()=>checks>=3);assert.equal(attempts,0);assert.notEqual(f.service.status,'登录已恢复');
+  await until(()=>waits>=6);assert.equal(checks,0);assert.equal(attempts,0);assert.notEqual(f.service.status,'登录已恢复');
   f.service.close();await assert.rejects(task,error=>error.code==='STOPPED');
 });
 

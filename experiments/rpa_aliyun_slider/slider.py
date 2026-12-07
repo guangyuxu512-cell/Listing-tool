@@ -1,5 +1,6 @@
 """One bounded attempt using the existing RPA image and motion components."""
 import base64
+import hashlib
 import math
 import os
 import random
@@ -60,13 +61,19 @@ def _bezier_approach(driver,start,viewport,cancelled,deadline):
         _pause(rng.randint(6,18)/1000,cancelled,deadline)
 
 
-def _original_drag_to_piece(driver,start,curve,target,initial_left,viewport,cancelled,deadline):
+def _original_drag_to_piece(driver,start,curve,target,initial_left,viewport,cancelled,deadline,release_clock=None):
     """Replay RPA's unchanged drag; observe and optionally capture just before release."""
-    state={'screenshot':False,'pieceMoved':None,'pointerMoved':None}
+    state={'screenshot':False,'pieceMoved':None,'pointerMoved':None,'releaseCompleted':False,
+           'pressAttempted':False,'pressConfirmed':False,'releaseAttempted':False,'releaseConfirmed':False,
+           'motionFailed':False,'last':start}
     class CaptureBeforeRelease:
         def call_method(self,method,_timeout=2,**params):
             if method=='Input.dispatchMouseEvent' and params.get('type')=='mouseReleased':
+                state['releaseAttempted']=True
                 state['pointerMoved']=round(params['x']-start[0],2)
+                complete=(state['pressConfirmed'] and not state['motionFailed'] and
+                          abs(params['x']-start[0]-curve[-1][0])<=.05 and
+                          abs(params['y']-start[1]-curve[-1][1])<=.05)
                 try:
                     observed=_value(driver,PIECE_POSITION)
                     if observed and isinstance(observed.get('left'),(int,float)):
@@ -90,12 +97,45 @@ def _original_drag_to_piece(driver,start,curve,target,initial_left,viewport,canc
                                 _pause(hold,cancelled,deadline)
                 except Exception:
                     pass
-            return driver.call_method(method,_timeout=_timeout,**params)
+                timestamp=None
+                if complete and release_clock:
+                    try: timestamp=release_clock()
+                    except Exception: pass
+                result=driver.call_method(method,_timeout=_timeout,**params)
+                state['releaseConfirmed']=isinstance(result,dict) and 'error' not in result
+                if complete and state['releaseConfirmed']:
+                    state['releaseCompleted']=True
+                    if isinstance(timestamp,(int,float)) and math.isfinite(timestamp) and timestamp>0:
+                        state['releaseTimestamp']=timestamp
+                return result
+            is_input=method=='Input.dispatchMouseEvent'
+            if is_input:
+                state['last']=(params.get('x',state['last'][0]),params.get('y',state['last'][1]))
+                if params.get('type')=='mousePressed':state['pressAttempted']=True
+            try: result=driver.call_method(method,_timeout=_timeout,**params)
+            except Exception:
+                if is_input:state['motionFailed']=True
+                raise
+            if is_input:
+                ok=isinstance(result,dict) and 'error' not in result
+                if not ok:state['motionFailed']=True
+                if params.get('type')=='mousePressed':state['pressConfirmed']=ok
+            return result
     _bezier_approach(driver,start,viewport,cancelled,deadline)
-    _original_rpa_drag(_Page(CaptureBeforeRelease()),start,curve,cancelled,deadline)
+    try:
+        _original_rpa_drag(_Page(CaptureBeforeRelease()),start,curve,cancelled,deadline)
+    finally:
+        if state['pressAttempted'] and not state['releaseConfirmed']:
+            try:
+                driver.call_method('Input.dispatchMouseEvent',_timeout=2,type='mouseReleased',
+                                   x=state['last'][0],y=state['last'][1],button='left',buttons=0,clickCount=1)
+            except Exception:
+                pass
     state['target']=round(target,2)
     state['reached']=state['pieceMoved'] is not None and abs(state['pieceMoved']-target)<=2
     state['mode']='原 RPA 轨迹直接回放'
+    for key in ('pressAttempted','pressConfirmed','releaseAttempted','releaseConfirmed','motionFailed','last'):
+        del state[key]
     return state
 
 
@@ -196,7 +236,24 @@ def _image(driver, frame_id, url):
     return _resource(driver,frame_id,url)
 
 
-def try_slider(driver, cancelled=lambda:False):
+def _challenge_fingerprint(origin,background,piece):
+    if not all(isinstance(value,str) and value for value in (origin,background,piece)):
+        return ''
+    return hashlib.sha256((origin+'\n'+background+'\n'+piece).encode('utf-8')).hexdigest()
+
+
+def _release_timestamp(driver,expected_key):
+    current=_value(driver,'''(() => {
+      const a=document.querySelector('#aliyunCaptcha-img'),b=document.querySelector('#aliyunCaptcha-puzzle');
+      return a&&b?{origin:location.origin,background:a.currentSrc,piece:b.currentSrc}:null;
+    })()''')
+    if not current or _challenge_fingerprint(current.get('origin'),current.get('background'),current.get('piece'))!=expected_key:
+        return None
+    metrics=_call(driver,'Performance.getMetrics').get('metrics',[])
+    return next((item.get('value') for item in metrics if item.get('name')=='Timestamp'),None)
+
+
+def try_slider(driver, cancelled=lambda:False, expected_key=''):
     """Attempt at most once; a submitted motion is not itself proof of success."""
     deadline=time.monotonic()+25
     stage='page'
@@ -207,6 +264,8 @@ def try_slider(driver, cancelled=lambda:False):
         before=_value(driver,GEOMETRY)
         if not before or before.get('origin') not in ('https://gyl.scm121.com','https://account.scm121.com','https://gyl.ttdahuo.com','https://pinpai-jteyamg1.scm121.com','https://innerorder.scm121.com'):
             return {'attempted':False,'reason':'未发现可用的验证窗口'}
+        if expected_key and _challenge_fingerprint(before['origin'],before['background'],before['piece'])!=expected_key:
+            return {'attempted':False,'reason':'验证窗口已变化'}
         dpr=before.get('dpr')
         if not isinstance(dpr,(int,float)) or not math.isfinite(dpr) or not .5<=dpr<=4:
             return {'attempted':False,'reason':'验证页面缩放无效'}
@@ -262,10 +321,19 @@ def try_slider(driver, cancelled=lambda:False):
                for dx,dy,_ in points):
             return {'attempted':False,'reason':'验证轨迹超出页面'}
         stage='drag'
+        timing_ready=False
+        try:
+            _call(driver,'Performance.enable',timeDomain='timeTicks')
+            timing_ready=True
+        except Exception:
+            pass
+        fingerprint=_challenge_fingerprint(before['origin'],before['background'],before['piece'])
+        def release_clock():
+            return _release_timestamp(driver,fingerprint) if timing_ready else None
         dispatched=True
         if original:
             movement=_original_drag_to_piece(driver,start,points,distance,before['geometry']['pieceLeftWithinBg'],
-                                             after['viewport'],cancelled,deadline)
+                                             after['viewport'],cancelled,deadline,release_clock)
         else:
             movement=_drag_to_piece(driver,start,points,distance,before['geometry']['pieceLeftWithinBg'],cancelled,deadline)
         return {'attempted':True,'reason':'已完成一次拖动，等待平台结果','movement':movement}

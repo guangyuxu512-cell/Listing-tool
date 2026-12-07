@@ -1,5 +1,5 @@
 import {autoVerificationFlow,refreshSlider,sliderVisible} from './verification-auto.js';
-import {trackCaptchaVerdict} from './captcha-verdict.js';
+import {trackCaptchaAttemptVerdict} from './captcha-verdict.js';
 
 export const DETAIL_PATH = '/api/goods/goods/queryGoodsDetail';
 const ORIGIN = 'https://gyl.scm121.com';
@@ -32,7 +32,7 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
     checkStopped(session);
     page = existingPage || await session.openVerificationPage();
     checkStopped(session);
-    const requests = new Map(), captcha=trackCaptchaVerdict(page.cdp);
+    const requests = new Map(), captcha=trackCaptchaAttemptVerdict(page.cdp);
     let settle,done=false,riskCount=0;
     const completed = new Promise(resolve => { settle = value=>{if(!done){done=true;resolve(value);}}; });
     unsubscribe = page.cdp.onEvent(({method, params = {}}) => {
@@ -88,7 +88,9 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
           return visible;
         },
         refresh:()=>refreshSlider(page.cdp,{isDone:()=>done,isStopped}),
-        runAttempt:()=>session.runSliderAttempt(page),verdict:captcha.verdict,risks:()=>riskCount,
+        runAttempt:()=>session.runSliderAttempt(page),verdict:captcha.verdict,
+        beforeAttempt:()=>page.cdp.send('Runtime.evaluate',{expression:'void 0',returnByValue:true},3000),beginAttempt:captcha.beginAttempt,
+        setReleaseBoundary:captcha.setReleaseBoundary,hasPending:captcha.hasPending,risks:()=>riskCount,
         reload:()=>page.cdp.send('Page.reload',{},8000),
         recheckOriginal:async()=>{
           if(done||isStopped()||typeof retryOriginal!=='function')return;

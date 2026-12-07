@@ -14,6 +14,6 @@ executable=Path(sys.argv[1]) if len(sys.argv)==2 else root/'runtime/jst-slider.e
 result=subprocess.run([str(executable),'--self-test'],check=True,capture_output=True,
                       text=True,encoding='utf8',timeout=120)
 value=json.loads(result.stdout)
-if not value.get('ok') or value.get('trajectoryCount')!=expected or not value.get('points'):
+if not value.get('ok') or value.get('trajectoryCount')!=expected or not value.get('points') or value.get('releaseTimestampProtocol')!=1:
     raise SystemExit('轨迹库与打包组件不一致')
 print(json.dumps({'ok':True,'trajectoryCount':expected}))
