@@ -130,3 +130,41 @@ test('只有商品详情明确要求验证时才复用正确账号的浏览器�
   assert.deepEqual(notice,{name:'窗口 A',reason:'unconfirmed'});
   transport.close();assert.equal(closed,1);
 });
+
+test('验证成功后存回页面新凭证并直发复核，随后关浏览器会话',async()=>{
+  let closed=0,directCalls=0,saved=null;const outcomes=[];
+  const storeWithSecret={read:async()=>({vendor:{profileId:'profile-a',profileName:'窗口 A',secret:'saved-secret'}})};
+  const session={account:{key:'account'},port:1234,fetch:async()=>success(),close:()=>closed++,
+    freshAuth:async()=>({token:'rotated-token',gwfp:'g2',accountKey:'account'})};
+  const create=createVendorFetcher({store:storeWithSecret,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({'profile-a':1234})}),
+    fetchDirect:async()=>{directCalls++;return directCalls===1?challenge():success();},
+    openSession:async()=>session,
+    saveLiveAuth:async args=>{saved=args;return args.auth;},
+    recordDetailOutcome:event=>outcomes.push(event)});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(saved.profileId,'profile-a');
+  assert.equal(saved.expectedSecret,'saved-secret');
+  assert.equal(saved.auth.token,'rotated-token');
+  assert.equal(directCalls,2);
+  assert.equal(closed,1);
+  assert.deepEqual(outcomes.map(item=>[item.channel,item.code]),
+    [['direct','10209998'],['browser','ok'],['direct_recheck','ok']]);
+});
+
+test('直发复核仍被风控时保留浏览器成功结果',async()=>{
+  let closed=0,directCalls=0;
+  const storeWithSecret={read:async()=>({vendor:{profileId:'profile-a',secret:'saved-secret'}})};
+  const session={account:{key:'account'},port:1234,fetch:async()=>success(),close:()=>closed++,
+    freshAuth:async()=>({token:'rotated-token',gwfp:'g2',accountKey:'account'})};
+  const create=createVendorFetcher({store:storeWithSecret,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({'profile-a':1234})}),
+    fetchDirect:async()=>{directCalls++;return challenge();},
+    openSession:async()=>session,
+    saveLiveAuth:async args=>args.auth});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(directCalls,2);
+  assert.equal(closed,1);
+});

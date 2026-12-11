@@ -15,15 +15,33 @@ const statusText = {finished:'已完成', stopped:'已暂停', error:'异常结�
 const saleText = {0:'立即上架', 1:'放入草稿箱', 2:'放入仓库'};
 const pending = new Set(['uncertain', 'watching', 'submitting', 'upserting']);
 
-export function verificationFailureText(profileName, reason='blocked') {
-  return ['聚水潭抖音上架 · 安全验证未完成',shortName(profileName)||'比特窗口',
-    reason==='unconfirmed'?'商品详情或验证状态尚未确认，已保留页面，任务已暂停。':
-      '刷新后仍需要安全验证，上架任务已暂停。'].join('\n');
+// Failure-scene evidence lines: the webhook card cannot carry the
+// screenshot, so it carries the scene id and the path on the shop machine.
+function sceneLines(detail){
+  if(!detail||typeof detail!=='object')return [];
+  const lines=[];
+  const status=shortName(detail.status||'');
+  if(status)lines.push('状态：'+status);
+  const code=String(detail.reasonCode||'').replace(/[^\w.-]/g,'').slice(0,40);
+  if(code)lines.push('原因码：'+code);
+  const sceneId=String(detail.sceneId||'').replace(/[^\w-]/g,'').slice(0,80);
+  if(sceneId)lines.push('现场编号：'+sceneId);
+  const scenePath=String(detail.scenePath||'').replace(/[\x00-\x1f<>]/g,'').slice(0,200);
+  if(scenePath)lines.push('现场路径：'+scenePath);
+  return lines;
 }
 
-export function loginFailureText(profileName){
+export function verificationFailureText(profileName, reason='blocked', detail=null) {
+  return ['聚水潭抖音上架 · 安全验证未完成',shortName(profileName)||'比特窗口',
+    reason==='unconfirmed'?'商品详情或验证状态尚未确认，已保留页面，任务已暂停。':
+      '刷新后仍需要安全验证，上架任务已暂停。',
+    ...sceneLines(detail)].join('\n');
+}
+
+export function loginFailureText(profileName, detail=null){
   return ['聚水潭抖音上架 · 登录待处理',shortName(profileName)||'比特窗口',
-    '登录或验证状态暂未确认，请在上架工具中查看。'].join('\n');
+    '登录或验证状态暂未确认，请在上架工具中查看。',
+    ...sceneLines(detail)].join('\n');
 }
 
 function countTasks(tasks) {

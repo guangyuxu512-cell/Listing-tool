@@ -77,9 +77,9 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
     onStatus(canAutomate?'checking':'waiting');
     timer = setTimeout(() => settle({error:'等待聚水潭安全验证超时，任务已暂停'}), session.verificationTimeoutMs ?? 180000);
     interval = setInterval(() => { if (session.isCancelled?.()) settle({}); }, 250);
+    const detailUrl = ORIGIN + '/channel/goodsDetailNew/' + encodeURIComponent(ids.spu) + '?' + new URLSearchParams({itemCoId:ids.co});
     if (!existingPage) {
-      const url = ORIGIN + '/channel/goodsDetailNew/' + encodeURIComponent(ids.spu) + '?' + new URLSearchParams({itemCoId:ids.co});
-      const navigation = await page.cdp.send('Page.navigate', {url}, 8000);
+      const navigation = await page.cdp.send('Page.navigate', {url:detailUrl}, 8000);
       if (navigation?.errorText) throw verificationRequired('聚水潭验证页加载失败，任务已暂停');
     }
     if(canAutomate){
@@ -108,16 +108,16 @@ export async function waitForVerifiedDetail(session, body, {existingPage = null,
         },
         onBlocked:async()=>{
           if(done||isStopped())return;
-          try{await session.onVerificationFailure?.('blocked');}catch{}
+          try{await session.onVerificationFailure?.('blocked',{page:{cdp:page.cdp,url:detailUrl},verdict:captcha.verdict()});}catch{}
           if(!done&&!isStopped())settle({error:'自动验证后仍被聚水潭拦截，任务已暂停'});
         },onUnconfirmed:async()=>{
           if(done||isStopped())return;
-          try{await session.onVerificationFailure?.('unconfirmed');}catch{}
+          try{await session.onVerificationFailure?.('unconfirmed',{page:{cdp:page.cdp,url:detailUrl},verdict:captcha.verdict()});}catch{}
           if(!done&&!isStopped())settle({error:'验证状态暂无法确认，已保留详情页，任务已暂停'});
         }
       }).catch(async()=>{
         if(done||isStopped())return;
-        try{await session.onVerificationFailure?.('unconfirmed');}catch{}
+        try{await session.onVerificationFailure?.('unconfirmed',{page:{cdp:page.cdp,url:detailUrl},verdict:captcha.verdict()});}catch{}
         if(!done&&!isStopped())settle({error:'自动验证过程异常，已保留详情页，任务已暂停'});
       });
     }

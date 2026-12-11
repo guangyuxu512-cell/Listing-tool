@@ -1,6 +1,5 @@
-import {randomUUID} from 'node:crypto';
 import {identity} from './live-fetch.js';
-import {refreshVendorSession} from './vendor-refresh.js';
+import {refreshVendorSession,persistLiveAuth} from './vendor-refresh.js';
 import {withSignal} from './vendor-pacer.js';
 import {listShops} from './shops.js';
 
@@ -67,19 +66,8 @@ export function createVendorAuth({store,boundProfile,bitService,openSession,reco
     const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
       readPorts:async()=>(await bitService()).ports(),openSession});
     if(synced.live){
-      // A browser token can exist before its login or verification succeeds.
-      // Never make a replacement available to other stores without a real,
-      // read-only authenticated request under that token.
-      if(synced.auth.token!==saved.token)await verifySession(synced.auth);
-      const encrypted=store.encrypt(JSON.stringify(synced.auth));
-      await store.update(next=>{
-        // A real account/profile change during this refresh must still win.
-        if(next.vendor.profileId!==state.vendor.profileId || next.vendor.secret!==state.vendor.secret)
-          throw new Error('账号设置已更新，请重试');
-        next.vendor.secret=encrypted;
-        if(synced.changed){next.vendor.revision=randomUUID();next.selected.freightByShop={};next.selected.shopSettings={};next.selected.shopIds=[];}
-        else if(!next.vendor.revision)next.vendor.revision=randomUUID();
-      });
+      await persistLiveAuth({store,profileId:state.vendor.profileId,
+        expectedSecret:state.vendor.secret,auth:synced.auth,verifySession});
     }
     return usable(synced.auth);
   }

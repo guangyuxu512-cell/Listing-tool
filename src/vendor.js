@@ -1,5 +1,18 @@
 import {identity, liveBrowserFetch} from "./live-fetch.js";
-import {CdpConnection, listTargets} from "./cdp.js";
+import {CdpConnection, listTargets, createTargetPage} from "./cdp.js";
+
+const CHANNEL_URL = "https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index";
+
+async function readSessionState(cdp) {
+  const cookies = await cdp.send("Network.getCookies", {urls:["https://gyl.scm121.com"]});
+  const tokens = [...new Set((cookies.cookies || []).filter((cookie) => cookie.name === "DISTRYBUTION_TOKEN")
+    .map((cookie) => cookie.value).filter(Boolean))];
+  if (!tokens.length) { const error = new Error("未找到聚水潭登录状态，请在该窗口登录"); error.code="AUTH"; throw error; }
+  if (tokens.length > 1) { const error = new Error("发现多个不同的聚水潭登录状态，请核对当前窗口"); error.code="AUTH"; throw error; }
+  const token = tokens[0];
+  const env = await cdp.evaluate("(() => ({origin:location.origin,gwfp:localStorage.getItem('gwfp')||'',version:window.__APP_VERSION__||''}))()");
+  return {token, env, account: identity(token)};
+}
 
 const ALLOWED_PATHS = new Set([
   "/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList",
@@ -33,29 +46,72 @@ async function callInPage(input) {
 }
 
 export class VendorSession {
-  constructor(cdp, token, env, account, port) {
+  constructor(cdp, token, env, account, port, createdTargetId = '') {
     this.cdp = cdp;
     this.token = token;
     this.env = env;
     this.account = account;
     this.port = port;
+    this.createdTargetId = createdTargetId;
   }
 
-  static async open(port) {
-    const pages = await listTargets(port);
-    if (!pages.length) throw new Error("请在该比特窗口打开聚水潭分销商品页");
-    const cdp = await CdpConnection.connect(pages[0].webSocketDebuggerUrl, port);
+  // Normal publishing runs on direct requests; the browser is opened only
+  // for verification fallback. Attach to an existing channel page when one
+  // is open, otherwise create a temporary page and close it with the
+  // session, so no resident page is required or left behind.
+  static async open(port, {listPages = listTargets, createPage = createTargetPage,
+    connect = CdpConnection.connect, sleep = ms => new Promise(resolve => setTimeout(resolve, ms))} = {}) {
+    const pages = await listPages(port);
+    if (pages.length) {
+      const cdp = await connect(pages[0].webSocketDebuggerUrl, port);
+      try {
+        const {token, env, account} = await readSessionState(cdp);
+        if (env?.origin !== "https://gyl.scm121.com" || !env.gwfp) throw new Error("聚水潭页面尚未准备好，请刷新分销商品页");
+        return new VendorSession(cdp, token, env, account, port);
+      } catch (error) { cdp.close(); throw error; }
+    }
+    const created = await createPage(port, CHANNEL_URL, {connect, sleep});
+    const cdp = created.cdp;
     try {
-      const cookies = await cdp.send("Network.getCookies", {urls:["https://gyl.scm121.com"]});
-      const tokens = [...new Set((cookies.cookies || []).filter((cookie) => cookie.name === "DISTRYBUTION_TOKEN")
-        .map((cookie) => cookie.value).filter(Boolean))];
-      if (!tokens.length) { const error = new Error("未找到聚水潭登录状态，请在该窗口登录"); error.code="AUTH"; throw error; }
-      if (tokens.length > 1) { const error = new Error("发现多个不同的聚水潭登录状态，请核对当前窗口"); error.code="AUTH"; throw error; }
-      const token = tokens[0];
-      const env = await cdp.evaluate("(() => ({origin:location.origin,gwfp:localStorage.getItem('gwfp')||'',version:window.__APP_VERSION__||''}))()");
-      if (env?.origin !== "https://gyl.scm121.com" || !env.gwfp) throw new Error("聚水潭页面尚未准备好，请刷新分销商品页");
-      return new VendorSession(cdp, token, env, identity(token), port);
-    } catch (error) { cdp.close(); throw error; }
+      // Let the first-party page initialize its own session (gwfp) before
+      // reading it, mirroring the detail-context wait in live-fetch.js.
+      let state = null;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        try {
+          state = await readSessionState(cdp);
+          if (state.env?.origin === "https://gyl.scm121.com" && state.env.gwfp) break;
+        } catch (error) {
+          if (error?.code !== 'AUTH') throw error;
+          state = null;
+          // A redirect to the login origin means no token will appear.
+          let origin = '';
+          try { origin = await cdp.evaluate("location.origin"); } catch {}
+          if (origin === "https://account.scm121.com") throw error;
+        }
+        await sleep(500);
+      }
+      if (!state) { const error = new Error("未找到聚水潭登录状态，请在该窗口登录"); error.code="AUTH"; throw error; }
+      if (state.env?.origin !== "https://gyl.scm121.com" || !state.env.gwfp)
+        throw new Error("聚水潭页面尚未准备好，请刷新分销商品页");
+      return new VendorSession(cdp, state.token, state.env, state.account, port, created.targetId);
+    } catch (error) {
+      try { await cdp.send('Target.closeTarget', {targetId: created.targetId}, 3000); } catch {}
+      cdp.close();
+      throw error;
+    }
+  }
+
+  // Re-read the page's current token/gwfp (they may rotate when a slider is
+  // solved) so the caller can persist them back to the direct credentials.
+  async freshAuth() {
+    const {token, env, account} = await readSessionState(this.cdp);
+    if (env?.origin !== "https://gyl.scm121.com" || !env.gwfp) throw new Error("聚水潭页面尚未准备好，请刷新分销商品页");
+    if (account.key !== this.account.key) {
+      const error = new Error("聚水潭账号已切换，请重新读取登录"); error.code = "AUTH"; throw error;
+    }
+    this.token = token; this.env = env; this.account = account;
+    return {token, gwfp: env.gwfp, version: env.version || '',
+      accountKey: account.key, companyKey: account.companyKey};
   }
 
   async request(path, body, method = "POST") {
@@ -127,7 +183,15 @@ export class VendorSession {
   close() {
     this.token = ""; this.env = null;
     const saved=this.productDetailContext;this.productDetailContext=null;
-    if(!saved){this.cdp.close();return;}
-    Promise.resolve().then(()=>saved.page.close()).catch(()=>{}).finally(()=>{saved.page.cdp.close();this.cdp.close();});
+    const createdTargetId=this.createdTargetId;this.createdTargetId='';
+    const finish=async()=>{
+      if(saved){try{await saved.page.close();}catch{} saved.page.cdp.close();}
+      // A page this session created exists only for the fallback; close it
+      // so the window is left without a resident channel page.
+      if(createdTargetId){try{await this.cdp.send('Target.closeTarget',{targetId:createdTargetId},3000);}catch{}}
+      this.cdp.close();
+    };
+    if(!saved&&!createdTargetId){this.cdp.close();return;}
+    void finish();
   }
 }

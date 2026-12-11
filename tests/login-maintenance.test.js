@@ -42,6 +42,7 @@ test('单窗口登录维护不创建工作区或启动排队任务，也不操�
   assert.equal(afterRoot.autoLogin[a].pendingLoginVerification,true);
   assert.match(afterRoot.autoLogin[a].pendingLoginGeneration,/^[0-9a-f-]{36}$/);
   delete afterRoot.autoLogin[a].pendingLoginVerification;
+  delete afterRoot.autoLogin[a].pendingLoginVerificationAt;
   delete afterRoot.autoLogin[a].pendingLoginGeneration;
   assert.deepEqual(afterRoot,beforeRoot);
 });

@@ -5,6 +5,7 @@ import {authHeaders} from './shops.js';
 import {retryableRead,withSignal,withCancellation} from './vendor-pacer.js';
 import {reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
 import {identity} from './live-fetch.js';
+import {persistLiveAuth} from './vendor-refresh.js';
 
 async function loginExpired(response,{signal,timeoutMs=90000}={}){
   if(response.status===401)return true;
@@ -32,11 +33,19 @@ async function needsDetailBrowser(url,options,response) {
   } catch {return false;}
 }
 
+async function detailResultCode(response){
+  try{
+    const result=await response.clone().json();
+    return result?.success===true?'ok':String(result?.code||'unknown');
+  }catch{return 'unknown';}
+}
+
 // Normal requests use the saved account. Specific detail failures fall back to
 // the same account's browser, which can read the current product context.
 export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
   openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin,onSessionStatus,
-  mayAutoVerify=async()=>true,waitForWrite=async()=>{},responseCheckTimeoutMs=2000}){
+  mayAutoVerify=async()=>true,waitForWrite=async()=>{},responseCheckTimeoutMs=2000,
+  failureScenes=null,recordDetailOutcome=()=>{},saveLiveAuth=persistLiveAuth}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
     const canVerify=typeof onVerification==='function';
     let vendor;
@@ -76,9 +85,23 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       session.isCancelled=()=>closed||!!isCancelled?.();
       session.verification=verification;
       if(typeof runSliderAttempt==='function')session.runSliderAttempt=page=>runSliderAttempt({port:session.port,targetId:page.targetId});
-      session.onVerificationFailure=reason=>notifyVerificationFailure?.(vendor.profileName,reason);
+      session.onVerificationFailure=async(reason,info={})=>{
+        let scene=null;
+        try{
+          scene=await failureScenes?.capture({profileId:vendor.profileId,
+            event:reason==='unconfirmed'?'verification_unconfirmed':'verification_blocked',
+            gate:'detail_verification',reasonCode:'10209998',page:info.page||null,verdict:info.verdict||null});
+        }catch{}
+        if(scene)session.sceneCaptured=true;
+        return notifyVerificationFailure?.(vendor.profileName,reason,
+          scene?{sceneId:scene.sceneId,scenePath:scene.dir,reasonCode:'10209998'}:null);
+      };
       return session;
     }
+    const closeSession=()=>{
+      const current=session;session=null;opening=null;
+      try{current?.close();}catch{}
+    };
     const request=async (url,options={})=>{
       let binding,use,selected;
       for(;;){
@@ -192,6 +215,9 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
           }
         }
       }finally{clearTimeout(observationTimer);if(releaseHere)releaseObservation?.();}
+      const isDetail=(()=>{try{return new URL(typeof url==='string'?url:url.url).pathname===DETAIL_PATH;}catch{return false;}})();
+      if(isDetail)recordDetailOutcome({event:'detail_outcome',profileId:binding?.profileId||vendor.profileId||'',
+        channel:'direct',code:await detailResultCode(response)});
       if(!canVerify||options.signal?.aborted||closed||isCancelled?.()||!await needsDetailBrowser(url,options,response))return response;
       if(!await verificationAllowed()){
         onVerification?.('waiting');
@@ -200,12 +226,44 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       opening??=openForVerification();
       const browser=await opening;
       if(!browser||options.signal?.aborted||closed||isCancelled?.())return response;
-      return browser.fetch(url,options);
+      let verified;
+      try{verified=await browser.fetch(url,options);}
+      catch(error){
+        if(!browser.sceneCaptured){
+          try{await failureScenes?.capture({profileId:vendor.profileId,event:'detail_verification_failed',
+            gate:'detail_verification',reasonCode:String(error?.code||''),status:String(error?.message||'').slice(0,120)});}catch{}
+        }
+        closeSession();
+        throw error;
+      }
+      recordDetailOutcome({event:'detail_outcome',profileId:vendor.profileId||'',channel:'browser',
+        code:await detailResultCode(verified)});
+      // The browser was opened only for this verification. Persist the
+      // page's current token/gwfp back to the direct credentials, confirm
+      // the same read succeeds directly, then close the browser session so
+      // no resident page is left behind. Any failure keeps the verified
+      // browser response rather than losing the result.
+      try{
+        const live=await browser.freshAuth();
+        if(live.accountKey===auth.accountKey&&binding?.secret){
+          await saveLiveAuth({store,profileId:binding.profileId,expectedSecret:binding.secret,auth:live});
+          const recheck=await fetchDirect(url,{...options,headers:{...options.headers,...authHeaders(live)}});
+          const recheckCode=await detailResultCode(recheck);
+          recordDetailOutcome({event:'detail_outcome',profileId:vendor.profileId||'',
+            channel:'direct_recheck',code:recheckCode});
+          if(!['10209998','1020200','1006','401'].includes(recheckCode)){
+            closeSession();
+            return recheck;
+          }
+        }
+      }catch{}
+      closeSession();
+      return verified;
     };
     const paced=vendorPacer.wrap(request,{retryReads:canVerify,
       isCancelled:()=>!!isCancelled?.(),onCooldown:()=>onVerification?.('cooldown')});
     const fetcher=async(url,options={})=>{await waitForPermission(url,options);return paced(url,options);};
     fetcher.deferNetworkTimeout=paced.deferNetworkTimeout===true;
-    return {fetcher,close:()=>{closed=true;session?.close();}};
+    return {fetcher,close:()=>{closed=true;closeSession();}};
   };
 }

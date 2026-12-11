@@ -1609,8 +1609,8 @@ test('已认证但旧验证页面不可观察、失踪或重新出现时保留�
   for(const mode of ['unobservable','visible','missing','navigated']){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
     await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'tab',owned:false,
-      challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:1,
-      challengeOutcome:'unconfirmed',challengeKey:'old',unconfirmedRetryUsed:true,unconfirmedRetryAt:2}));
+      challengeAttempted:true,challengePassed:false,challengeRounds:1,challengeAttempts:3,challengeAt:Date.now(),
+      challengeOutcome:'unconfirmed',challengeKey:'old',unconfirmedRetryUsed:true,unconfirmedRetryAt:Date.now()}));
     f.service.probeChallenge=async()=>({observed:mode!=='unobservable',visible:mode==='visible',key:'changed'});
     if(mode==='missing')f.service.pages=async()=>[];
     if(mode==='navigated')f.service.pages=async()=>[{id:'tab',url:'https://elsewhere.example/'}];
@@ -1648,8 +1648,8 @@ test('旧登录页已关闭时，以稳定页面集合和同账号真实店铺�
   for(const reappears of [false,true]){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
     await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,tabId:'old-tab',
-      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:1,
-      unconfirmedRetryUsed:true,unconfirmedRetryAt:2,unconfirmedSessionVerified:true,unconfirmedChallengeCleared:false}));
+      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:Date.now(),
+      unconfirmedRetryUsed:true,unconfirmedRetryAt:Date.now(),unconfirmedSessionVerified:true,unconfirmedChallengeCleared:false}));
     let waits=0;f.service.wait=async()=>{waits++;await tick();};
     f.service.pages=async()=>[{id:'goods',url:'https://gyl.scm121.com/channel/goods'},
       ...(reappears&&waits>=2?[{id:'old-tab',url:'https://account.scm121.com/user/login'}]:[])];
@@ -1667,8 +1667,8 @@ test('旧登录页已关闭时，以稳定页面集合和同账号真实店铺�
 test('停用自动登录后手动登录成功，仍可只读确认并解除验证闸门',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{enabled:false,submitted:true,tabId:'tab',
-    challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:1,
-    unconfirmedRetryUsed:true,unconfirmedRetryAt:2,unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false}));
+    challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:Date.now(),
+    unconfirmedRetryUsed:true,unconfirmedRetryAt:Date.now(),unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false}));
   let reads=0,attempts=0;f.service.wait=async()=>tick();
   f.service.windowChallengesClear=async()=>true;f.service.frameScopeClear=async()=>true;
   f.service.readCandidate=async()=>{reads++;return {accountKey:identity(f.oldToken).key,token:f.newToken};};
@@ -1683,8 +1683,8 @@ test('没有聚水潭标签页时，用浏览器会话和同账号店铺只读�
   for(const mode of ['valid','other-account','multiple-cookies','shop-fails','host-only-parent','bad-path','expired-cookie','partitioned','missing-jwt-exp']){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
     await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{enabled:false,submitted:true,tabId:'old-tab',
-      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:1,
-      unconfirmedRetryUsed:true,unconfirmedRetryAt:2,unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false}));
+      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:Date.now(),
+      unconfirmedRetryUsed:true,unconfirmedRetryAt:Date.now(),unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false}));
     const other=jwt('other',Math.floor(Date.now()/1000)+3600);
     const cookie=value=>({name:'DISTRYBUTION_TOKEN',value,domain:mode==='host-only-parent'?'scm121.com':'gyl.scm121.com',
       path:mode==='bad-path'?'/api/company/shop/query':'/',expires:mode==='expired-cookie'?1:-1,
@@ -1710,8 +1710,8 @@ test('解除验证闸门前新页面出现或比特端口被其他窗口复用�
   for(const mode of ['new-page','port-reused','browser-replaced']){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
     await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{enabled:true,submitted:true,tabId:'old-tab',
-      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:1,
-      unconfirmedRetryUsed:true,unconfirmedRetryAt:2,unconfirmedSessionVerified:true,unconfirmedChallengeCleared:false}));
+      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:Date.now(),
+      unconfirmedRetryUsed:true,unconfirmedRetryAt:Date.now(),unconfirmedSessionVerified:true,unconfirmedChallengeCleared:false}));
     const state=await f.store.read(),setting=await f.service.settings(profile);let changed=false,portReads=0,browserReads=0;
     f.service.pages=async()=>[{id:'goods',url:'https://gyl.scm121.com/channel/goods'},
       ...(mode==='new-page'&&changed?[{id:'new',url:'https://account.scm121.com/user/login'}]:[])];
@@ -1733,8 +1733,8 @@ test('店铺认证后 Cookie 换号、换 Token 或消失，不清除验证闸�
   for(const when of [2,3])for(const change of ['other-account','new-token','missing']){
     const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
     await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{enabled:false,submitted:true,tabId:'old-tab',
-      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:1,
-      unconfirmedRetryUsed:true,unconfirmedRetryAt:2,unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false}));
+      challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:Date.now(),
+      unconfirmedRetryUsed:true,unconfirmedRetryAt:Date.now(),unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false}));
     const expiry=Math.floor(Date.now()/1000)+7200,newSame=jwt('user',expiry),other=jwt('other',expiry);
     const cookie=value=>({name:'DISTRYBUTION_TOKEN',value,domain:'gyl.scm121.com',path:'/',expires:-1});
     let cookieReads=0;f.service.pages=async()=>[];f.service.wait=async()=>tick();
