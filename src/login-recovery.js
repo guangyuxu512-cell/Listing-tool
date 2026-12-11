@@ -1889,7 +1889,23 @@ export class LoginRecovery {
             }
             }
           }
-          let attemptedNow=false,retry=false,unconfirmedRetry=false,cookie=null;
+          let attemptedNow=false,retry=false,unconfirmedRetry=false,cookie=null,expiredReclassified=false;
+          // An explicitly expired slider ("验证超时，请关闭后重试") can never
+          // complete, and the unconfirmed compensation below refuses expired
+          // images, so unconfirmed+expired parked forever (SY0002 d3471004:
+          // drag verdict missing, image timed out, no path fired). The
+          // platform itself declares the attempt dead; reclassify it as
+          // blocked so the existing cookie-absent-gated retry refreshes the
+          // image and drags the fresh one. Compensation already spent
+          // (unconfirmedRetryUsed) keeps its stricter rules.
+          if(maintenanceReady&&challenge&&snapshot.expired&&challengeAttempted&&!challengePassed&&
+            ['pending','unconfirmed'].includes(challengeOutcome)&&!unconfirmedRetryUsed&&
+            challengeRounds<MAX_LOGIN_CHALLENGES){
+            challengeOutcome='blocked';expiredReclassified=true;
+            this.logEvent({event:'challenge_expired_reclassified',profileId,gate:'challenge',
+              code:'blocked',status:'expired_unconfirmed'});
+            await this.remember(profileId,setting.secret,{challengeOutcome});
+          }
           const unconfirmedVisible=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&
             ['pending','unconfirmed'].includes(challengeOutcome)&&!unconfirmedRetryUsed&&
             challengeRounds<MAX_LOGIN_CHALLENGES&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&isOwnedLoginForm(page)&&
@@ -1971,9 +1987,14 @@ export class LoginRecovery {
             await this.remember(profileId,setting.secret,{challengeAttempted,challengePassed,challengeHidden,challengeKey,
               challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,legacyRenderRetryUsed,challengeReloaded,challengeReloadedAt});
             this.setStatus('正在验证聚水潭登录');
+            // A retry that exists only because an expired unconfirmed image
+            // was reclassified keeps the compensation-grade gates (cookie
+            // absent, other challenges clear, strict frame scope, idle
+            // worker) while still refreshing the dead image first.
+            const strictRetry=retry&&expiredReclassified;
             const result=await this.verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,
-              requireAbsent:legacyRetry||unconfirmedRetry,refreshBeforeAttempt:!unconfirmedRetry,
-              requireIdleWorker:unconfirmedRetry,strictFrameScope:unconfirmedRetry});
+              requireAbsent:legacyRetry||unconfirmedRetry||strictRetry,refreshBeforeAttempt:!unconfirmedRetry,
+              requireIdleWorker:unconfirmedRetry||strictRetry,strictFrameScope:unconfirmedRetry||strictRetry});
             check();
             challengeKey=result.key||challengeKey;challengeAt=this.now();
             // A late result from the old request can overlap this compensation.

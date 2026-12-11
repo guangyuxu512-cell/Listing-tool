@@ -1371,6 +1371,27 @@ test('租约重置后的停滞态（attempted 未清、outcome 已空）租约�
   assert.equal(saved.challengeRounds,1);assert.equal(saved.challengeAttempts,1);
 });
 
+test('unconfirmed 后滑块图过期（验证超时）时重分类为 blocked 并刷新重拖恢复',async()=>{
+  // SY0002 d3471004 实测：拖动裁决缺失记 unconfirmed，图随后超时；
+  // 补偿路径拒绝过期图、retry 只认 blocked/not_attempted，两条路都不触发。
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{tabId:'tab',submitted:true,owned:true,
+    freshOwnedGeneration:true,challengeAttempted:true,challengePassed:false,challengeHidden:false,
+    challengeOutcome:'unconfirmed',challengeAttempts:2,challengeRounds:1,challengeKey:'stale-image',challengeAt:1,
+    pendingLoginVerification:true}));
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:attempts===0?'stale-image':'fresh-image',renderReady:true,expired:attempts===0});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'fresh-image'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:
+    {waitReason:'聚水潭要求安全验证，等待确认',security:true};
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,1);
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.notEqual(saved.unconfirmedRetryUsed,true);
+});
+
 test('同一道已通过的滑块不反复拖动，出现新一道后继续，确认店铺可读才恢复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
@@ -1838,8 +1859,17 @@ test('旧验证补偿遇到其他窗口活动、会话不明或目标变化时�
       renderReady:true,expired:mode==='expired'});
     f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Page.reload')reloads++;},close(){}});
     f.service.runSliderAttempt=async()=>{attempts++;};
-    await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED',mode);
-    assert.equal(attempts,0,mode);assert.equal(reloads,0,mode);
+    // 过期图不再走补偿，而是重分类为 blocked 后经同等严格门控刷新重拖；
+    // 其余模式补偿与重分类都不应触发拖动。
+    if(mode==='expired'){
+      f.service.verifyChallenge=async({runAttempt})=>{await runAttempt({key:'current'});return {status:'passed',key:'current'};};
+      f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:null;
+      assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken})).token,f.newToken,mode);
+      assert.equal(attempts,1,mode);
+    }else{
+      await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED',mode);
+      assert.equal(attempts,0,mode);assert.equal(reloads,0,mode);
+    }
     assert.notEqual((await f.credentialsStore.read()).autoLogin[profile].unconfirmedRetryUsed,true,mode);
   }
 });
