@@ -1350,6 +1350,27 @@ test('用户刚点登录且店铺接口返回风控时，立即识别当前滑�
   assert.equal(attempts,1);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
 });
 
+test('租约重置后的停滞态（attempted 未清、outcome 已空）租约到期后重新拖动恢复',async()=>{
+  // SY0002 d3471004 实测形状：第一次重置清了 outcome/attempts/rounds 但
+  // 没清 challengeAttempted，派生逻辑又把空 outcome 读成 unconfirmed、
+  // attempts 读成 2，滑块在登录页无人拖。
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{tabId:'tab',submitted:true,owned:true,
+    freshOwnedGeneration:true,challengeAttempted:true,challengePassed:false,challengeHidden:false,
+    challengeOutcome:'',challengeAttempts:0,challengeRounds:0,challengeKey:'',challengeAt:1,
+    pendingLoginVerification:true}));
+  let attempts=0;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'parked-image',renderReady:true});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'parked-image'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:
+    {waitReason:'聚水潭要求安全验证，等待确认',security:true};
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,1);
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.challengeRounds,1);assert.equal(saved.challengeAttempts,1);
+});
+
 test('同一道已通过的滑块不反复拖动，出现新一道后继续，确认店铺可读才恢复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));

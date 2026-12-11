@@ -1486,9 +1486,15 @@ export class LoginRecovery {
       challengeKey=setting.challengeKey||'',challengeRounds=Math.max(0,Number(setting.challengeRounds)||0),
       // An older release could already have dragged up to three times within
       // one recorded round. Permit only one conservative recovery attempt.
-      challengeAttempts=Math.max(0,Number(setting.challengeAttempts)||(challengeAttempted?2:0)),
-      challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
-        (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
+      // Persisted zeros are real values (a budget-lease reset writes them);
+      // only a missing counter falls back to the conservative legacy guess,
+      // otherwise the reset's parked state re-derives into unconfirmed/2/1
+      // and no lease or retry path can ever fire again.
+      challengeAttempts=Number.isFinite(Number(setting.challengeAttempts))?
+        Math.max(0,Number(setting.challengeAttempts)):(challengeAttempted?2:0),
+      challengeAt=Number(setting.challengeAt)||0,challengeOutcome=typeof setting.challengeOutcome==='string'?
+        setting.challengeOutcome:(challengePassed?'passed':challengeAttempted?'unconfirmed':''),
+      challengeReloaded=!!setting.challengeReloaded,
       challengeReason=typeof setting.challengeReason==='string'?setting.challengeReason.slice(0,120):'',
       legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,unconfirmedRetryUsed=!!setting.unconfirmedRetryUsed,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
@@ -1508,8 +1514,9 @@ export class LoginRecovery {
     const legacySubmitted=setting.submitted===true&&setting.owned===true&&!!setting.tabId&&
       setting.loginSubmissionVersion===undefined;
     // A legacy in-progress login has already used one challenge, even if it
-    // was saved before the round counter existed.
-    if(challengeAttempted&&!challengeRounds)challengeRounds=1;
+    // was saved before the round counter existed. A persisted 0 is a real
+    // post-reset value, not a missing counter.
+    if(challengeAttempted&&!challengeRounds&&setting.challengeRounds===undefined)challengeRounds=1;
     // Old versions persisted only "attempted". Wait before resuming so a
     // result already in flight cannot immediately cause a second drag.
     if(challengeAttempted&&!challengePassed&&!challengeAt){
