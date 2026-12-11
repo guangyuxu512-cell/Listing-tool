@@ -67,18 +67,31 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
     async function openForVerification(){
       let candidate;
       try {
-        const port=(await (await bitService()).ports())[vendor.profileId];
+        // The browser is temporary: open the Bit window only when a
+        // verification actually needs it, and close it again when the
+        // session ends if this fetcher opened it.
+        const bit=await bitService();
+        let port=(await bit.ports())[vendor.profileId];
+        let openedWindow=false;
+        if(!port&&!closed&&!isCancelled?.()&&typeof bit.open==='function'){
+          port=await bit.open(vendor.profileId,'about:blank');
+          openedWindow=true;
+        }
         if(!port||closed||isCancelled?.())return null;
         candidate=await openSession(port);
+        candidate.openedWindow=openedWindow;
       }catch(error){
         if(error?.code==='AUTH')throw error;
         return null;
       }
       if(candidate.account.key!==auth.accountKey){
         candidate.close();
+        if(candidate.openedWindow)try{await (await bitService()).close?.(vendor.profileId);}catch{}
         throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
       }
-      if(closed||isCancelled?.()){candidate.close();return null;}
+      if(closed||isCancelled?.()){candidate.close();
+        if(candidate.openedWindow)try{await (await bitService()).close?.(vendor.profileId);}catch{}
+        return null;}
       session=candidate;
       session.onVerification=onVerification;
       session.canAutomateVerification=verificationAllowed;
@@ -101,6 +114,11 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
     const closeSession=()=>{
       const current=session;session=null;opening=null;
       try{current?.close();}catch{}
+      if(current?.openedWindow){
+        // Best effort: a window this fetcher opened for verification
+        // closes with the session instead of sitting open.
+        Promise.resolve().then(async()=>{const bit=await bitService();await bit.close?.(vendor.profileId);}).catch(()=>{});
+      }
     };
     const request=async (url,options={})=>{
       let binding,use,selected;

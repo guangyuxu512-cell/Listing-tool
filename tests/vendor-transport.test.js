@@ -91,6 +91,25 @@ test('详情 1020200 时浏览器未打开，保留原始错误等待恢复',asy
   assert.equal((await (await transport.fetcher(detail,detailRead)).json()).code,1020200);
 });
 
+test('窗口未打开时详情验证临时开窗，会话结束关窗',async()=>{
+  let opened=0,windowClosed=0,sessionClosed=0,reads=0;
+  const session={account:{key:'account'},port:1234,fetch:async()=>{reads++;return success();},
+    close:()=>sessionClosed++};
+  const create=createVendorFetcher({store,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({}),
+      open:async id=>{assert.equal(id,'profile-a');opened++;return 1234;},
+      close:async id=>{assert.equal(id,'profile-a');windowClosed++;}}),
+    fetchDirect:async()=>challenge(),
+    openSession:async port=>{assert.equal(port,1234);return session;}});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal(opened,0);
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(opened,1);assert.equal(reads,1);
+  transport.close();assert.equal(sessionClosed,1);
+  await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(windowClosed,1);
+});
+
 test('详情需要浏览器时核对绑定账号，拒绝复用其他账号',async()=>{
   for(const code of [10209998,1020200]){
     let closed=0;

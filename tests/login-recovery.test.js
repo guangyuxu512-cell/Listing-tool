@@ -1350,6 +1350,29 @@ test('用户刚点登录且店铺接口返回风控时，立即识别当前滑�
   assert.equal(attempts,1);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
 });
 
+test('登录恢复成功后关闭比特窗口，浏览器不常开',async()=>{
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{tabId:'tab',submitted:true}));
+  let attempts=0,closes=0;const logged=[];
+  f.service.bitService=async()=>({ports:async()=>({[profile]:1234}),open:async()=>1234,
+    close:async id=>{assert.equal(id,profile);closes++;}});
+  f.service.loginEvents={append:event=>logged.push(event)};
+  f.service.isSliderWorkerIdle=async()=>true;
+  f.service.wait=async()=>tick();f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.probeChallenge=async()=>({observed:true,visible:!attempts,key:'login-image'});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'login-image'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:
+    {waitReason:'聚水潭要求安全验证，等待确认',security:true};
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  // The shop read confirms the session while the prompt may still show;
+  // the window closes once the verification is confirmed clear.
+  await confirmFixture(f);
+  assert.equal(closes,1,JSON.stringify(logged));
+  assert.ok(logged.some(event=>event.event==='bit_window_closed'));
+  const saved=(await f.credentialsStore.read()).autoLogin[profile];
+  assert.equal(saved.tabId,'');assert.equal(saved.owned,false);
+});
+
 test('租约重置后的停滞态（attempted 未清、outcome 已空）租约到期后重新拖动恢复',async()=>{
   // SY0002 d3471004 实测形状：第一次重置清了 outcome/attempts/rounds 但
   // 没清 challengeAttempted，派生逻辑又把空 outcome 读成 unconfirmed、

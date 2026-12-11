@@ -583,6 +583,25 @@ export class LoginRecovery {
     }
   }
 
+  // Browser is temporary: once the new session is saved and verified,
+  // close the Bit window so it does not sit open expiring sliders and
+  // sessions. Guarded: only our profile's port, no challenge visible,
+  // slider worker idle. A close failure never fails the recovery.
+  async closeBitWindowAfterRecovery({port,profileId,setting,auth}){
+    try{
+      const bit=await this.bitService();
+      if(typeof bit?.close!=='function')return;
+      bit.resetCache?.();const ports=await bit.ports();
+      const bound=Number(ports?.[profileId])===Number(port)&&
+        !Object.entries(ports||{}).some(([key,value])=>key.toLowerCase()!==profileId.toLowerCase()&&Number(value)===Number(port));
+      if(bound&&await this.isSliderWorkerIdle()&&await this.challengeScopeClear(port,await this.pages(port))){
+        await bit.close(profileId);
+        this.logEvent({event:'bit_window_closed',profileId,gate:'window',status:'login_recovered'});
+        await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+      }else this.logEvent({event:'bit_window_close_skipped',profileId,gate:'window',status:bound?'not_clear':'port_unbound'});
+    }catch{this.logEvent({event:'bit_window_close_failed',profileId,gate:'window',status:'close_error'});}
+  }
+
   async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true,verificationVisible=false,
     challengeObservedAt=null,preserveGeneration=false,allowDisabled=false,confirmClear=null,expectedVerification=null,observationEpoch=null}){
     if(candidate.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
@@ -634,6 +653,7 @@ export class LoginRecovery {
       const latest=await this.settings(profileId);
       await this.closeOwned(port,profileId,setting.secret,latest);
       if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+      await this.closeBitWindowAfterRecovery({port,profileId,setting,auth});
     }catch{}
     if(confirmClear&&!verificationVisible){
       clearExpiredLogin(profileId,auth.accountKey,state.vendor.secret,observationEpoch,auth.token);
@@ -641,6 +661,7 @@ export class LoginRecovery {
       // browser identity were persisted at creation. Cleanup is best effort;
       // uncertain or user-active pages remain untouched and occupy one slot.
       try{await this.reclaimConfirmedRedirect({port,profileId,setting,auth,candidate:savedCandidate,encrypted,observationEpoch});}catch{}
+      await this.closeBitWindowAfterRecovery({port,profileId,setting,auth});
     }
     this.logEvent({event:'login_recovered',profileId,gate:'recovery',status:verificationVisible?'verification_visible':'valid'});
     this.current=savedCandidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
