@@ -86,7 +86,11 @@ export function challengeBudgetLeaseExpired(setting,now=Date.now()){
   const exhausted=(attempts>=MAX_LOGIN_ATTEMPTS||rounds>=MAX_LOGIN_CHALLENGES)&&
     ['blocked','unconfirmed','not_attempted','pending'].includes(outcome);
   const unconfirmedSpent=['unconfirmed','pending'].includes(outcome)&&!!setting.unconfirmedRetryUsed;
-  if(!exhausted&&!unconfirmedSpent)return false;
+  // Parked state left by a reset that cleared the outcome but not the
+  // attempted marker: no path can fire (canAttempt needs passed, retry needs
+  // a spent outcome), so treat it as spent once the lease has passed.
+  const parked=!setting.challengeOutcome&&attempts===0&&rounds===0;
+  if(!exhausted&&!unconfirmedSpent&&!parked)return false;
   const at=Number(setting.challengeAt)||0;
   return at>0&&now-at>=CHALLENGE_BUDGET_LEASE_MS;
 }
@@ -1520,11 +1524,17 @@ export class LoginRecovery {
     if(challengeBudgetLeaseExpired({challengeAttempted,challengePassed,challengeOutcome,challengeAttempts,
       challengeRounds,challengeAt,unconfirmedRetryUsed,loginRejected:setting.loginRejected,
       unconfirmedSessionVerified:setting.unconfirmedSessionVerified,unconfirmedChallengeCleared:setting.unconfirmedChallengeCleared},this.now())){
+      // Clear the attempted/passed/hidden markers too: leaving attempted=true
+      // with an empty outcome parks the loop (canAttempt needs passed, retry
+      // needs a spent outcome), which is how d3471004 stayed stuck after the
+      // first lease reset on SY0002.
       challengeRounds=0;challengeAttempts=0;challengeOutcome='';challengeKey='';
+      challengeAttempted=false;challengePassed=false;challengeHidden=false;
       challengeReloaded=false;challengeReloadedAt=0;loginReopened=false;unconfirmedRetryUsed=false;
       this.logEvent({event:'challenge_budget_lease_reset',profileId,gate:'challenge_budget',status:'lease_expired'});
       await this.remember(profileId,setting.secret,{challengeRounds,challengeAttempts,challengeOutcome,
-        challengeKey,challengeReloaded,challengeReloadedAt,loginReopened,unconfirmedRetryUsed:false});
+        challengeKey,challengeAttempted,challengePassed,challengeHidden,
+        challengeReloaded,challengeReloadedAt,loginReopened,unconfirmedRetryUsed:false});
     }
     const finish=async candidate=>{
       const active=await this.settings(profileId);

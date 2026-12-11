@@ -36,6 +36,19 @@ test('SY0002 死锁现场 d3471004：unconfirmed 预算耗尽加旧围栏，租�
   assert.equal(challengeBudgetLeaseExpired({...deadlocked,loginRejected:'password'},now),false);
 });
 
+test('重置后停滞态：attempted 未清而 outcome 已空，租约到期仍能再重置',()=>{
+  // SY0002 实测：第一次租约重置清了 outcome/attempts/rounds 但没清
+  // challengeAttempted，canAttempt 需 passed、retry 需已耗尽 outcome，
+  // 两条路都不触发，登录页滑块无人拖。
+  const parked={challengeAttempted:true,challengePassed:false,challengeOutcome:'',
+    challengeAttempts:0,challengeRounds:0,challengeAt:now-31*60_000,loginRejected:''};
+  assert.equal(challengeBudgetLeaseExpired(parked,now),true);
+  // 刚重置完的新鲜停滞态不立刻再重置（租约未到）
+  assert.equal(challengeBudgetLeaseExpired({...parked,challengeAt:now-1000},now),false);
+  // attempted 已清的干净状态不触发
+  assert.equal(challengeBudgetLeaseExpired({...parked,challengeAttempted:false},now),false);
+});
+
 test('bitOpen 租约：未知态超过 10 分钟或无时间戳可复位，新近的仍等待',()=>{
   assert.equal(bitOpenLeaseExpired({bitOpenStarted:true,bitOpenStartedAt:now-11*60_000},now),true);
   assert.equal(bitOpenLeaseExpired({bitOpenStarted:true},now),true);
