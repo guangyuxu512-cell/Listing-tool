@@ -1392,6 +1392,26 @@ test('unconfirmed 后滑块图过期（验证超时）时重分类为 blocked �
   assert.notEqual(saved.unconfirmedRetryUsed,true);
 });
 
+test('后台页未渲染的 not_attempted 不烧拖动预算，页面显示后继续拖动恢复',async()=>{
+  // SY0002 d3471004 实测：比特窗口在后台，3 次尝试全是「验证页面尚未显示」，
+  // 预算烧完后停滞到租约。未派发拖动的尝试应退回预算（有上限）。
+  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{tabId:'tab',submitted:true,owned:true,
+    freshOwnedGeneration:true,challengeAttempted:true,challengePassed:false,challengeHidden:false,
+    challengeOutcome:'blocked',challengeAttempts:2,challengeRounds:1,challengeKey:'img',challengeAt:1,
+    pendingLoginVerification:true}));
+  let attempts=0,probes=0;
+  f.service.wait=async()=>tick();f.service.renderWait=async()=>tick();
+  f.service.runSliderAttempt=async()=>{attempts++;};
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'img',renderReady:true,pageHidden:++probes<=35});
+  f.service.verifyChallenge=async({runAttempt})=>{await runAttempt();return {status:'passed',key:'img'};};
+  f.service.readCandidate=async()=>attempts?{accountKey:identity(f.oldToken).key,token:f.newToken,gwfp:'new'}:
+    {waitReason:'聚水潭要求安全验证，等待确认',security:true};
+  assert.equal((await f.service.recover({accountKey:identity(f.oldToken).key})).token,f.newToken);
+  assert.equal(attempts,1);
+});
+
 test('同一道已通过的滑块不反复拖动，出现新一道后继续，确认店铺可读才恢复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(shared=>Object.assign(shared.autoLogin[profile],{submitted:true,tabId:'tab'}));
@@ -2105,7 +2125,7 @@ test('后台验证只临时恢复该目标渲染，成功、异常和不就绪�
     const cdp={send:async(method,params)=>{
       calls.push({method,enabled:params.enabled});
       if(params.enabled&&mode==='unsupported')throw new Error('not supported');
-      focused=params.enabled;
+      if(method==='Emulation.setFocusEmulationEnabled')focused=params.enabled;
     }};
     f.service.renderWait=async()=>tick();
     f.service.probeChallenge=async()=>({observed:true,visible:true,key:'same',pageHidden:mode==='still-hidden',
@@ -2118,8 +2138,10 @@ test('后台验证只临时恢复该目标渲染，成功、异常和不就绪�
       signal:new AbortController().signal});
     if(mode==='worker-error')await assert.rejects(work,/worker failed/);
     else{const result=await work;assert.equal(result.status,mode==='success'?'passed':'not_attempted');}
-    assert.deepEqual(calls.map(x=>x.method),['Emulation.setFocusEmulationEnabled','Emulation.setFocusEmulationEnabled']);
-    assert.equal(calls[0].enabled,true);assert.equal(calls[1].enabled,false);assert.equal(focused,false);
+    assert.deepEqual(calls.map(x=>x.method),mode==='unsupported'?
+      ['Emulation.setFocusEmulationEnabled','Emulation.setFocusEmulationEnabled']:
+      ['Emulation.setFocusEmulationEnabled','Page.bringToFront','Emulation.setFocusEmulationEnabled']);
+    assert.equal(calls[0].enabled,true);assert.equal(calls[calls.length-1].enabled,false);assert.equal(focused,false);
     assert.equal(attempts,['success','worker-error'].includes(mode)?1:0);
   }
 });

@@ -1242,7 +1242,7 @@ export class LoginRecovery {
   // Keep the actual selected tab unchanged. Chromium may suspend animations in
   // a background login tab, so enable rendering only on this CDP connection.
   async verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,requireAbsent=false,
-    refreshBeforeAttempt=true,requireIdleWorker=false,strictFrameScope=false}){
+    refreshBeforeAttempt=true,requireIdleWorker=false,strictFrameScope=false,bringToFront=true}){
     const stoppedNow=()=>signal.aborted||this.closed;
     let focusRequested=false;
     try{
@@ -1250,6 +1250,13 @@ export class LoginRecovery {
         focusRequested=true;
         try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:true},3000);}
         catch{return {status:'not_attempted',key:snapshot.key,reason:'后台验证页面无法渲染'};}
+        // Focus emulation alone does not unhide an occluded/minimized Bit
+        // window (SY0002 d3471004 stayed visibilityState=hidden and every
+        // attempt burned budget as not_attempted). Bring the page to front
+        // so it actually renders before the probe loop below. The legacy
+        // background compensation keeps its no-foreground invariant and
+        // opts out via bringToFront=false.
+        if(bringToFront)try{await cdp.send('Page.bringToFront',{},3000);}catch{}
       }
       let current;
       for(let elapsed=0;elapsed<=3000;elapsed+=100){
@@ -1498,7 +1505,7 @@ export class LoginRecovery {
       challengeReason=typeof setting.challengeReason==='string'?setting.challengeReason.slice(0,120):'',
       legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,unconfirmedRetryUsed=!!setting.unconfirmedRetryUsed,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
-      emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
+      emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,notAttemptedRefunds=0,submissionVersion=setting.loginSubmissionVersion,
       notified=false,loops=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
       challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0,
       unconfirmedKey='',unconfirmedSince=0,
@@ -1994,14 +2001,24 @@ export class LoginRecovery {
             const strictRetry=retry&&expiredReclassified;
             const result=await this.verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,
               requireAbsent:legacyRetry||unconfirmedRetry||strictRetry,refreshBeforeAttempt:!unconfirmedRetry,
-              requireIdleWorker:unconfirmedRetry||strictRetry,strictFrameScope:unconfirmedRetry||strictRetry});
+              requireIdleWorker:unconfirmedRetry||strictRetry,strictFrameScope:unconfirmedRetry||strictRetry,
+              bringToFront:!legacyRetry});
             check();
             challengeKey=result.key||challengeKey;challengeAt=this.now();
             // A late result from the old request can overlap this compensation.
             // Only the subsequent same-account shop read confirms the session.
             challengeOutcome=unconfirmedRetry?'unconfirmed':result.status;
             challengeReason=result.status==='not_attempted'&&typeof result.reason==='string'?result.reason.slice(0,120):'';
-            await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason});
+            // A page that never rendered dispatched no drag, so it must not
+            // burn the attempt budget (SY0002: hidden Bit window consumed
+            // all 3 attempts as not_attempted and parked until the lease).
+            // Refund bounded times per run; a restart loses the counter in
+            // the conservative direction.
+            if(result.status==='not_attempted'&&['验证页面尚未显示','后台验证页面无法渲染'].includes(result.reason)&&
+              notAttemptedRefunds<5&&challengeAttempts>0){
+              notAttemptedRefunds++;challengeAttempts--;
+            }else if(result.status!=='not_attempted')notAttemptedRefunds=0;
+            await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason,challengeAttempts});
             this.logEvent({event:'challenge_attempt',profileId,gate:'challenge',code:challengeOutcome,
               status:result.status,reason:challengeReason});
             if(result.status==='passed'&&!unconfirmedRetry){
