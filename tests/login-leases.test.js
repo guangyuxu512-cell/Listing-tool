@@ -86,3 +86,35 @@ test('清理选择：自有页已转成商品页且租约过期才列为候选�
   assert.deepEqual(selectStaleTabs([{id:'owned',url:goods}],setting,{leaseExpired:false}),[]);
   assert.deepEqual(selectStaleTabs([{id:'owned',url:loginUrl}],setting,{leaseExpired:true}),[]);
 });
+
+test('清理选择：自有登录页滑块过期即关，租约过期且滑块还在也关，人工页不碰',()=>{
+  const setting={tabId:'owned',owned:true,freshOwnedGeneration:true};
+  const pages=[{id:'owned',url:loginUrl},{id:'manual',url:loginUrl}];
+  // Expired slider image on our own login tab: close it even before the
+  // budget lease, so recovery reopens a fresh login page instead of
+  // dragging a dead image (SY0002 d3471004, 2026-12-11).
+  assert.deepEqual(selectStaleTabs(pages,setting,{expiredSliderIds:new Set(['owned'])}).map(item=>item.reason).sort(),
+    ['owned_expired_challenge','stale_login_page']);
+  // Slider still up after the budget lease expired: also reopen fresh.
+  assert.deepEqual(selectStaleTabs(pages,setting,{sliderVisibleIds:new Set(['owned']),leaseExpired:true}).map(item=>item.reason).sort(),
+    ['owned_stale_challenge','stale_login_page']);
+  // Fresh slider, lease not expired: keep the page and drag it.
+  assert.deepEqual(selectStaleTabs(pages,setting,{sliderVisibleIds:new Set(['owned']),leaseExpired:false}),[]);
+  // A non-recorded platform page with an expired slider is stale too,
+  // but a page with no slider evidence is never selected.
+  assert.deepEqual(selectStaleTabs(pages,setting,{expiredSliderIds:new Set(['manual'])}).map(item=>item.reason),
+    ['stale_expired_challenge']);
+  // Fresh-login cleanup: when our own tab closes for a fresh login, a
+  // leftover platform login page (business page redirected to login)
+  // closes too, or it blocks fresh-page creation forever.
+  const withStray=[{id:'owned',url:loginUrl},{id:'stray',url:loginUrl+'?redirect=x'}];
+  assert.deepEqual(selectStaleTabs(withStray,setting,{expiredSliderIds:new Set(['owned'])}).map(item=>item.reason).sort(),
+    ['owned_expired_challenge','stale_login_page']);
+  // Without our own tab closing, the stray login page is left alone.
+  assert.deepEqual(selectStaleTabs(withStray,setting,{sliderVisibleIds:new Set(['owned'])}),[]);
+  // Own tab already closed on an earlier start, fresh-page creation
+  // pending: the stray login page still closes so creation can proceed.
+  const pending={tabId:'',freshLoginNonce:'1e698503-79ef-4564-9bc9-e2e9dfbe00f8'};
+  assert.deepEqual(selectStaleTabs([{id:'stray',url:loginUrl}],pending,{}).map(item=>item.reason),
+    ['stale_login_page']);
+});

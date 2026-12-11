@@ -2234,8 +2234,9 @@ test('单窗口维护未确认原验证前，变化后的验证或会话不能�
     let clock=100000,waits=0,probes=0,refreshes=0,attempts=0;
     f.service.now=()=>clock;f.service.loginCookie=async()=>({state:'absent'});f.service.otherChallengesClear=async()=>true;
     f.service.readCandidate=async()=>mode==='fresh-session'?{waitReason:'security',security:true,freshSession:true}:null;
+    // Probe 1 is the recovery-start cleanup check of our recorded tab.
     f.service.probeChallenge=async()=>({observed:mode!=='unobservable',
-      visible:mode!=='disappeared'||++probes>1,key:mode==='new-image'?'new':'old',pageHidden:true,renderReady:false});
+      visible:mode!=='disappeared'||++probes>2,key:mode==='new-image'?'new':'old',pageHidden:true,renderReady:false});
     f.service.connectPage=async()=>({evaluate:async()=>({kind:'form'}),send:async method=>{if(method==='Page.reload')refreshes++;},close(){}});
     f.service.verifyChallenge=async()=>{refreshes++;return {status:'passed',key:'old'};};
     f.service.runSliderAttempt=async()=>{attempts++;};
@@ -2381,8 +2382,9 @@ test('持续看到验证时定期上报，无法观察时不刷新，消失后�
   let clock=1000,probes=0,waits=0;const observations=[];
   f.service.now=()=>clock;f.service.readCandidate=async()=>null;
   f.service.onChallengeObservation=(status,expected)=>observations.push({status,expected,at:clock});
-  f.service.probeChallenge=async()=>{probes++;return probes===5?{observed:false,visible:false}:
-    {observed:true,visible:probes<6,key:'same'};};
+  // Probe 1 is the recovery-start cleanup check of our recorded tab.
+  f.service.probeChallenge=async()=>{probes++;return probes===6?{observed:false,visible:false}:
+    {observed:true,visible:probes<7,key:'same'};};
   f.service.wait=async()=>{clock+=30000;if(++waits>=8)f.service.close();await tick();};
   await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}),error=>error.code==='STOPPED');
   assert.deepEqual(observations.map(x=>x.status),['needs_verification','needs_verification','unknown']);
@@ -2423,9 +2425,12 @@ test('无法再读取验证页时立即变为未知，连接异常也不延续�
     f.service.onChallengeObservation=status=>observations.push(status);
     f.service.pages=async()=>{if(++pages>1&&mode==='list-error')throw new Error('browser unavailable');
       return [{id:'tab',type:'page',url:'https://account.scm121.com/user/login'}];};
-    f.service.connectPage=async()=>{if(++connections>1&&mode==='connect-error')throw new Error('connection failed');
+    // Recovery-start tab cleanup probes the platform page once (expired-
+    // slider check) before the main loop, so the first connect/probe pair
+    // belongs to cleanup; the loop's own first read is the second one.
+    f.service.connectPage=async()=>{if(++connections>2&&mode==='connect-error')throw new Error('connection failed');
       return {evaluate:async()=>({kind:'form'}),send:async()=>{},close(){}};};
-    f.service.probeChallenge=async()=>++probes===1?{observed:true,visible:true,key:'same'}:{observed:false,visible:false};
+    f.service.probeChallenge=async()=>++probes<=2?{observed:true,visible:true,key:'same'}:{observed:false,visible:false};
     f.service.wait=async()=>{if(++waits>=3)f.service.close();await tick();};
     await assert.rejects(f.service.recover({accountKey:identity(f.oldToken).key,token:f.oldToken}));
     assert.deepEqual(observations,['needs_verification','unknown'],mode);

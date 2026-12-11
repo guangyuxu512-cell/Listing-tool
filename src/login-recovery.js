@@ -109,7 +109,7 @@ export const hasPendingLoginVerification=(setting,now=Date.now())=>{
 // verification pages, stale verification detail pages, or its own recorded
 // tab after the challenge lease expired) are closed; a page the user may
 // be using is never selected.
-export function selectStaleTabs(pages,setting,{sliderVisibleIds=new Set(),leaseExpired=false}={}){
+export function selectStaleTabs(pages,setting,{sliderVisibleIds=new Set(),expiredSliderIds=new Set(),leaseExpired=false}={}){
   const close=[];
   const markers=new Set([setting?.freshLoginNonce,setting?.bitOpenNonce].filter(Boolean)
     .map(nonce=>'about:blank#siyu-jst-login-'+nonce));
@@ -123,7 +123,15 @@ export function selectStaleTabs(pages,setting,{sliderVisibleIds=new Set(),leaseE
     }
     let parsed;try{parsed=new URL(url);}catch{continue;}
     if(page.id===setting?.tabId){
-      if(setting?.owned&&setting?.freshOwnedGeneration===true&&!isOwnedLoginForm(page)&&leaseExpired)
+      // A login page left open carries its slider image until it expires;
+      // reusing that page means dragging a dead image. Close our own login
+      // tab when its slider is expired, or once the budget lease expired
+      // with a slider still up, and let recovery open a fresh login page.
+      if(expiredSliderIds.has(page.id))
+        close.push({id:page.id,reason:'owned_expired_challenge'});
+      else if(leaseExpired&&sliderVisibleIds.has(page.id))
+        close.push({id:page.id,reason:'owned_stale_challenge'});
+      else if(setting?.owned&&setting?.freshOwnedGeneration===true&&!isOwnedLoginForm(page)&&leaseExpired)
         close.push({id:page.id,reason:'owned_converted'});
       continue;
     }
@@ -131,7 +139,24 @@ export function selectStaleTabs(pages,setting,{sliderVisibleIds=new Set(),leaseE
       sliderVisibleIds.has(page.id)){
       close.push({id:page.id,reason:'stale_verification_detail'});continue;
     }
+    // When our own login tab is being closed for a fresh login, close
+    // leftover platform login pages in this profile too (e.g. a business
+    // page the platform redirected to login after the session expired):
+    // a stray login page blocks fresh-page creation, and recovery is
+    // starting over from a clean slate anyway.
+    const ownTabClosed=(!!setting?.tabId&&(expiredSliderIds.has(setting.tabId)||
+      leaseExpired&&sliderVisibleIds.has(setting.tabId)))||
+      // Fresh-page creation already pending with no recorded tab: the
+      // own tab was closed on an earlier recovery start, and a stray
+      // login page still blocks creation on every retry.
+      (!!setting?.freshLoginNonce&&!setting?.tabId);
+    if(ownTabClosed&&isOwnedLoginForm(page)){
+      close.push({id:page.id,reason:'stale_login_page'});continue;
+    }
     if(['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin)&&
+      expiredSliderIds.has(page.id))
+      close.push({id:page.id,reason:'stale_expired_challenge'});
+    else if(['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin)&&
       sliderVisibleIds.has(page.id)&&leaseExpired)
       close.push({id:page.id,reason:'stale_challenge'});
   }
@@ -1417,23 +1442,26 @@ export class LoginRecovery {
       const pages=await this.pages(port);
       remainingPages=pages;
       const leaseExpired=challengeBudgetLeaseExpired(active,this.now());
-      const sliderVisibleIds=new Set();
+      const sliderVisibleIds=new Set(),expiredSliderIds=new Set();
       for(const page of pages){
-        // Probe only pages cleanup could actually select: verification
-        // detail pages always, other platform pages only once the budget
-        // lease expired. Unrelated tabs are never even connected to.
+        // Probe only pages cleanup could actually select: our recorded
+        // tab always (an expired slider image on our own login page must
+        // be caught before the budget lease, not after), other platform
+        // pages only once the budget lease expired. A tab we do not own
+        // is never connected to before the lease.
         let parsed;try{parsed=new URL(page.url);}catch{continue;}
-        const detailPage=parsed.origin==='https://gyl.scm121.com'&&
-          parsed.pathname.startsWith('/channel/goodsDetailNew/');
-        if(!detailPage&&!(leaseExpired&&['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin)))continue;
+        if(!['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin))continue;
+        if(page.id!==active.tabId&&!leaseExpired&&
+          !(parsed.origin==='https://gyl.scm121.com'&&parsed.pathname.startsWith('/channel/goodsDetailNew/')))continue;
         let cdp;
         try{
           cdp=await this.connectPage(port,page);
           const snapshot=await this.probeChallenge(cdp,{origin:parsed.origin});
           if(snapshot.visible)sliderVisibleIds.add(page.id);
+          if(snapshot.expired)expiredSliderIds.add(page.id);
         }catch{}finally{cdp?.close();}
       }
-      const selections=selectStaleTabs(pages,active,{sliderVisibleIds,leaseExpired});
+      const selections=selectStaleTabs(pages,active,{sliderVisibleIds,expiredSliderIds,leaseExpired});
       if(!selections.length)return {setting,pages:remainingPages};
       const browser=await this.connectBrowser(port);
       try{
