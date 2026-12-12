@@ -7,6 +7,7 @@ import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
+import {appTreeHash,executableHash} from '../src/watchdog-activity.js';
 
 const project=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const runtime=process.env.JST_ELECTRON_HOME;
@@ -16,7 +17,7 @@ test('真实 Electron 诊断模式只写独立身份，不启动任务或修改�
   {skip:!runtime&&'设置 JST_ELECTRON_HOME 后执行隔离包测试',timeout:60000},async t=>{
     const source=fs.realpathSync(runtime),root=fs.mkdtempSync(path.join(os.tmpdir(),'listing-diagnostic-electron-'));
     const userData=path.join(root,'user-data'),appRoot=path.join(root,'resources','app');
-    t.diagnostic('隔离运行时保留给 Dot 核对: '+root);
+    t.diagnostic('隔离运行时保留给 LinLin徐 核对 '+root);
     function linkTree(from,to){
       fs.mkdirSync(to,{recursive:true});
       for(const item of fs.readdirSync(from,{withFileTypes:true})){
@@ -57,7 +58,16 @@ test('真实 Electron 诊断模式只写独立身份，不启动任务或修改�
       }
       assert.ok(fs.existsSync(markerFile),'诊断身份未生成 '+stderr);
       const marker=JSON.parse(fs.readFileSync(markerFile,'utf8'));
-      assert.equal(marker.mode,'diagnostic');assert.equal(marker.processId,child.pid);assert.equal(marker.appVersion,'0.3.47');
+      const version=JSON.parse(fs.readFileSync(path.join(project,'package.json'),'utf8')).version;
+      const tree=appTreeHash(appRoot),exeHash=executableHash(exe);
+      function checkInstallation(value){
+        assert.equal(value.appVersion,version);
+        assert.equal(value.executablePath,exe);
+        assert.equal(value.executableSha256,exeHash);
+        assert.equal(value.appTreeSha256,tree);
+      }
+      assert.equal(marker.mode,'diagnostic');assert.equal(marker.processId,child.pid);
+      checkInstallation(marker);
       const second=spawn(exe,[],{windowsHide:true,env,stdio:'ignore'});
       const exited=await Promise.race([once(second,'exit'),pause(10000).then(()=>null)]);
       if(!exited){second.kill();throw new Error('普通实例未让出单实例锁');}
@@ -75,6 +85,8 @@ test('真实 Electron 诊断模式只写独立身份，不启动任务或修改�
         await pause(100);
       }
       assert.equal(active?.processId,normal.pid,'普通进程未就绪');
+      checkInstallation(active);
+      assert.equal(active.uncertain,true,'旧的未确认写入仍需核查');
       const before=fs.readFileSync(markerFile,'utf8');
       const third=spawn(exe,['--watchdog-diagnostic'],{windowsHide:true,env,stdio:'ignore'});
       const thirdExit=await Promise.race([once(third,'exit'),pause(10000).then(()=>null)]);
