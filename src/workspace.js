@@ -77,6 +77,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const register = (name, fn) => {
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
+      if(loginRecovery.switchingWindow)throw new Error('当前比特窗口正在重开，请稍后');
       const finishActivity=watchdogActivity?.begin();let uncertain=false;
       try{return await fn(...args);}
       catch(error){uncertain=!!error?.requiresReview;throw error;}
@@ -146,7 +147,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   };
   const boundProfileId=String(boundProfile?.id||'').toLowerCase();
   const allowedRetryProfile=id=>!boundProfileId||String(id).toLowerCase()===boundProfileId;
+  const taskBusy=()=>!!(runner||preflightRunning||starting||connecting||autoResumePending);
+  const windowBusy=()=>taskBusy()||!!(localTasks.busy||remoteAgent?.executions?.size||carrierPreparation.active);
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,loginEvents,failureScenes,
+    windowBusy,
     allowLegacyRenderRetry:id=>allowedRetryProfile(id)&&!!legacyRenderRetryPermit?.profileId&&!legacyRenderRetryPermit.consumed&&
       String(id).toLowerCase()===legacyRenderRetryPermit.profileId,
     consumeLegacyRenderRetry:id=>{
@@ -180,8 +184,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       return state.vendor?.profileId!==id||hasPendingLoginVerification(login)||
         isInMemoryLoginPending(id,account.key,state.vendor.secret,saved.token);
     },
-    isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending||loginRecovery.pending||
-      localTasks.busy||remoteAgent?.executions?.size),
+    isBusy:()=>windowBusy()||!!loginRecovery.pending,
     observationEpoch:loginObservationEpoch,
     reserveExpiredObservation:(auth,binding)=>reserveLoginObservation(binding.profileId,auth.accountKey),
     onExpiredObservationUnknown:(auth,binding)=>markLoginObservationUnknown(binding.profileId,auth.accountKey),
@@ -230,7 +233,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onChange:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
     }});
-  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
+  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -395,7 +398,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const localTasks=new LocalStoreTasks({store,identity:taskIdentity,
     append:appendRemote,recover:recoverRemote,stopTask:stopRemoteTask,
     stopBootstrap:()=>handlers.get('stop')(),
-    isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
+    isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     canAppend:()=>!!(accountContext&&runner&&typeof runner.add==='function'),
     onTask:item=>storeProgress.local(item),onProgress:(id,value,item)=>storeProgress.progress(id,value,item),activity:watchdogActivity,
     send:(sender,channel,value)=>{if(sender&&!sender.isDestroyed())sender.send(channel,value);},
@@ -448,7 +451,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   }
   async function resumeSavedJob(sender,directoryOverride){
     if(resumeCancelled||sender.isDestroyed())return;
-    if(runner||starting||preflightRunning||connecting){scheduleResume(sender);return;}
+    if(runner||starting||preflightRunning||connecting||loginRecovery.switchingWindow){scheduleResume(sender);return;}
     starting=true;startCancelled=false;startController=new AbortController();
     let release,transport,file,job,directory,expectedRevision,eligible=false;
     const cancelled=()=>{if(resumeCancelled||startCancelled)throw Object.assign(new Error('已停止'),{code:'STOPPED'});};
@@ -949,10 +952,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
-    canClaim:()=>!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
+    canClaim:()=>!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
     isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
-    isBusy:()=>!!(runner||preflightRunning||starting||connecting||autoResumePending),
+    isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
     options:{...remoteAgentOptions,activity:watchdogActivity,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
