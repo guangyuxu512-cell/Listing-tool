@@ -88,8 +88,12 @@ class ListingPackages:
         with self.relay.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             for package_id,packet in staged:
-                for name in self.asset_names(packet):
-                    self.assets.require_owned(db,library,name)
+                for url in packet["mainImageUrls"]:
+                    parsed = urlsplit(url)
+                    if url.startswith(self.asset_prefix):
+                        self.assets.require_owned(db,library,url[len(self.asset_prefix):])
+                    elif parsed.hostname == self.relay_host and posixpath.normpath("/"+unquote(parsed.path).lstrip("/")).startswith(API+"/"):
+                        raise ApiError(400,"中转地址只能使用规范的公开素材链接")
                 db.execute("INSERT OR IGNORE INTO listing_packages VALUES(?,?,?,?,?)",
                            (package_id,library,batch,packet["shopId"],encoded(packet)))
         return {"packages":[{**packet,"packageId":package_id} for package_id,packet in staged]}
@@ -113,14 +117,6 @@ class ListingPackages:
         if (packet["libraryBase"],packet["batchId"],packet["shopId"],packet["groupId"]) != (library,batch,shop,group):
             raise ApiError(409,"资料包与本次商品库、批次、店铺或分组不一致")
         return packet
-
-    def asset_names(self, packet):
-        for url in packet["mainImageUrls"]:
-            parsed = urlsplit(url)
-            if url.startswith(self.asset_prefix):
-                yield url[len(self.asset_prefix):]
-            elif parsed.hostname == self.relay_host and posixpath.normpath("/"+unquote(parsed.path).lstrip("/")).startswith(API+"/"):
-                raise ApiError(400,"中转地址只能使用规范的公开素材链接")
 
     def hydrate(self, db, worker, payload):
         # The stored task contains only package IDs. Load each immutable package

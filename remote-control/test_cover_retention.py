@@ -82,7 +82,11 @@ class CoverRetentionTests(unittest.TestCase):
         self.assertEqual(self.binary("GET",urlsplit(self.asset["url"]).path)[0],404)
         code,reply = self.send(request)
         self.assertEqual((code,reply["tasks"][0]["taskId"]),(200,task["taskId"]))
-        self.assertEqual(self.send({**request,"requestId":str(uuid4())})[0],404)
+        # Completed attempts are not retryable. A new batch must prepare a
+        # new package, which cannot point to an already expired file.
+        self.assertEqual(self.send({**request,"requestId":str(uuid4())})[0],409)
+        images = [self.asset["url"],*fixtures.ORIGINAL[:2]]
+        self.assertEqual(self.put(str(uuid4()),[self.sample("11",images=images)])[0],404)
         self.assertEqual(self.upload(),self.asset)
         self.assertEqual(self.path.read_bytes(),fixtures.PNG)
         with self.relay.connection() as db:

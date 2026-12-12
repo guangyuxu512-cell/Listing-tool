@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # Start from packages, not successes. An unassigned package, a missing receipt
 # or a second shop still working must all veto deletion of the same file.
+# Successful attempts cannot be retried. A new batch needs a new package,
+# whose prepare() checks ownership and existence under the same writer lock.
 REFERENCES = """
 WITH uses AS (
     SELECT json_extract(item.value,'$.packageId') AS package_id,
