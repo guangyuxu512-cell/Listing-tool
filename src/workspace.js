@@ -148,9 +148,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const boundProfileId=String(boundProfile?.id||'').toLowerCase();
   const allowedRetryProfile=id=>!boundProfileId||String(id).toLowerCase()===boundProfileId;
   const taskBusy=()=>!!(runner||preflightRunning||starting||connecting||autoResumePending);
-  const windowBusy=()=>taskBusy()||!!(localTasks.busy||remoteAgent?.executions?.size||carrierPreparation.active);
+  const listingBusy=()=>taskBusy()||!!(localTasks.busy||remoteAgent?.executions?.size);
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,loginEvents,failureScenes,
-    windowBusy,
+    // A background catalogue read prevents closing Bit, but can overlap a read-only shop check.
+    windowBusy:()=>listingBusy()||!!carrierPreparation.active,
     allowLegacyRenderRetry:id=>allowedRetryProfile(id)&&!!legacyRenderRetryPermit?.profileId&&!legacyRenderRetryPermit.consumed&&
       String(id).toLowerCase()===legacyRenderRetryPermit.profileId,
     consumeLegacyRenderRetry:id=>{
@@ -184,7 +185,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       return state.vendor?.profileId!==id||hasPendingLoginVerification(login)||
         isInMemoryLoginPending(id,account.key,state.vendor.secret,saved.token);
     },
-    isBusy:()=>windowBusy()||!!loginRecovery.pending,
+    isBusy:()=>listingBusy()||!!loginRecovery.pending,
     observationEpoch:loginObservationEpoch,
     reserveExpiredObservation:(auth,binding)=>reserveLoginObservation(binding.profileId,auth.accountKey),
     onExpiredObservationUnknown:(auth,binding)=>markLoginObservationUnknown(binding.profileId,auth.accountKey),
