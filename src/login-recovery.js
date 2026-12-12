@@ -62,8 +62,106 @@ const UNCONFIRMED_CHALLENGE_WAIT_MS=60000;
 const UNCONFIRMED_CHALLENGE_STABLE_MS=5000;
 const REJECTED_LOGIN_MESSAGES={password:'聚水潭账号或密码错误，请更新已保存的账号密码',
   account:'聚水潭账号不存在，请检查已保存的账号',locked:'聚水潭账号已锁定，请检查账号状态'};
-export const hasPendingLoginVerification=setting=>!!(setting?.pendingLoginVerification||
-  setting?.unconfirmedRetryUsed&&!setting.unconfirmedChallengeCleared);
+// Gate leases: every recovery gate that can park a window carries a
+// timestamp and expires, so a stuck state (e.g. SY0002 d3471004:
+// unconfirmed outcome, budget spent, fence raised) heals itself instead of
+// deadlocking. State persisted by older releases has no timestamp and is
+// read as already expired. The password-rejection terminal state is not a
+// lease and never expires.
+export const EXPIRED_EVIDENCE_MS=300000;
+export const BIT_OPEN_LEASE_MS=10*60_000;
+export const CHALLENGE_BUDGET_LEASE_MS=30*60_000;
+export const FENCE_LEASE_MS=10*60_000;
+const leaseExpired=(at,leaseMs,now)=>{const value=Number(at)||0;return value<=0||now-value>=leaseMs;};
+export const bitOpenLeaseExpired=(setting,now=Date.now())=>
+  setting?.bitOpenStarted===true&&leaseExpired(setting?.bitOpenStartedAt,BIT_OPEN_LEASE_MS,now);
+export function challengeBudgetLeaseExpired(setting,now=Date.now()){
+  if(!setting?.challengeAttempted||setting.challengePassed||setting.loginRejected)return false;
+  // A generation whose challenge was already confirmed cleared is healthy:
+  // the fresh-generation path owns it, not the budget lease.
+  if(setting.unconfirmedSessionVerified&&setting.unconfirmedChallengeCleared)return false;
+  const outcome=setting.challengeOutcome||'unconfirmed';
+  const attempts=Math.max(0,Number(setting.challengeAttempts)||0);
+  const rounds=Math.max(0,Number(setting.challengeRounds)||0);
+  const exhausted=(attempts>=MAX_LOGIN_ATTEMPTS||rounds>=MAX_LOGIN_CHALLENGES)&&
+    ['blocked','unconfirmed','not_attempted','pending'].includes(outcome);
+  const unconfirmedSpent=['unconfirmed','pending'].includes(outcome)&&!!setting.unconfirmedRetryUsed;
+  // Parked state left by a reset that cleared the outcome but not the
+  // attempted marker: no path can fire (canAttempt needs passed, retry needs
+  // a spent outcome), so treat it as spent once the lease has passed.
+  const parked=!setting.challengeOutcome&&attempts===0&&rounds===0;
+  if(!exhausted&&!unconfirmedSpent&&!parked)return false;
+  const at=Number(setting.challengeAt)||0;
+  return at>0&&now-at>=CHALLENGE_BUDGET_LEASE_MS;
+}
+export const hasPendingLoginVerification=(setting,now=Date.now())=>{
+  if(!setting)return false;
+  // The unconfirmed-compensation fence holds until clearConfirmedVerification
+  // confirms the challenge is gone, or a recovery run's budget lease resets
+  // unconfirmedRetryUsed; it does not lapse on its own.
+  if(setting.unconfirmedRetryUsed&&!setting.unconfirmedChallengeCleared)return true;
+  if(!setting.pendingLoginVerification)return false;
+  return !leaseExpired(setting.pendingLoginVerificationAt,FENCE_LEASE_MS,now);
+};
+
+// Pure tab-cleanup selection for the start of a recovery run. Only tabs
+// this program can attribute to itself (its marker pages, leftover blank
+// verification pages, stale verification detail pages, or its own recorded
+// tab after the challenge lease expired) are closed; a page the user may
+// be using is never selected.
+export function selectStaleTabs(pages,setting,{sliderVisibleIds=new Set(),expiredSliderIds=new Set(),leaseExpired=false}={}){
+  const close=[];
+  const markers=new Set([setting?.freshLoginNonce,setting?.bitOpenNonce].filter(Boolean)
+    .map(nonce=>'about:blank#siyu-jst-login-'+nonce));
+  for(const page of pages||[]){
+    const url=String(page?.url||'');
+    if(url.startsWith('about:blank#siyu-jst-login-')&&!markers.has(url)){
+      close.push({id:page.id,reason:'stale_marker'});continue;
+    }
+    if(url==='about:blank'&&page.id!==setting?.tabId){
+      close.push({id:page.id,reason:'leftover_blank'});continue;
+    }
+    let parsed;try{parsed=new URL(url);}catch{continue;}
+    if(page.id===setting?.tabId){
+      // A login page left open carries its slider image until it expires;
+      // reusing that page means dragging a dead image. Close our own login
+      // tab when its slider is expired, or once the budget lease expired
+      // with a slider still up, and let recovery open a fresh login page.
+      if(expiredSliderIds.has(page.id))
+        close.push({id:page.id,reason:'owned_expired_challenge'});
+      else if(leaseExpired&&sliderVisibleIds.has(page.id))
+        close.push({id:page.id,reason:'owned_stale_challenge'});
+      else if(setting?.owned&&setting?.freshOwnedGeneration===true&&!isOwnedLoginForm(page)&&leaseExpired)
+        close.push({id:page.id,reason:'owned_converted'});
+      continue;
+    }
+    if(parsed.origin==='https://gyl.scm121.com'&&parsed.pathname.startsWith('/channel/goodsDetailNew/')&&
+      sliderVisibleIds.has(page.id)){
+      close.push({id:page.id,reason:'stale_verification_detail'});continue;
+    }
+    // When our own login tab is being closed for a fresh login, close
+    // leftover platform login pages in this profile too (e.g. a business
+    // page the platform redirected to login after the session expired):
+    // a stray login page blocks fresh-page creation, and recovery is
+    // starting over from a clean slate anyway.
+    const ownTabClosed=(!!setting?.tabId&&(expiredSliderIds.has(setting.tabId)||
+      leaseExpired&&sliderVisibleIds.has(setting.tabId)))||
+      // Fresh-page creation already pending with no recorded tab: the
+      // own tab was closed on an earlier recovery start, and a stray
+      // login page still blocks creation on every retry.
+      (!!setting?.freshLoginNonce&&!setting?.tabId);
+    if(ownTabClosed&&isOwnedLoginForm(page)){
+      close.push({id:page.id,reason:'stale_login_page'});continue;
+    }
+    if(['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin)&&
+      expiredSliderIds.has(page.id))
+      close.push({id:page.id,reason:'stale_expired_challenge'});
+    else if(['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin)&&
+      sliderVisibleIds.has(page.id)&&leaseExpired)
+      close.push({id:page.id,reason:'stale_challenge'});
+  }
+  return close;
+}
 const loginReservations=new Map(),loginPersistenceFailures=new Set(),expiredLogins=new Map(),loginEpochs=new Map();
 const pendingKey=(profileId,accountKey)=>String(profileId)+'\0'+String(accountKey);
 export function reserveLoginObservation(profileId,accountKey){
@@ -129,9 +227,9 @@ export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
     allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
     openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
-    isSliderWorkerIdle=sliderWorkersIdle,
+    isSliderWorkerIdle=sliderWorkersIdle,loginEvents=null,failureScenes=null,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
-    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,isSliderWorkerIdle,probeChallenge,verifyChallenge});
+    Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,isSliderWorkerIdle,probeChallenge,verifyChallenge,loginEvents,failureScenes});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
@@ -146,9 +244,24 @@ export class LoginRecovery {
     try{this.onStatus(status,observation);}catch{}
   }
 
-  async notifyOnce(name,status){
+  async notifyOnce(name,status,detail=null){
     if(this.lastNotice===status)return;
-    this.lastNotice=status;try{await this.notify(name,status);}catch{}
+    this.lastNotice=status;try{await this.notify(name,status,detail);}catch{}
+  }
+
+  logEvent(event){
+    try{this.loginEvents?.append(event);}catch{}
+  }
+
+  // Capture a failure scene and return the detail the Feishu notice
+  // carries (scene id + path + reason code). Best-effort: evidence
+  // capture must never block recovery.
+  async captureScene({profileId,event,gate,reasonCode='',status='',page=null,pages=null,setting,verdict=null}){
+    try{
+      const scene=await this.failureScenes?.capture({profileId,event,gate,reasonCode,
+        status:status||this.status,page,pages,setting,verdict});
+      return scene?{sceneId:scene.sceneId,scenePath:scene.dir,reasonCode:String(reasonCode||'')}:null;
+    }catch{return null;}
   }
 
   async settings(profileId){
@@ -177,7 +290,7 @@ export class LoginRecovery {
       const previous=shared.autoLogin[profileId];
       const rejected=!!REJECTED_LOGIN_MESSAGES[previous?.loginRejected];
       const correcting=rejected&&previous?.accountKey===accountKey&&!previous.freshLoginNonce&&!previous.bitOpenNonce;
-      const pending=!correcting&&!!previous&&(!!previous.freshLoginNonce||!!previous.bitOpenNonce||hasPendingLoginVerification(previous)||
+      const pending=!correcting&&!!previous&&(!!previous.freshLoginNonce||!!previous.bitOpenNonce||hasPendingLoginVerification(previous,this.now())||
         (previous.freshOwnedGeneration===true||previous.submitted===true||previous.challengeAttempted===true)&&!rejected);
       if(pending&&previous.accountKey!==accountKey)
         throw new Error('原账号的登录结果尚未确认，暂不能切换自动登录');
@@ -190,8 +303,8 @@ export class LoginRecovery {
           freshOwnedBrowser:previous.freshOwnedBrowser,freshOwnedBrowserPid:previous.freshOwnedBrowserPid,
           freshOwnedNonce:previous.freshOwnedNonce,
           lastLoginVerified:false,loginCredentialUpdatedAfterReject:true}:
-        {submitted:false,secret,accountKey,enabled:true,...(correcting&&hasPendingLoginVerification(previous)?
-          {pendingLoginVerification:true,pendingLoginGeneration:previous.pendingLoginGeneration}: {})};
+        {submitted:false,secret,accountKey,enabled:true,...(correcting&&hasPendingLoginVerification(previous,this.now())?
+          {pendingLoginVerification:true,pendingLoginVerificationAt:this.now(),pendingLoginGeneration:previous.pendingLoginGeneration}: {})};
     });
     this.failedSecret='';this.rejectedProbe=null;this.controller?.abort();this.setStatus('已启用');
   }
@@ -220,13 +333,13 @@ export class LoginRecovery {
       if(!setting||!state.vendor?.secret||this.pending)return;
       const saved=JSON.parse(this.store.decrypt(state.vendor.secret));
       const account=identity(saved.token);
-      if(loginPersistenceFailures.has(pendingKey(id,account.key))&&!hasPendingLoginVerification(setting)){
+      if(loginPersistenceFailures.has(pendingKey(id,account.key))&&!hasPendingLoginVerification(setting,this.now())){
         const epoch=loginObservationEpoch(id,account.key);
-        await this.remember(id,setting.secret,{pendingLoginVerification:true,pendingLoginGeneration:randomUUID()},account.key,
+        await this.remember(id,setting.secret,{pendingLoginVerification:true,pendingLoginVerificationAt:this.now(),pendingLoginGeneration:randomUUID()},account.key,
           {allowDisabled:true});
         clearPersistenceFailure(id,account.key,epoch);setting=await this.settings(id);
       }
-      if(hasPendingLoginVerification(setting)&&!this.verificationProbe){
+      if(hasPendingLoginVerification(setting,this.now())&&!this.verificationProbe){
         const probe=this.clearConfirmedVerification({state,setting,profileId:id,
           auth:{...saved,accountKey:account.key,companyKey:account.companyKey}});
         this.verificationProbe=probe;
@@ -235,7 +348,7 @@ export class LoginRecovery {
       if(!setting.enabled||!setting.secret)return;
       const evidence=this.expiredEvidence,observedExpired=!!evidence&&evidence.profileId===id&&
         evidence.token===saved.token&&Date.now()<evidence.until;
-      if(hasPendingLoginVerification(setting)&&Number.isFinite(account.expires)&&account.expires>Date.now()/1000&&!observedExpired)return;
+      if(hasPendingLoginVerification(setting,this.now())&&Number.isFinite(account.expires)&&account.expires>Date.now()/1000&&!observedExpired)return;
       if(REJECTED_LOGIN_MESSAGES[setting.loginRejected]||observedExpired||Number.isFinite(account.expires)&&account.expires<=Date.now()/1000)
         void this.recover({...saved,accountKey:account.key,companyKey:account.companyKey},
           observedExpired?{profileId:id,secret:state.vendor.secret}:null,{platformExpired:observedExpired}).catch(()=>{});
@@ -264,7 +377,7 @@ export class LoginRecovery {
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
     if(replacement)return replacement;
     if(platformExpired===true&&sameToken&&expectedBinding?.profileId===profileId){
-      this.expiredEvidence={profileId,secret:state.vendor.secret,token:auth.token,until:Date.now()+120000};
+      this.expiredEvidence={profileId,secret:state.vendor.secret,token:auth.token,until:Date.now()+EXPIRED_EVIDENCE_MS};
     }
     if(this.pending){
       if(this.pendingProfile!==profileId||this.pendingAccount!==auth.accountKey)
@@ -288,7 +401,7 @@ export class LoginRecovery {
     const releaseReservation=reserveLoginObservation(profileId,auth.accountKey);
     const persistenceEpoch=loginObservationEpoch(profileId,auth.accountKey);
     try{
-      await this.remember(profileId,setting.secret,{pendingLoginVerification:true,pendingLoginGeneration:randomUUID()},auth.accountKey);
+      await this.remember(profileId,setting.secret,{pendingLoginVerification:true,pendingLoginVerificationAt:this.now(),pendingLoginGeneration:randomUUID()},auth.accountKey);
       setting=await this.settings(profileId);
       if(!setting?.pendingLoginVerification)throw new Error('登录验证状态无法保存');
       clearPersistenceFailure(profileId,auth.accountKey,persistenceEpoch);
@@ -318,7 +431,11 @@ export class LoginRecovery {
         this.failedSecret=setting.secret;
         this.failedUntil=Date.now()+30000;
         this.setStatus(error?.message||'自动登录未完成');
-        await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+        this.logEvent({event:'login_recovery_failed',profileId,gate:'recovery',
+          code:String(error?.code||''),status:this.status});
+        const detail=await this.captureScene({profileId,event:'login_recovery_failed',gate:'recovery',
+          reasonCode:String(error?.code||''),setting:await this.settings(profileId).catch(()=>null)});
+        await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status,detail);
       }
       throw error;
     }finally{
@@ -400,7 +517,7 @@ export class LoginRecovery {
     const latest=await this.store.read(),active=await this.settings(profileId);
     if(this.closed||this.pending||latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
       !active||active.secret!==setting.secret||active.accountKey!==auth.accountKey||
-      !hasPendingLoginVerification(active)||!sameGeneration(active))return;
+      !hasPendingLoginVerification(active,this.now())||!sameGeneration(active))return;
     if(!await sameBrowser()||!await noVisibleChallenge(await this.pages(port))||
       pageSignature(await this.pages(port))!==originalPages||!await sameBrowser())return;
     const confirmClear=async encrypted=>{
@@ -410,7 +527,7 @@ export class LoginRecovery {
         pageSignature(await this.pages(port))!==originalPages||!await sameBrowser())return false;
       const current=this.store.readCurrent(),shared=this.credentialsStore.readCurrent(),login=shared.autoLogin?.[profileId];
       return !this.closed&&!this.pending&&current.vendor?.profileId===profileId&&current.vendor.secret===encrypted&&
-        !!login&&login.secret===setting.secret&&login.accountKey===auth.accountKey&&hasPendingLoginVerification(login)&&
+        !!login&&login.secret===setting.secret&&login.accountKey===auth.accountKey&&hasPendingLoginVerification(login,this.now())&&
         sameGeneration(login);
     };
     const result=await this.acceptCandidate({candidate,state,auth,profileId,setting,port,
@@ -456,7 +573,7 @@ export class LoginRecovery {
           !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||
           controller.signal.aborted||this.closed)throw stopped();
         return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
-          ...(hasPendingLoginVerification(setting)?{verificationVisible:true,preserveGeneration:true}:{})});
+          ...(hasPendingLoginVerification(setting,this.now())?{verificationVisible:true,preserveGeneration:true}:{})});
       })();
       this.pending=work;
       return await work;
@@ -464,6 +581,25 @@ export class LoginRecovery {
       if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
       if(this.controller===controller)this.controller=null;
     }
+  }
+
+  // Browser is temporary: once the new session is saved and verified,
+  // close the Bit window so it does not sit open expiring sliders and
+  // sessions. Guarded: only our profile's port, no challenge visible,
+  // slider worker idle. A close failure never fails the recovery.
+  async closeBitWindowAfterRecovery({port,profileId,setting,auth}){
+    try{
+      const bit=await this.bitService();
+      if(typeof bit?.close!=='function')return;
+      bit.resetCache?.();const ports=await bit.ports();
+      const bound=Number(ports?.[profileId])===Number(port)&&
+        !Object.entries(ports||{}).some(([key,value])=>key.toLowerCase()!==profileId.toLowerCase()&&Number(value)===Number(port));
+      if(bound&&await this.isSliderWorkerIdle()&&await this.challengeScopeClear(port,await this.pages(port))){
+        await bit.close(profileId);
+        this.logEvent({event:'bit_window_closed',profileId,gate:'window',status:'login_recovered'});
+        await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+      }else this.logEvent({event:'bit_window_close_skipped',profileId,gate:'window',status:bound?'not_clear':'port_unbound'});
+    }catch{this.logEvent({event:'bit_window_close_failed',profileId,gate:'window',status:'close_error'});}
   }
 
   async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true,verificationVisible=false,
@@ -478,7 +614,7 @@ export class LoginRecovery {
           if(!current||current.secret!==setting.secret||current.accountKey!==auth.accountKey||
             (!current.enabled&&!allowDisabled))throw stopped();
           if(!current.pendingLoginVerification)current.pendingLoginGeneration=randomUUID();
-          current.pendingLoginVerification=true;
+          current.pendingLoginVerification=true;current.pendingLoginVerificationAt=this.now();
         });
         clearPersistenceFailure(profileId,auth.accountKey,persistenceEpoch);
       }catch(error){markLoginObservationUnknown(profileId,auth.accountKey);this.setStatus('登录验证状态无法保存，任务等待');throw error;}
@@ -503,6 +639,7 @@ export class LoginRecovery {
       // a live challenge even though this account's shop read succeeded.
       await this.remember(profileId,setting.secret,{unconfirmedSessionVerified:true,
         unconfirmedChallengeCleared:!verificationVisible,pendingLoginVerification:verificationVisible,
+        pendingLoginVerificationAt:verificationVisible?this.now():0,
         ...(confirmClear?{loginRejected:''}:{})},auth.accountKey,
         {allowDisabled,expected:expectedVerification,requireIdle:!!confirmClear,observationEpoch});
       if(!verificationVisible&&confirmClear)clearPersistenceFailure(profileId,auth.accountKey,observationEpoch);
@@ -516,6 +653,7 @@ export class LoginRecovery {
       const latest=await this.settings(profileId);
       await this.closeOwned(port,profileId,setting.secret,latest);
       if(!latest?.owned)await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
+      await this.closeBitWindowAfterRecovery({port,profileId,setting,auth});
     }catch{}
     if(confirmClear&&!verificationVisible){
       clearExpiredLogin(profileId,auth.accountKey,state.vendor.secret,observationEpoch,auth.token);
@@ -523,7 +661,9 @@ export class LoginRecovery {
       // browser identity were persisted at creation. Cleanup is best effort;
       // uncertain or user-active pages remain untouched and occupy one slot.
       try{await this.reclaimConfirmedRedirect({port,profileId,setting,auth,candidate:savedCandidate,encrypted,observationEpoch});}catch{}
+      await this.closeBitWindowAfterRecovery({port,profileId,setting,auth});
     }
+    this.logEvent({event:'login_recovered',profileId,gate:'recovery',status:verificationVisible?'verification_visible':'valid'});
     this.current=savedCandidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
     const waitingAgain=!!confirmClear&&(loginObservationEpoch(profileId,auth.accountKey)!==observationEpoch||
       loginPersistenceFailures.has(pendingKey(profileId,auth.accountKey)));
@@ -736,6 +876,16 @@ export class LoginRecovery {
         {expected:{bitOpenNonce:active.bitOpenNonce}});
       active=await this.settings(profileId);
     }
+    if(active.bitOpenStarted===true&&active.bitOpenRejected!==true&&bitOpenLeaseExpired(active,this.now())){
+      // The open request's outcome stayed unknown past the lease and the
+      // port lookup above still shows the profile closed. Retire the old
+      // marker and start a fresh open attempt instead of waiting forever.
+      this.logEvent({event:'bit_open_lease_reset',profileId,gate:'bit_open',status:'unknown_outcome_expired'});
+      await this.remember(profileId,setting.secret,{bitOpenNonce:randomUUID(),bitOpenStarted:false,
+        bitOpenRejected:false,bitOpenAttempts:0,bitOpenStartedAt:0},auth.accountKey,
+        {expected:{bitOpenNonce:nonce,bitOpenStarted:true}});
+      active=await this.settings(profileId);nonce=active?.bitOpenNonce;
+    }
     if(active.bitOpenStarted===true){
       if(active.bitOpenRejected!==true)return 0;
       // The preceding request was explicitly rejected. The successful port
@@ -745,15 +895,19 @@ export class LoginRecovery {
       active=await this.settings(profileId);
     }
     if(active.bitOpenStarted!==false)return 0;
-    const attempts=Number(active.bitOpenAttempts)||0;
+    let attempts=Number(active.bitOpenAttempts)||0;
+    if(attempts>=3&&bitOpenLeaseExpired(active,this.now())){
+      attempts=0;
+      this.logEvent({event:'bit_open_lease_reset',profileId,gate:'bit_open',status:'attempts_expired'});
+    }
     if(!Number.isInteger(attempts)||attempts<0||attempts>=3)
       throw Object.assign(new Error('比特窗口多次拒绝启动，请检查比特状态'),{code:'AUTH'});
-    await this.remember(profileId,setting.secret,{bitOpenStarted:true,bitOpenRejected:false,bitOpenAttempts:attempts+1},auth.accountKey,
+    await this.remember(profileId,setting.secret,{bitOpenStarted:true,bitOpenRejected:false,bitOpenAttempts:attempts+1,bitOpenStartedAt:this.now()},auth.accountKey,
       {expected:{bitOpenNonce:nonce,bitOpenStarted:false,bitOpenAttempts:active.bitOpenAttempts}});
     const abandonUnsent=async()=>{try{await this.credentialsStore.update(shared=>{
       const current=shared.autoLogin?.[profileId];
       if(current?.accountKey===auth.accountKey&&current.bitOpenNonce===nonce&&current.bitOpenStarted===true){
-        current.bitOpenNonce='';current.bitOpenStarted=false;current.bitOpenRejected=false;current.bitOpenAttempts=0;
+        current.bitOpenNonce='';current.bitOpenStarted=false;current.bitOpenRejected=false;current.bitOpenAttempts=0;current.bitOpenStartedAt=0;
       }
     });}catch{}};
     let sent=false;
@@ -1134,7 +1288,7 @@ export class LoginRecovery {
   // Keep the actual selected tab unchanged. Chromium may suspend animations in
   // a background login tab, so enable rendering only on this CDP connection.
   async verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,requireAbsent=false,
-    refreshBeforeAttempt=true,requireIdleWorker=false,strictFrameScope=false}){
+    refreshBeforeAttempt=true,requireIdleWorker=false,strictFrameScope=false,bringToFront=true}){
     const stoppedNow=()=>signal.aborted||this.closed;
     let focusRequested=false;
     try{
@@ -1142,6 +1296,13 @@ export class LoginRecovery {
         focusRequested=true;
         try{await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:true},3000);}
         catch{return {status:'not_attempted',key:snapshot.key,reason:'后台验证页面无法渲染'};}
+        // Focus emulation alone does not unhide an occluded/minimized Bit
+        // window (SY0002 d3471004 stayed visibilityState=hidden and every
+        // attempt burned budget as not_attempted). Bring the page to front
+        // so it actually renders before the probe loop below. The legacy
+        // background compensation keeps its no-foreground invariant and
+        // opts out via bringToFront=false.
+        if(bringToFront)try{await cdp.send('Page.bringToFront',{},3000);}catch{}
       }
       let current;
       for(let elapsed=0;elapsed<=3000;elapsed+=100){
@@ -1230,7 +1391,7 @@ export class LoginRecovery {
   async reclaimConfirmedRedirect({port,profileId,setting,auth,candidate,encrypted,observationEpoch}){
     const active=await this.settings(profileId),id=active?.tabId;
     if(!id||!active.enabled||!active.owned||active.freshOwnedGeneration!==true||!active.lastLoginVerified||
-      hasPendingLoginVerification(active)||!active.freshOwnedFrame||!active.freshOwnedBrowser||
+      hasPendingLoginVerification(active,this.now())||!active.freshOwnedFrame||!active.freshOwnedBrowser||
       !Number.isSafeInteger(active.freshOwnedBrowserPid)||active.freshOwnedBrowserPid<=0||
       !/^[0-9a-f-]{36}$/.test(active.freshOwnedNonce||'')||
       active.secret!==setting.secret||active.accountKey!==auth.accountKey||this.closed||this.pending)return false;
@@ -1277,7 +1438,7 @@ export class LoginRecovery {
         login.freshOwnedNonce!==active.freshOwnedNonce||
         loginObservationEpoch(profileId,auth.accountKey)!==observationEpoch||
         isInMemoryLoginPending(profileId,auth.accountKey,encrypted,candidate.token)||
-        hasPendingLoginVerification(login))return false;
+        hasPendingLoginVerification(login,this.now()))return false;
       const closed=await browser.send('Target.closeTarget',{targetId:id},3000);
       if(closed?.success===false)return false;
       await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge(),lastLoginVerified:true},
@@ -1287,6 +1448,77 @@ export class LoginRecovery {
           pendingLoginVerification:false,lastLoginVerified:true}});
       return true;
     }finally{cdp?.close();browser?.close();}
+  }
+
+  // A recovery run starts from a clean window: close this program's stale
+  // tabs (leftover marker/blank pages, stale verification pages, its own
+  // converted login page after the lease) before logging in from scratch.
+  // Best-effort: a cleanup failure never blocks the recovery itself.
+  async cleanupStaleTabs({port,profileId,setting,signal}){
+    const closed=[];let remainingPages=null;
+    try{
+      const active=await this.settings(profileId);
+      if(!active?.enabled||active.secret!==setting.secret||active.accountKey!==setting.accountKey)
+        return {setting,pages:null};
+      const pages=await this.pages(port);
+      remainingPages=pages;
+      const leaseExpired=challengeBudgetLeaseExpired(active,this.now());
+      const sliderVisibleIds=new Set(),expiredSliderIds=new Set();
+      for(const page of pages){
+        // Probe only pages cleanup could actually select: our recorded
+        // tab always (an expired slider image on our own login page must
+        // be caught before the budget lease, not after), other platform
+        // pages only once the budget lease expired. A tab we do not own
+        // is never connected to before the lease.
+        let parsed;try{parsed=new URL(page.url);}catch{continue;}
+        if(!['https://account.scm121.com','https://gyl.scm121.com'].includes(parsed.origin))continue;
+        if(page.id!==active.tabId&&!leaseExpired&&
+          !(parsed.origin==='https://gyl.scm121.com'&&parsed.pathname.startsWith('/channel/goodsDetailNew/')))continue;
+        let cdp;
+        try{
+          cdp=await this.connectPage(port,page);
+          const snapshot=await this.probeChallenge(cdp,{origin:parsed.origin});
+          if(snapshot.visible)sliderVisibleIds.add(page.id);
+          if(snapshot.expired)expiredSliderIds.add(page.id);
+        }catch{}finally{cdp?.close();}
+      }
+      const selections=selectStaleTabs(pages,active,{sliderVisibleIds,expiredSliderIds,leaseExpired});
+      if(!selections.length)return {setting,pages:remainingPages};
+      const browser=await this.connectBrowser(port);
+      try{
+        for(const selection of selections){
+          if(signal?.aborted||this.closed)break;
+          if(selection.reason==='owned_converted'){
+            // Only reclaim our own converted page when it is provably clean
+            // (no user input), mirroring reclaimConfirmedRedirect's guard.
+            const page=pages.find(item=>item.id===selection.id);
+            let clean=false,cdp;
+            try{
+              cdp=await this.connectPage(port,page);
+              clean=page.url===CHANNEL_URL&&await cdp.evaluate(
+                '('+backgroundRedirectIsClean.toString()+')('+JSON.stringify(CHANNEL_URL)+')',3000)===true;
+            }catch{}finally{cdp?.close();}
+            if(!clean)continue;
+          }
+          const result=await browser.send('Target.closeTarget',{targetId:selection.id},3000).catch(()=>null);
+          if(result?.success===false)continue;
+          closed.push(selection);
+          this.logEvent({event:'stale_tab_closed',profileId,gate:'tab_cleanup',status:selection.reason});
+          if(selection.id===active.tabId){
+            await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge(),
+              lastLoginVerified:active.lastLoginVerified===true},setting.accountKey);
+          }
+        }
+      }finally{browser.close();}
+    }catch{}
+    if(closed.length){
+      const closedIds=new Set(closed.map(item=>item.id));
+      remainingPages=(remainingPages||[]).filter(page=>!closedIds.has(page.id));
+      const next=await this.settings(profileId);
+      if(next?.enabled&&next.secret===setting.secret&&next.accountKey===setting.accountKey)
+        return {setting:next,pages:remainingPages};
+    }
+    return {setting,pages:remainingPages};
   }
 
   async run({state,auth,profileId,setting,signal}){
@@ -1301,18 +1533,28 @@ export class LoginRecovery {
     const port=await this.ensureProfilePort({bit,profileId,state,auth,setting,signal});
     if(!port)throw Object.assign(new Error('比特窗口启动结果待确认，正在检查'),{code:'AUTH'});
     check();
+    this.logEvent({event:'login_recovery_start',profileId,gate:'recovery'});
+    const cleaned=await this.cleanupStaleTabs({port,profileId,setting,signal});
+    setting=cleaned.setting;let seededPages=cleaned.pages;
+    check();
     let tabId=setting.tabId||'',submitted=!!setting.submitted,challengeAttempted=!!setting.challengeAttempted,
       challengePassed=!!setting.challengePassed,challengeHidden=!!setting.challengeHidden,
       challengeKey=setting.challengeKey||'',challengeRounds=Math.max(0,Number(setting.challengeRounds)||0),
       // An older release could already have dragged up to three times within
       // one recorded round. Permit only one conservative recovery attempt.
-      challengeAttempts=Math.max(0,Number(setting.challengeAttempts)||(challengeAttempted?2:0)),
-      challengeAt=Number(setting.challengeAt)||0,challengeOutcome=setting.challengeOutcome||
-        (challengePassed?'passed':challengeAttempted?'unconfirmed':''),challengeReloaded=!!setting.challengeReloaded,
+      // Persisted zeros are real values (a budget-lease reset writes them);
+      // only a missing counter falls back to the conservative legacy guess,
+      // otherwise the reset's parked state re-derives into unconfirmed/2/1
+      // and no lease or retry path can ever fire again.
+      challengeAttempts=Number.isFinite(Number(setting.challengeAttempts))?
+        Math.max(0,Number(setting.challengeAttempts)):(challengeAttempted?2:0),
+      challengeAt=Number(setting.challengeAt)||0,challengeOutcome=typeof setting.challengeOutcome==='string'?
+        setting.challengeOutcome:(challengePassed?'passed':challengeAttempted?'unconfirmed':''),
+      challengeReloaded=!!setting.challengeReloaded,
       challengeReason=typeof setting.challengeReason==='string'?setting.challengeReason.slice(0,120):'',
       legacyRenderRetryUsed=!!setting.legacyRenderRetryUsed,unconfirmedRetryUsed=!!setting.unconfirmedRetryUsed,
       challengeReloadedAt=Number(setting.challengeReloadedAt)||0,loginReopened=!!setting.loginReopened,
-      emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,submissionVersion=setting.loginSubmissionVersion,
+      emptyFormSince=0,idleSubmittedSince=0,rejectedSince=0,notAttemptedRefunds=0,submissionVersion=setting.loginSubmissionVersion,
       notified=false,loops=0,nextReadAt=0,nextCookieCheckAt=0,waitingReason=null,readSlot=null,
       challengeObserved=false,riskObserved=false,lastChallengeObservation=0,lastRiskObservation=0,
       unconfirmedKey='',unconfirmedSince=0,
@@ -1328,18 +1570,39 @@ export class LoginRecovery {
     const legacySubmitted=setting.submitted===true&&setting.owned===true&&!!setting.tabId&&
       setting.loginSubmissionVersion===undefined;
     // A legacy in-progress login has already used one challenge, even if it
-    // was saved before the round counter existed.
-    if(challengeAttempted&&!challengeRounds)challengeRounds=1;
+    // was saved before the round counter existed. A persisted 0 is a real
+    // post-reset value, not a missing counter.
+    if(challengeAttempted&&!challengeRounds&&setting.challengeRounds===undefined)challengeRounds=1;
     // Old versions persisted only "attempted". Wait before resuming so a
     // result already in flight cannot immediately cause a second drag.
     if(challengeAttempted&&!challengePassed&&!challengeAt){
       challengeAt=this.now();
       await this.remember(profileId,setting.secret,{challengeAttempts,challengeAt,challengeOutcome});
     }
+    // Budget lease: an exhausted round (blocked/unconfirmed/not_attempted)
+    // older than the lease starts over instead of waiting forever. This is
+    // the exit for the SY0002 d3471004 state (unconfirmed, attempts=3).
+    // submitted is kept: the form-stalled reload or a fresh attempt in
+    // canAttempt moves the login forward from here.
+    if(challengeBudgetLeaseExpired({challengeAttempted,challengePassed,challengeOutcome,challengeAttempts,
+      challengeRounds,challengeAt,unconfirmedRetryUsed,loginRejected:setting.loginRejected,
+      unconfirmedSessionVerified:setting.unconfirmedSessionVerified,unconfirmedChallengeCleared:setting.unconfirmedChallengeCleared},this.now())){
+      // Clear the attempted/passed/hidden markers too: leaving attempted=true
+      // with an empty outcome parks the loop (canAttempt needs passed, retry
+      // needs a spent outcome), which is how d3471004 stayed stuck after the
+      // first lease reset on SY0002.
+      challengeRounds=0;challengeAttempts=0;challengeOutcome='';challengeKey='';
+      challengeAttempted=false;challengePassed=false;challengeHidden=false;
+      challengeReloaded=false;challengeReloadedAt=0;loginReopened=false;unconfirmedRetryUsed=false;
+      this.logEvent({event:'challenge_budget_lease_reset',profileId,gate:'challenge_budget',status:'lease_expired'});
+      await this.remember(profileId,setting.secret,{challengeRounds,challengeAttempts,challengeOutcome,
+        challengeKey,challengeAttempted,challengePassed,challengeHidden,
+        challengeReloaded,challengeReloadedAt,loginReopened,unconfirmedRetryUsed:false});
+    }
     const finish=async candidate=>{
       const active=await this.settings(profileId);
       if(active?.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
-      if(hasPendingLoginVerification(active))return this.acceptCandidate({candidate,state,auth,profileId,setting:active,port,
+      if(hasPendingLoginVerification(active,this.now()))return this.acceptCandidate({candidate,state,auth,profileId,setting:active,port,
         closeLoginPage:false,verificationVisible:true,preserveGeneration:true});
       let clear=false;
       try{clear=await this.challengeScopeClear(port,await this.pages(port));}catch{}
@@ -1407,7 +1670,8 @@ export class LoginRecovery {
         continue;
       }
       if(waitingReason?.security&&!submitted)this.setStatus(waitingReason.waitReason);
-      let pages=await this.pages(port),page=pages.find(item=>item.id===tabId);
+      let pages=seededPages||await this.pages(port);seededPages=null;
+      let page=pages.find(item=>item.id===tabId);
       if(page&&!isLoginPage(page))page=null;
       // Once a login has a recorded tab, another pre-existing tab is not a
       // replacement. Observe the account while the original is unavailable,
@@ -1572,6 +1836,7 @@ export class LoginRecovery {
                 continue;
               }
               this.setStatus('正在恢复聚水潭登录');
+              this.logEvent({event:'login_page_reopened',profileId,gate:'recovery',status:'form_stalled_reload'});
               try{await cdp.send('Page.reload',{},8000);}catch{
                 this.setStatus('登录页面刷新失败，需要处理');
                 await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
@@ -1600,6 +1865,9 @@ export class LoginRecovery {
             if(current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret||
               !activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
             await this.remember(profileId,setting.secret,{loginRejected:view.reason});
+            this.logEvent({event:'login_rejected',profileId,gate:'rejection',code:view.reason,status:this.status});
+            await this.captureScene({profileId,event:'login_rejected',gate:'rejection',
+              reasonCode:view.reason,page:{cdp,url:page.url}});
             throw Object.assign(new Error(REJECTED_LOGIN_MESSAGES[view.reason]),{code:'AUTH'});
           }
           if(view?.kind==='rejected'){
@@ -1677,7 +1945,23 @@ export class LoginRecovery {
             }
             }
           }
-          let attemptedNow=false,retry=false,unconfirmedRetry=false,cookie=null;
+          let attemptedNow=false,retry=false,unconfirmedRetry=false,cookie=null,expiredReclassified=false;
+          // An explicitly expired slider ("验证超时，请关闭后重试") can never
+          // complete, and the unconfirmed compensation below refuses expired
+          // images, so unconfirmed+expired parked forever (SY0002 d3471004:
+          // drag verdict missing, image timed out, no path fired). The
+          // platform itself declares the attempt dead; reclassify it as
+          // blocked so the existing cookie-absent-gated retry refreshes the
+          // image and drags the fresh one. Compensation already spent
+          // (unconfirmedRetryUsed) keeps its stricter rules.
+          if(maintenanceReady&&challenge&&snapshot.expired&&challengeAttempted&&!challengePassed&&
+            ['pending','unconfirmed'].includes(challengeOutcome)&&!unconfirmedRetryUsed&&
+            challengeRounds<MAX_LOGIN_CHALLENGES){
+            challengeOutcome='blocked';expiredReclassified=true;
+            this.logEvent({event:'challenge_expired_reclassified',profileId,gate:'challenge',
+              code:'blocked',status:'expired_unconfirmed'});
+            await this.remember(profileId,setting.secret,{challengeOutcome});
+          }
           const unconfirmedVisible=maintenanceReady&&challenge&&challengeAttempted&&!challengePassed&&
             ['pending','unconfirmed'].includes(challengeOutcome)&&!unconfirmedRetryUsed&&
             challengeRounds<MAX_LOGIN_CHALLENGES&&challengeAttempts<MAX_LOGIN_ATTEMPTS&&isOwnedLoginForm(page)&&
@@ -1720,6 +2004,7 @@ export class LoginRecovery {
               challengeReloaded=true;challengeReloadedAt=this.now();submitted=false;
               await this.remember(profileId,setting.secret,{challengeReloaded,challengeReloadedAt,submitted});
               this.setStatus('验证未通过，正在刷新页面确认');
+              this.logEvent({event:'login_page_reopened',profileId,gate:'challenge',code:'blocked',status:'reload'});
               try{await cdp.send('Page.reload',{},8000);}catch{}
               continue;
             }
@@ -1758,16 +2043,33 @@ export class LoginRecovery {
             await this.remember(profileId,setting.secret,{challengeAttempted,challengePassed,challengeHidden,challengeKey,
               challengeRounds,challengeAttempts,challengeAt,challengeOutcome,challengeReason,legacyRenderRetryUsed,challengeReloaded,challengeReloadedAt});
             this.setStatus('正在验证聚水潭登录');
+            // A retry that exists only because an expired unconfirmed image
+            // was reclassified keeps the compensation-grade gates (cookie
+            // absent, other challenges clear, strict frame scope, idle
+            // worker) while still refreshing the dead image first.
+            const strictRetry=retry&&expiredReclassified;
             const result=await this.verifyRenderedChallenge({cdp,page,port,origin,snapshot,state,auth,profileId,setting,signal,
-              requireAbsent:legacyRetry||unconfirmedRetry,refreshBeforeAttempt:!unconfirmedRetry,
-              requireIdleWorker:unconfirmedRetry,strictFrameScope:unconfirmedRetry});
+              requireAbsent:legacyRetry||unconfirmedRetry||strictRetry,refreshBeforeAttempt:!unconfirmedRetry,
+              requireIdleWorker:unconfirmedRetry||strictRetry,strictFrameScope:unconfirmedRetry||strictRetry,
+              bringToFront:!legacyRetry});
             check();
             challengeKey=result.key||challengeKey;challengeAt=this.now();
             // A late result from the old request can overlap this compensation.
             // Only the subsequent same-account shop read confirms the session.
             challengeOutcome=unconfirmedRetry?'unconfirmed':result.status;
             challengeReason=result.status==='not_attempted'&&typeof result.reason==='string'?result.reason.slice(0,120):'';
-            await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason});
+            // A page that never rendered dispatched no drag, so it must not
+            // burn the attempt budget (SY0002: hidden Bit window consumed
+            // all 3 attempts as not_attempted and parked until the lease).
+            // Refund bounded times per run; a restart loses the counter in
+            // the conservative direction.
+            if(result.status==='not_attempted'&&['验证页面尚未显示','后台验证页面无法渲染'].includes(result.reason)&&
+              notAttemptedRefunds<5&&challengeAttempts>0){
+              notAttemptedRefunds++;challengeAttempts--;
+            }else if(result.status!=='not_attempted')notAttemptedRefunds=0;
+            await this.remember(profileId,setting.secret,{challengeKey,challengeOutcome,challengeAt,challengeReason,challengeAttempts});
+            this.logEvent({event:'challenge_attempt',profileId,gate:'challenge',code:challengeOutcome,
+              status:result.status,reason:challengeReason});
             if(result.status==='passed'&&!unconfirmedRetry){
               maintenanceReady=true;
               challengePassed=true;loops=0;nextReadAt=0;waitingReason=null;readSlot=null;
@@ -1789,16 +2091,23 @@ export class LoginRecovery {
             (challengeOutcome!=='blocked'||(challengeReloaded&&this.now()-challengeReloadedAt>=8000))){
             notified=true;this.setStatus(challengeOutcome==='blocked'?'聚水潭登录验证未通过，需要处理':
               challengeOutcome==='not_attempted'&&challengeReason?'自动验证未执行：'+challengeReason:'聚水潭登录验证未确认，需要处理');
-            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+            const detail=await this.captureScene({profileId,
+              event:challengeOutcome==='blocked'?'challenge_blocked':'challenge_unconfirmed',
+              gate:'challenge_budget',reasonCode:challengeOutcome,page:{cdp,url:page.url}});
+            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status,detail);
           }
           if(!attemptedNow&&challenge&&challengeRounds>=MAX_LOGIN_CHALLENGES&&challengePassed&&
             (challengeHidden||(snapshot.key&&challengeKey&&snapshot.key!==challengeKey))&&!notified){
             notified=true;this.setStatus('聚水潭出现多次登录验证，需要处理');
-            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+            const detail=await this.captureScene({profileId,event:'challenge_rounds_exhausted',
+              gate:'challenge_budget',reasonCode:challengeOutcome,page:{cdp,url:page.url}});
+            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status,detail);
           }
           if(!attemptedNow&&advancedPrompt&&challengeRounds>=MAX_LOGIN_CHALLENGES&&!notified){
             notified=true;this.setStatus('聚水潭出现多次登录验证，需要处理');
-            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
+            const detail=await this.captureScene({profileId,event:'challenge_rounds_exhausted',
+              gate:'challenge_budget',reasonCode:challengeOutcome,page:{cdp,url:page.url}});
+            await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status,detail);
           }
           if(challenge&&!this.runSliderAttempt&&!notified){
             notified=true;this.setStatus('等待聚水潭登录验证');

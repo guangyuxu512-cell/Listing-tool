@@ -23,6 +23,10 @@ export class VendorApi {
     if(!(write?WRITE_PATHS:image?IMAGE_PATHS:READ_PATHS).has(path) || ((write||image) && method!=='POST'))throw new Error('不支持的聚水潭请求');
     const suffix=query?'?'+new URLSearchParams(Object.entries(query).filter(([,v])=>v!==undefined&&v!==null).map(([k,v])=>[k,String(v)])):'';
     let response;
+    // 'path' is a fixed allowlisted operation. Never persist query parameters or bodies.
+    const started=Date.now();
+    const failure=error=>Object.assign(error,{requestSummary:{operation:path.split('/').at(-1),
+      httpStatus:response?.status||0,elapsedMs:Date.now()-started}});
     const timing=requestTiming(this.fetcher,write||image?90000:25000,signal);
     try {response=await this.fetcher('https://gyl.scm121.com'+path+suffix,{method,redirect:'error',...timing,
       headers:{...this.headers,...(body===undefined?{}:{'Content-Type':'application/json'})},
@@ -31,20 +35,20 @@ export class VendorApi {
       // A cancellation can race a request already sent to 聚水潭. Only an
       // explicit transport guarantee that it was not sent permits replay.
       if(cause?.beforeRequest)throw cause;
-      if(!write&&isVendorFatal(cause))throw cause;
+      if(!write&&isVendorFatal(cause))throw failure(cause);
       if(cause?.code==='VENDOR_PAUSE'){if(write)cause.uncertain=true;throw cause;}
       if(write){
         const error=new Error('请求结果待确认，请勿重复提交');error.uncertain=true;
         if(signal?.aborted||cause?.code==='STOPPED')error.code='STOPPED';
-        throw error;
+        throw failure(error);
       }
       if(signal?.aborted||cause?.code==='STOPPED')throw Object.assign(new Error('已停止'),{code:'STOPPED'});
-      throw Object.assign(new Error('聚水潭连接失败'),{code:'VENDOR_NETWORK'});
+      throw failure(Object.assign(new Error('聚水潭连接失败'),{code:'VENDOR_NETWORK'}));
     }
     if(response.status===429){const error=vendorRateLimitError();error.uncertain=write;throw error;}
     if(!response.ok){const error=new Error('聚水潭请求失败（'+response.status+'）');
       error.code=!write&&response.status>=500?'VENDOR_NETWORK':String(response.status);
-      error.uncertain=write&&(response.status>=500||response.status===401);throw error;}
+      error.uncertain=write&&(response.status>=500||response.status===401);throw failure(error);}
     let result;try{result=await response.json();}catch{const error=new Error('聚水潭返回格式无效');error.uncertain=write;throw error;}
     if(result?.success!==true){
       if(isVendorRateLimited(result)){

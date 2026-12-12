@@ -20,10 +20,11 @@ export class SessionObserver {
     onExpired = () => {}, onValidated = () => {}, observationEpoch = () => 0, hasPendingVerification = () => false,
     reserveExpiredObservation = () => () => {}, onExpiredObserved = () => true, onExpiredObservationUnknown = () => false,
     now = () => Date.now(), intervalMs = PROBE_INTERVAL, busyRetryMs = BUSY_RETRY, sleep = delay, observationWaitMs = 250,
-    observationDeadlineMs = 5000}) {
+    observationDeadlineMs = 5000, loginEvents = null, failureScenes = null}) {
     Object.assign(this, {store, vendorAuth, windows, queue, boundProfile, isBusy, readShops, onExpired,onValidated,
       observationEpoch,hasPendingVerification,reserveExpiredObservation,onExpiredObserved,onExpiredObservationUnknown,
-      now, intervalMs, busyRetryMs,sleep,observationWaitMs,observationDeadlineMs});
+      now, intervalMs, busyRetryMs,sleep,observationWaitMs,observationDeadlineMs,loginEvents,failureScenes});
+    this.forbiddenStreak = 0; this.lastSceneStatus = '';
     this.closed = false; this.timer = null; this.pending = null; this.profileId = ''; this.secret = ''; this.generation = 0;
     this.profileGeneration = 0; this.eventGeneration = 0; this.lastEventStatus = '';
     this.refreshRequested = false;
@@ -107,7 +108,17 @@ export class SessionObserver {
         await this.readShops(auth);
         return {status:'valid',auth,epoch,observedAt:new Date(this.now()).toISOString()};
       } catch (error) {
-        const status=sessionObservation(error);
+        let status=sessionObservation(error);
+        // A single 403 can be a transient permission blip: stay unknown and
+        // re-probe in 30 seconds. Two in a row with the shop read failing
+        // mean the saved login is no longer accepted: treat as expired and
+        // let the fenced recovery path run.
+        let forbiddenOnce=false;
+        if(String(error?.code||'')==='403'){
+          this.forbiddenStreak++;
+          if(this.forbiddenStreak>=2)status='expired';
+          else forbiddenOnce=true;
+        }else this.forbiddenStreak=0;
         // Reserve synchronously as soon as a real read reports expiration.
         // Binding validation happens below, while writes for this window wait.
         if(status==='expired'&&auth?.accountKey){
@@ -123,7 +134,7 @@ export class SessionObserver {
             try{this.onExpiredObservationUnknown(auth,{profileId:before.id,secret:before.secret});}catch{}
           }
         }
-        return {status,auth,observedAt:new Date(this.now()).toISOString()};
+        return {status,auth,code:String(error?.code||''),forbiddenOnce,observedAt:new Date(this.now()).toISOString()};
       }
     };
     try {
@@ -202,6 +213,19 @@ export class SessionObserver {
       else if(result?.status==='expired'&&this.lastEventStatus==='valid')
         this.windows.observe(after.id, 'unknown', null);
     } catch { /* status persistence must not prevent login recovery */ }
+    if(result?.status==='valid')this.forbiddenStreak=0;
+    const published=result?.status||'unknown';
+    if(published!==this.lastSceneStatus){
+      this.lastSceneStatus=published;
+      try{this.loginEvents?.append({event:'session_observation',profileId:after.id,gate:'session_observer',
+        code:result?.code||'',status:published});}catch{}
+      if(published==='expired'||published==='needs_verification'){
+        try{await this.failureScenes?.capture({profileId:after.id,
+          event:published==='expired'?'session_expired':'session_needs_verification',
+          gate:'session_observer',reasonCode:result?.code||'',status:published});}catch{}
+      }
+    }
+    if(result?.forbiddenOnce)return 'busy';
     if(result?.status==='expired' && result.auth) {
       // Do not hold the shared probe queue while a user verifies a login.
       // The encrypted binding is rechecked again by the recovery service.

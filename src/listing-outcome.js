@@ -5,6 +5,7 @@ export function uncertainResult(message,cause){
   const paused=isVendorFatal(cause);
   const error=new Error(paused?message+'。'+cause.message:message);
   error.uncertain=true;
+  if(cause?.requestSummary)error.requestSummary=cause.requestSummary;
   if(paused){
     error.code=cause.code;
     if(cause.rateLimited===true)error.rateLimited=true;

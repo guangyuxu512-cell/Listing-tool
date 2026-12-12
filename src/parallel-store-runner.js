@@ -7,6 +7,8 @@ import {writeJournal} from './journal-store.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {stopReason as describeStop,manualStopReason,isAutoRetryReason,isSharedAccountStop,nextQuotaReset} from './job-stop-reason.js';
 import {snapshotResumePlan,queuedRound,validateResumeRoute} from './resume-plan.js';
+import {retryAt} from './item-retry.js';
+import {mediaCache} from './product-media.js';
 
 const idPattern=/^\d{1,32}$/;
 const taskKey=task=>JSON.stringify([String(task.shopId),String(task.productId)]);
@@ -25,6 +27,7 @@ export class ParallelStoreRunner {
     this.persistedStates=new Map();
     this.taskIndexes=new Map();
     this.shopTaskIndexes=new Map();
+    this.shopMedia=new Map();
     this.stopSignal=new AbortController();this.waitSignal=new AbortController();this.manualStop=false;this.pauseReason=null;
   }
 
@@ -99,7 +102,7 @@ export class ParallelStoreRunner {
         throw new Error('原上架任务与当前账号不一致');
       validateResumeRoute(previous,prepared);
       this.job=structuredClone(previous);this.job.status='running';
-      delete this.job.finishedAt;delete this.job.stopReason;
+      delete this.job.finishedAt;delete this.job.stopReason;delete this.job.nextRetryAt;
     }else{
       const id=randomUUID();
       this.job={version:1,id,accountKey:input.auth.accountKey||'',saleType,status:'running',createdAt:new Date().toISOString(),
@@ -130,16 +133,22 @@ export class ParallelStoreRunner {
       for(const [shop,pause] of Object.entries(this.job.storePauses))
         if(Date.parse(pause.resumeAt)<=this.now())delete this.job.storePauses[shop];
       const blocked=Object.keys(this.job.storePauses);
-      const round=queuedRound(prepared,this.job,{excludeShops:blocked});
+      const round=queuedRound(prepared,this.job,{excludeShops:blocked,now:this.now()});
       if(!round.plan.length){
         if(!this.job.tasks.some(task=>task.status==='queued'))break;
-        const pauses=Object.values(this.job.storePauses).filter(pause=>Number.isFinite(Date.parse(pause.resumeAt)));
-        if(!pauses.length)throw new Error('未执行任务无法匹配原店铺');
-        const next=Math.min(...pauses.map(pause=>Date.parse(pause.resumeAt)));
-        this.pauseReason=pauses.find(pause=>Date.parse(pause.resumeAt)===next).reason;
+        const waiting=this.job.tasks.filter(task=>task.status==='queued').map(task=>{
+          const quota=this.job.storePauses[String(task.shopId)];
+          return quota?{at:Date.parse(quota.resumeAt),reason:quota.reason}:{at:retryAt(task),reason:task.itemRetry.reason};
+        });
+        const next=Math.min(...waiting.map(row=>row.at));
+        if(!Number.isFinite(next))throw new Error('未执行任务无法匹配重试时间');
+        this.pauseReason=waiting.find(row=>row.at===next).reason;
         this.job.status='waiting';this.job.lastPauseReason=this.pauseReason;this.job.nextRetryAt=new Date(next).toISOString();this.save();
-        for(const target of plan.filter(target=>blocked.includes(String(target.shop.id))))
-          this.progress(target,{current:this.pauseReason.message+'，次日自动继续'});
+        for(const target of plan){
+          const quota=this.job.storePauses[String(target.shop.id)];
+          const item=this.job.tasks.find(task=>task.status==='queued'&&String(task.shopId)===String(target.shop.id));
+          if(item)this.progress(target,{current:quota?quota.reason.message+'，次日自动继续':item.message});
+        }
         try{await this.sleep(Math.max(1,next-this.now()),this.waitSignal.signal);}catch(error){if(this.waitSignal.signal.aborted)break;throw error;}
         if(this.waitSignal.signal.aborted)break;
         this.job.status='running';delete this.job.nextRetryAt;delete this.job.stopReason;this.save();
@@ -149,8 +158,8 @@ export class ParallelStoreRunner {
       await this.runRound(input,round);
       if(this.manualStop)break;
       if(!this.stopRequested && !this.job.tasks.some(task=>task.status==='queued'))break;
-      if(!this.stopRequested && this.job.tasks.filter(task=>task.status==='queued')
-        .every(task=>this.job.storePauses[String(task.shopId)]))continue;
+      if(!this.stopRequested&&!this.pauseReason&&this.job.tasks.filter(task=>task.status==='queued')
+        .every(task=>this.job.storePauses[String(task.shopId)]||task.itemRetry))continue;
       if(!this.pauseReason){
         this.pauseReason=describeStop(Object.assign(new Error('店铺工作进程中断'),{code:'WORKER_INTERRUPTED'}));
       }
@@ -176,6 +185,7 @@ export class ParallelStoreRunner {
       }
       this.job.status='running';delete this.job.nextRetryAt;delete this.job.stopReason;this.save();
     }
+    this.shopMedia.clear();delete this.job.nextRetryAt;
     this.job.status=this.manualStop||this.stopRequested||this.job.tasks.some(task=>task.status==='queued')?'stopped':'finished';
     if(this.pauseReason&&this.job.status==='stopped')this.job.stopReason=this.pauseReason;
     if(this.manualStop)this.job.autoResume=false;
@@ -212,7 +222,8 @@ export class ParallelStoreRunner {
         const notifyJournal=()=>{
           try{this.mergeWorker(shopId,workerDirectory);}catch(error){this.failure=error;this.stop(error);}
         };
-        const worker=this.workerFactory({script:this.script,directory:workerDirectory,
+        if(!this.shopMedia.has(shopId))this.shopMedia.set(shopId,mediaCache());
+        const worker=this.workerFactory({script:this.script,directory:workerDirectory,mediaCache:this.shopMedia.get(shopId),
           acquireCarrier:this.acquireCarrier,tryAcquireCarrier:this.tryAcquireCarrier,vendorFetch:this.vendorFetch,
           onProgress:data=>this.progress(target,data),onCheck:this.onCheck,onRecover:this.onRecover,onVerification:this.onVerification,
           onVerificationFailure:this.onVerificationFailure,onJournal:notifyJournal,onRateLimited:()=>{
@@ -226,6 +237,7 @@ export class ParallelStoreRunner {
           // A stopped worker must not leave an in-flight write looking queued
           // even if it exited before recording its final state.
           this.mergeWorker(shopId,workerDirectory,{crashed:job?.status==='stopped',forceSave:true});
+          if(!job?.tasks?.some(row=>row.status==='queued'))this.shopMedia.delete(shopId);
           if(job?.status==='stopped'){
             const item=(job.tasks||[]).find(task=>/频繁|登录已失效|账号已切换|安全验证|安全认证/.test(task.message||''));
             if(job.stopReason?.kind==='quota'){

@@ -91,6 +91,25 @@ test('详情 1020200 时浏览器未打开，保留原始错误等待恢复',asy
   assert.equal((await (await transport.fetcher(detail,detailRead)).json()).code,1020200);
 });
 
+test('窗口未打开时详情验证临时开窗，会话结束关窗',async()=>{
+  let opened=0,windowClosed=0,sessionClosed=0,reads=0;
+  const session={account:{key:'account'},port:1234,fetch:async()=>{reads++;return success();},
+    close:()=>sessionClosed++};
+  const create=createVendorFetcher({store,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({}),
+      open:async id=>{assert.equal(id,'profile-a');opened++;return 1234;},
+      close:async id=>{assert.equal(id,'profile-a');windowClosed++;}}),
+    fetchDirect:async()=>challenge(),
+    openSession:async port=>{assert.equal(port,1234);return session;}});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal(opened,0);
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(opened,1);assert.equal(reads,1);
+  transport.close();assert.equal(sessionClosed,1);
+  await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(windowClosed,1);
+});
+
 test('详情需要浏览器时核对绑定账号，拒绝复用其他账号',async()=>{
   for(const code of [10209998,1020200]){
     let closed=0;
@@ -129,4 +148,42 @@ test('只有商品详情明确要求验证时才复用正确账号的浏览器�
   await session.onVerificationFailure('unconfirmed');
   assert.deepEqual(notice,{name:'窗口 A',reason:'unconfirmed'});
   transport.close();assert.equal(closed,1);
+});
+
+test('验证成功后存回页面新凭证并直发复核，随后关浏览器会话',async()=>{
+  let closed=0,directCalls=0,saved=null;const outcomes=[];
+  const storeWithSecret={read:async()=>({vendor:{profileId:'profile-a',profileName:'窗口 A',secret:'saved-secret'}})};
+  const session={account:{key:'account'},port:1234,fetch:async()=>success(),close:()=>closed++,
+    freshAuth:async()=>({token:'rotated-token',gwfp:'g2',accountKey:'account'})};
+  const create=createVendorFetcher({store:storeWithSecret,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({'profile-a':1234})}),
+    fetchDirect:async()=>{directCalls++;return directCalls===1?challenge():success();},
+    openSession:async()=>session,
+    saveLiveAuth:async args=>{saved=args;return args.auth;},
+    recordDetailOutcome:event=>outcomes.push(event)});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(saved.profileId,'profile-a');
+  assert.equal(saved.expectedSecret,'saved-secret');
+  assert.equal(saved.auth.token,'rotated-token');
+  assert.equal(directCalls,2);
+  assert.equal(closed,1);
+  assert.deepEqual(outcomes.map(item=>[item.channel,item.code]),
+    [['direct','10209998'],['browser','ok'],['direct_recheck','ok']]);
+});
+
+test('直发复核仍被风控时保留浏览器成功结果',async()=>{
+  let closed=0,directCalls=0;
+  const storeWithSecret={read:async()=>({vendor:{profileId:'profile-a',secret:'saved-secret'}})};
+  const session={account:{key:'account'},port:1234,fetch:async()=>success(),close:()=>closed++,
+    freshAuth:async()=>({token:'rotated-token',gwfp:'g2',accountKey:'account'})};
+  const create=createVendorFetcher({store:storeWithSecret,vendorPacer:pacer,
+    bitService:async()=>({ports:async()=>({'profile-a':1234})}),
+    fetchDirect:async()=>{directCalls++;return challenge();},
+    openSession:async()=>session,
+    saveLiveAuth:async args=>args.auth});
+  const transport=await create({accountKey:'account'},{onVerification:()=>{},verification:{}});
+  assert.equal((await (await transport.fetcher(detail,detailRead)).json()).success,true);
+  assert.equal(directCalls,2);
+  assert.equal(closed,1);
 });

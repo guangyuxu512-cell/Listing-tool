@@ -484,3 +484,29 @@ test('失效探测的超时绑定读取迟到时，不覆盖随后已确认的�
   assert.equal(f.monitor.secret,'different');assert.equal(loginObservationEpoch(a,f.account.key),epoch);
   clearExpiredLogin(a,f.account.key,'different',epoch,f.nextToken);f.monitor.close();
 });
+
+test('单次 403 判未知并要求 30 秒复探，连续两次 403 判失效走恢复',async()=>{
+  const f=fixture(async()=>{throw Object.assign(new Error('forbidden'),{code:'403'});});
+  let expired=0;
+  f.monitor.vendorAuth=async()=>({accountKey:'account-a'});
+  f.monitor.onExpired=()=>expired++;
+  assert.equal(await f.monitor.check(),'busy');
+  assert.equal(f.rows.get(a).status,'unknown');
+  assert.equal(expired,0);
+  await f.monitor.check();
+  assert.equal(f.rows.get(a).status,'expired');
+  assert.equal(expired,1);
+});
+
+test('403 之间夹一次成功读取则计数清零',async()=>{
+  let fail=true;
+  const f=fixture(async()=>{if(fail)throw Object.assign(new Error('forbidden'),{code:'403'});return [];});
+  await f.monitor.check();
+  assert.equal(f.rows.get(a).status,'unknown');
+  fail=false;
+  await f.monitor.check();
+  assert.equal(f.rows.get(a).status,'valid');
+  fail=true;
+  await f.monitor.check();
+  assert.equal(f.rows.get(a).status,'unknown');
+});

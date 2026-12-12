@@ -41,6 +41,8 @@ import {RemoteTaskView} from './remote-task-view.js';
 import {selectionCloud} from './selection-cache.js';
 import {restoreResumePlan} from './resume-plan.js';
 import {stopReason as describeStop,manualStopReason} from './job-stop-reason.js';
+import {createLoginEventLog} from './login-events.js';
+import {createFailureSceneRecorder} from './failure-scene.js';
 import {writeJournal} from './journal-store.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import path from 'node:path';
@@ -128,9 +130,22 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
+  const userDataDirectory=notificationStore.file?path.dirname(notificationStore.file):process.cwd();
+  const loginEvents=createLoginEventLog({file:path.join(userDataDirectory,'login-events.jsonl')});
+  const failureScenes=createFailureSceneRecorder({directory:path.join(userDataDirectory,'failure-scenes'),
+    readSetting:async profileId=>(await notificationStore.read()).autoLogin?.[profileId]||null,
+    readEventsTail:count=>loginEvents.tail(count)});
+  const captureJobStopScene=async (reason,profileId)=>{
+    if(!['authorization','verification'].includes(reason?.kind))return;
+    try{
+      loginEvents.append({event:'job_stopped',profileId,gate:reason.kind,code:reason.code||'',status:reason.message||''});
+      await failureScenes.capture({profileId,event:'job_stopped',gate:reason.kind,
+        reasonCode:reason.code||'',status:reason.message||''});
+    }catch{}
+  };
   const boundProfileId=String(boundProfile?.id||'').toLowerCase();
   const allowedRetryProfile=id=>!boundProfileId||String(id).toLowerCase()===boundProfileId;
-  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,
+  const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,loginEvents,failureScenes,
     allowLegacyRenderRetry:id=>allowedRetryProfile(id)&&!!legacyRenderRetryPermit?.profileId&&!legacyRenderRetryPermit.consumed&&
       String(id).toLowerCase()===legacyRenderRetryPermit.profileId,
     consumeLegacyRenderRetry:id=>{
@@ -157,7 +172,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port),waitForWrite:loginWriteGate,
     recoverLogin:auth=>loginRecovery.recover(auth),
     activeRecovery:auth=>loginRecovery.pendingAccount===auth.accountKey?loginRecovery.pending:null});
-  if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,
+  if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,loginEvents,failureScenes,
     hasPendingVerification:id=>{
       const login=notificationStore.readCurrent().autoLogin?.[id];
       const state=store.readCurrent(),saved=JSON.parse(store.decrypt(state.vendor?.secret||'')),account=identity(saved.token);
@@ -196,7 +211,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     }catch{return false;}
   };
   const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,mayAutoVerify,
-    waitForWrite:loginWriteGate,
+    waitForWrite:loginWriteGate,failureScenes,recordDetailOutcome:event=>loginEvents.append(event),
     recoverLogin:(auth,binding)=>loginRecovery.recover(auth,binding,{platformExpired:true}),currentLogin:()=>loginRecovery.current,
     onSessionStatus:(status,auth,binding)=>sessionObserver?.observe(status,{...binding,accountKey:auth?.accountKey,token:auth?.token})});
   const vendorFetcher=async (...args)=>{await vendorPacerReady;return openVendorFetcher(...args);};
@@ -220,18 +235,19 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try{return await work(transport.fetcher);}finally{transport.close();}
   }
 
-  async function notifyVerificationFailure(name,reason) {
+  async function notifyVerificationFailure(name,reason,detail=null) {
     const settings=(await notificationStore.read()).feishu;
     if(!settings?.enabled)return;
     await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
-      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name,reason)});
+      signingSecret:notificationStore.decrypt(settings.signingSecret),text:verificationFailureText(name,reason,detail)});
   }
 
-  async function notifyLoginFailure(name) {
+  async function notifyLoginFailure(name,status,detail=null) {
     const settings=(await notificationStore.read()).feishu;
     if(!settings?.enabled)return;
     await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
-      signingSecret:notificationStore.decrypt(settings.signingSecret),text:loginFailureText(name)});
+      signingSecret:notificationStore.decrypt(settings.signingSecret),
+      text:loginFailureText(name,{status:status||detail?.status,sceneId:detail?.sceneId,scenePath:detail?.scenePath,reasonCode:detail?.reasonCode})});
   }
 
   async function notifyCompletion(job, name) {
@@ -307,6 +323,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         shopId:t.shopId,shopName:t.shopName,productId:t.productId,title:t.title,status:t.status,message:t.message,
         carrierFallback:!!t.carrierFallback,result:t.result||null}));
       const reason=finished.stopReason||null;
+      await captureJobStopScene(reason,vendor.profileId);
       const result=error ? {status:'error',error:safeMessage(error),stopReason:reason,tasks} :
         {status:job.status,stopReason:reason,tasks};
       if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
@@ -488,6 +505,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         if(release&&file&&job){try{
           if(journalRevision(directory)===expectedRevision){job.status='stopped';job.stopReason=reason;writeJournal(file,job);}
         }catch{}}
+        await captureJobStopScene(reason,resumeContext?.profileId||'');
         resumeNotice(sender,'waiting',reason.message+'，稍后自动重试');scheduleResume(sender);
       }
     }finally{

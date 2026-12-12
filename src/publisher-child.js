@@ -110,7 +110,7 @@ async function start(input){
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
       onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>{
         if(isSharedAccountStop(error))manager.stopOthers(adapter,error);
-      },sharedChecks,lastAttemptByShop,productCache});
+      },sharedChecks,lastAttemptByShop,productCache,shopMedia:options.mediaCache});
     adapter={run:value=>storeRunner.run(value.prepared),stop:reason=>storeRunner.stop(reason)};
     return adapter;
     };

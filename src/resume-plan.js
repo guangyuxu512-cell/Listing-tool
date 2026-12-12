@@ -1,6 +1,7 @@
 import {carrierKey,pendingTasks,sameAccount} from './pending.js';
 import {streamListingResults} from './listing-selection.js';
 import {validListingPackage} from './listing-package.js';
+import {retryAt} from './item-retry.js';
 
 const key=(shopId,productId)=>JSON.stringify([String(shopId),String(productId)]);
 const pendingState=new Set(['uncertain','watching','submitting','upserting']);
@@ -23,17 +24,28 @@ export function snapshotResumePlan(prepared){
 
 // The parent owns the complete, stable task list. A later round is built only
 // from records still queued; terminal and uncertain tasks can never be sent.
-export function queuedRound(prepared,job,{excludeShops=[]}={}){
+export function queuedRound(prepared,job,{excludeShops=[],now=Infinity}={}){
   const excluded=new Set(excludeShops.map(String));
-  const queued=new Set((job.tasks||[]).filter(task=>task.status==='queued'&&!excluded.has(String(task.shopId)))
-    .map(task=>key(task.shopId,task.productId)));
+  const queued=new Map();
+  for(const task of job.tasks||[]){
+    if(task.status!=='queued'||excluded.has(String(task.shopId)))continue;
+    if(task.progressId||task.receiptSubmittedAt)
+      throw new Error('未执行商品存在提交记录，请先核对原任务');
+    // Route validation also runs before recovery has released old leases.
+    if(now!==Infinity&&(task.carrierReleasePending||task.carrierLeaseId))
+      throw new Error('上架资料占用尚未释放，请先恢复原任务');
+    if(retryAt(task)<=now)queued.set(key(task.shopId,task.productId),task.itemRetry);
+  }
   const plan=[],results=[];
   for(const target of prepared.plan){
     const shopId=String(target.shop.id),items=target.productIds.filter(id=>queued.has(key(shopId,id)));
     if(!items.length)continue;
     const keep=new Set(items.map(String));
     const source=prepared.results.find(row=>String(row.shopId)===shopId);
-    const reports=(source?.reports||[]).filter(row=>keep.has(String(row.id)));
+    const reports=(source?.reports||[]).filter(row=>keep.has(String(row.id))).map(row=>{
+      const itemRetry=queued.get(key(shopId,row.id));
+      return itemRetry?{...row,itemRetry}:row;
+    });
     if(reports.length!==keep.size)throw new Error('未执行商品的原始任务记录不完整');
     plan.push({...target,productIds:items});results.push({...source,reports});
   }

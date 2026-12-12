@@ -27,7 +27,7 @@ function setup(id=profile,uid='user',pending=true){
   const exp=Math.floor(Date.now()/1000)+3600,old=jwt(uid,exp),next=jwt(uid,exp+1800),accountKey=identity(old).key;
   const secret=Buffer.from(JSON.stringify({token:old,gwfp:'old'})).toString('base64');
   const store=memory({vendor:{profileId:id,secret}}),credentials=memory({autoLogin:{[id]:{accountKey,
-    pendingLoginVerification:pending,unconfirmedRetryUsed:false,unconfirmedChallengeCleared:false}}});
+    pendingLoginVerification:pending,pendingLoginVerificationAt:Date.now(),unconfirmedRetryUsed:false,unconfirmedChallengeCleared:false}}});
   let probes=0;
   const gate=createLoginWriteGate({store,credentialsStore:credentials,requestProbe:()=>{probes++;},
     sleep:(_ms,_value,options)=>delay(5,undefined,options)});
@@ -132,7 +132,7 @@ test('登录待确认只等待对应窗口，取消和账号变化不会发请�
   await assert.rejects(cancelled,error=>error.code==='STOPPED'&&error.beforeRequest===true);
   await a.credentials.update(s=>{s.autoLogin[a.id].pendingLoginVerification=false;});
   await blocked;assert.equal(ready,true);
-  await a.credentials.update(s=>{s.autoLogin[a.id].pendingLoginVerification=true;});
+  await a.credentials.update(s=>{s.autoLogin[a.id].pendingLoginVerification=true;s.autoLogin[a.id].pendingLoginVerificationAt=Date.now();});
   const changed=a.gate(args);
   await a.store.update(s=>{s.vendor.profileId=otherProfile;});
   await assert.rejects(changed,error=>error.code==='AUTH'&&error.beforeRequest===true);
@@ -144,7 +144,7 @@ test('401 恢复后查询可用，但真正上架写入等待验证清除，其�
   const pacer=createVendorPacer({minGap:0,concurrency:4});
   const transport=await createVendorFetcher({store:a.store,vendorPacer:pacer,bitService:async()=>({}),waitForWrite:a.gate,
     currentLogin:()=>current,recoverLogin:async()=>{
-      await a.credentials.update(s=>{s.autoLogin[a.id].pendingLoginVerification=true;});
+      await a.credentials.update(s=>{s.autoLogin[a.id].pendingLoginVerification=true;s.autoLogin[a.id].pendingLoginVerificationAt=Date.now();});
       current={token:a.next,gwfp:'new',accountKey:a.accountKey};
       await a.store.update(s=>{s.vendor.secret=a.store.encrypt(JSON.stringify(current));});return current;
     },fetchDirect:async(url)=>{
@@ -173,7 +173,7 @@ test('401 恢复后查询可用，但真正上架写入等待验证清除，其�
 test('待发送写入在最终同步检查时遇到新验证，必须等清除后才发送',async()=>{
   const f=setup(profile,'race',false);let writes=0,injected=false;
   const check=f.gate.checkNow;f.gate.checkNow=args=>{
-    if(!injected){injected=true;void f.credentials.update(s=>{s.autoLogin[f.id].pendingLoginVerification=true;});}
+    if(!injected){injected=true;void f.credentials.update(s=>{s.autoLogin[f.id].pendingLoginVerification=true;s.autoLogin[f.id].pendingLoginVerificationAt=Date.now();});}
     return check(args);
   };
   const transport=await createVendorFetcher({store:f.store,bitService:async()=>({}),waitForWrite:f.gate,
