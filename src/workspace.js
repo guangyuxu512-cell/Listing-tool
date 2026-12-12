@@ -14,6 +14,7 @@ import {ListingInspector} from './listing-inspector.js';
 import {assertClosureSource,assertExpectedLibrary,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
+import {createImageCheck} from './listing-image-service.js';
 import {PublisherProcess} from './publisher-process.js';
 import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
 import {pendingTasks,sameAccount,pendingLocks,visibleJob,completedHistory} from './pending.js';
@@ -54,7 +55,7 @@ function profileName(window) {
 }
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
-  claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory,
+  claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
   watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null}) {
   let runner=null;
@@ -328,9 +329,26 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         {status:job.status,stopReason:reason,tasks};
       if(!sender.isDestroyed())sender.send('publisher:finished',{...result,notification});
     };
+    const checkImages=encodeImage&&((request,signal)=>{
+      const task=contextFor(request.jobKey)?.chosen,shopId=String(request.shopId);
+      if(!task?.plan.some(target=>String(target.shop.id)===shopId))throw new Error('图片任务与店铺不匹配');
+      const upload=async (image,active)=>{
+        const state=await store.read(),scope=task.receiptScope||task.resumeJob?.receiptScope;
+        const current=receiptScope({state,accountKey:auth.accountKey,libraryBase:state.cloud.base});
+        if(!scope?.workerId||!state.remote?.workerToken||current?.workerId!==scope.workerId||
+          current.relayBase!==scope.relayBase||current.profileId!==scope.profileId||
+          current.libraryBase!==scope.libraryBase||current.libraryBase!==cloud.base||
+          current.profileId!==vendor.profileId||state.vendor.revision!==vendor.revision)
+          throw new Error('超限图片需要当前窗口、店铺与商品库的有效上架绑定');
+        const client=remoteAgent.clientFactory(scope.relayBase);
+        return client.uploadImageCopy(store.decrypt(state.remote.workerToken),
+          {...image,shopId,libraryBase:scope.libraryBase,profileId:scope.profileId},active);
+      };
+      return createImageCheck({encode:encodeImage,upload})(request,signal);
+    });
     let workerInput=chosen;
     if(publisherScript){
-      runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,
+      runner=new PublisherProcess({script:publisherScript,directory,vendorFetch:transport.fetcher,checkImages,
         mayAutoVerify:()=>mayAutoVerify(vendor.profileId,auth.accountKey),
         acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
@@ -342,7 +360,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
     }else{
       if(chosen.resumeJob)throw new Error('当前版本无法恢复多店任务');
-      runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
+      runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher,checkImages),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
         acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
     }

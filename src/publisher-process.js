@@ -10,8 +10,8 @@ import {stopReason as describeStop} from './job-stop-reason.js';
 // One publishing process per BitBrowser profile. Shared carriers are leased by
 // the parent so independent processes cannot overwrite the same source data.
 export class PublisherProcess {
-  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,mayAutoVerify,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
-    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,mayAutoVerify,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
+  constructor({script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,checkImages,mayAutoVerify,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild=fork}){
+    Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,vendorFetch,checkImages,mayAutoVerify,onProgress,onCheck,onRecover,onJobResult,onVerification,onVerificationFailure,onRateLimited,onJournal,forkChild});
     this.stopRequested=false;this.job=null;this.child=null;
     this.pending=new Map();this.leases=new Map();this.extraJobs=new Map();
   }
@@ -39,6 +39,7 @@ export class PublisherProcess {
     });
   }
   run(input){
+    input={...input,checkImages:!!this.checkImages};
     if(!fs.existsSync(this.script))return Promise.reject(new Error('上架工作进程不存在'));
     const started=Date.now();
     return new Promise((resolve,reject)=>{
@@ -127,6 +128,12 @@ export class PublisherProcess {
         else if(message?.type==='vendor-rate-limited')this.onRateLimited?.();
         else if(message?.type==='verification-failed'){
           Promise.resolve().then(()=>this.onVerificationFailure?.(message.reason)).catch(()=>{}).finally(()=>reply(message.id,true));
+        } else if(message?.type==='check-images'){
+          const controller=new AbortController();this.pending.set(message.id,controller);
+          Promise.resolve().then(()=>this.checkImages(message,controller.signal))
+            .then(value=>reply(message.id,value),error=>reply(message.id,null,{code:error.code||'',
+              message:safeMessage(error).slice(0,140),beforeRequest:true,status:error.status,requestSummary:error.requestSummary}))
+            .finally(()=>this.pending.delete(message.id));
         } else if(message?.type==='vendor-fetch'){
           const controller=new AbortController();this.pending.set(message.id,controller);
           Promise.resolve().then(async()=>{

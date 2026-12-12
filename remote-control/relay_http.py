@@ -9,6 +9,7 @@ from carrier_registry import CarrierRegistry
 from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded
 from receipt_store import MAX_RECEIPT_BODY
 from listing_assets import MAX_IMAGE_BODY
+from image_copies import ImageCopies, COPY_LIMIT
 from listing_packages import ListingPackages
 from scoped_access import PERMISSIONS, ScopedAccess
 from installation_access import InstallationAccess
@@ -19,6 +20,11 @@ class RelayHTTPServer(ThreadingHTTPServer):
     # listener queue while request threads are being started.
     request_queue_size = 64
 
+    def service_actions(self):
+        copies = getattr(self.RequestHandlerClass, 'image_copies', None)
+        if copies:
+            copies.poll()
+
 
 def make_handler(store,admin_key,public_origin,receipts=None):
     carriers=CarrierRegistry(store,ApiError)
@@ -27,6 +33,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
     packages=ListingPackages(store,receipts.policy,public_origin) if receipts is not None else None
     store.packages=packages
     class Handler(BaseHTTPRequestHandler):
+        image_copies = ImageCopies(store, receipts.policy, public_origin) if receipts is not None else None
         def log_message(self,*_):
             pass  # Never log bearer tokens, pairing codes or product payloads.
 
@@ -147,6 +154,14 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 path=API+suffix
             if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
             if packages is not None:
+                if self.command=='POST' and path==API+'/worker/image-copies':
+                    self.image_copies.authorize(self.auth('worker'),self.headers)
+                    content=self.request_bytes(COPY_LIMIT-1)
+                    scope=self.image_copies.authorize(self.auth('worker'),self.headers)
+                    return 201,self.image_copies.upload(scope,content,self.headers.get_content_type()),None
+                if self.command=='GET' and path.startswith(API+'/image-copies/'):
+                    content,media_type=self.image_copies.read(path[len(API+'/image-copies/'):])
+                    return 200,content,media_type
                 if self.command=='POST' and path==API+'/packages':
                     worker=self.auth('ai')
                     return 200,packages.prepare(worker['id'],self.body()),None

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
+import {imageNetworkError} from '../src/listing-image-reader.js';
 import {PublisherProcess} from '../src/publisher-process.js';
 import {PublishingCoordinator} from '../src/coordinator.js';
 import {createVendorPacer} from '../src/vendor-pacer.js';
@@ -18,7 +19,7 @@ const success=data=>new Response(JSON.stringify({success:true,data}),{status:200
 test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
   {timeout:180000,skip:process.platform!=='win32'},async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'production-worker-50-'));
-  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  t.diagnostic('50 店图片模拟记录 '+directory);
   const script=path.join(directory,'publisher-child.cjs');
   esbuild.buildSync({entryPoints:['src/publisher-child.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
     external:['electron','bufferutil','utf-8-validate'],outfile:script,logLevel:'silent'});
@@ -68,7 +69,14 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
     try{await new Promise(resolve=>setTimeout(resolve,5));return await vendor(...args);}
     finally{active--;}
   };
+  const checked=new Map();
   const runner=new PublisherProcess({script,directory,
+    checkImages:async({shopId,entries})=>{
+      assert.ok(entries.every(row=>new URL(row.url).pathname.startsWith('/'+shopId+'-')));
+      const count=(checked.get(shopId)||0)+1;checked.set(shopId,count);
+      if(shopId==='5'&&count===1)throw imageNetworkError('imageRead',504);
+      return entries.map(row=>row.url);
+    },
     acquireCarrier:(key,signal)=>coordinator.acquireCarrier(key,signal),
     tryAcquireCarrier:(key,signal)=>coordinator.tryAcquireCarrier(key,signal),
     vendorFetch:createVendorPacer({minGap:0}).wrap(concurrentVendor),onProgress:value=>{
@@ -85,7 +93,9 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
   }finally{if(prior===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=prior;}
   assert.equal(job.status,'finished');assert.equal(job.tasks.length,50);assert.equal(startedBeforeFirst,50);
   assert.deepEqual(job.tasks.filter(row=>row.status!=='success').map(row=>({shop:row.shopId,status:row.status,message:row.message})),[]);
-  assert.equal(new Set(submitted).size,50);assert.equal(coordinator.carriers.size,0);
+  assert.equal(new Set(submitted).size,50);assert.equal(submitted.length,50);assert.equal(coordinator.carriers.size,0);
+  assert.equal(checked.size,50);assert.equal(checked.get('5'),3);
+  assert.ok(submitted.indexOf('5')>0);
   assert.ok(maxActive>1&&maxActive<=4,`平台请求并发数 ${maxActive}`);
   for(const row of job.tasks)assert.equal(row.result.productId,'posted-'+row.shopId);
 });

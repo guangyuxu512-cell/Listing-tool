@@ -1,4 +1,5 @@
 import {app, BrowserWindow, WebContentsView, ipcMain, safeStorage, dialog, shell, Menu} from 'electron';
+import {encodeListingImage} from './listing-image-encode.js';
 import {closeWorkspaces} from './close-workspaces.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -138,6 +139,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
     carrierPreparationEnabled:true,autoEnrollment,
+    encodeImage:(source,signal)=>encodeListingImage(WebContentsView,source,signal),
     publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
   workspaces.set(view.webContents.id,workspace);
   tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,

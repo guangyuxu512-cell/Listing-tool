@@ -18,7 +18,7 @@ const WRITE_PATHS=new Set(['/api/goods/goChannelGoodsDouyin/upsertPlatformData',
 const IMAGE_PATHS=new Set(['/api/goods/oss/imageToOss','/api/goods/oss/imageResize']);
 
 export class VendorApi {
-  constructor(auth,fetcher=fetch){this.headers=authHeaders(auth);this.fetcher=fetcher;}
+  constructor(auth,fetcher=fetch,checkImages){this.headers=authHeaders(auth);this.fetcher=fetcher;this.checkImages=checkImages;}
   async request(path,{method='GET',query,body,write=false,image=false,signal}={}){
     if(!(write?WRITE_PATHS:image?IMAGE_PATHS:READ_PATHS).has(path) || ((write||image) && method!=='POST'))throw new Error('不支持的聚水潭请求');
     const suffix=query?'?'+new URLSearchParams(Object.entries(query).filter(([,v])=>v!==undefined&&v!==null).map(([k,v])=>[k,String(v)])):'';
