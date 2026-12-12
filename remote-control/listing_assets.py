@@ -46,15 +46,25 @@ class ListingAssets:
     def _view(self, name, size, checksum):
         return {"assetId":name, "url":self.public_prefix+name, "size":size, "sha256":checksum}
 
+    def _reuse(self, row, checksum):
+        if row:
+            path = self.directory/row["name"]
+            if path.is_file() and not path.is_symlink():
+                # A fresh upload can precede its package. Renew under the same
+                # SQLite writer lock used by dispatch and cover expiry.
+                os.utime(path, None)
+                return self._view(row["name"],row["size"],checksum)
+
     def upload(self, library, content, media_type):
         ext = image_extension(content)
         if not ext or media_type not in ("application/octet-stream", IMAGE_TYPES[ext]):
             raise ApiError(415, "请选择 JPG、PNG、GIF 或 WebP 图片")
         checksum = hashlib.sha256(content).hexdigest()
         with self.relay.connection() as db:
-            row = self._existing(db,library,checksum)
-        if row and (self.directory/row["name"]).is_file():
-            return self._view(row["name"],row["size"],checksum)
+            db.execute("BEGIN IMMEDIATE")
+            reused = self._reuse(self._existing(db,library,checksum),checksum)
+            if reused:
+                return reused
 
         # Complete the file off the SQLite writer, then publish its name atomically.
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -68,11 +78,13 @@ class ListingAssets:
             with self.relay.connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 row = self._existing(db,library,checksum)
+                reused = self._reuse(row,checksum)
+                if reused:
+                    return reused
                 name = row["name"] if row else f"{uuid4().hex}.{ext}"
                 path = self.directory/name
-                if not path.is_file():
-                    os.replace(temporary,path)
-                    temporary = None
+                os.replace(temporary,path)
+                temporary = None
                 if row is None:
                     db.execute("INSERT INTO listing_assets VALUES(?,?,?,?)",(name,library,checksum,len(content)))
             return self._view(name,len(content),checksum)
