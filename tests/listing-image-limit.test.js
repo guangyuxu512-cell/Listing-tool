@@ -75,6 +75,41 @@ test('普通、AI 主图、详情、SKU 与 3:4 转换后超限只转存一次�
   assert.deepEqual(checks[2],['3:4 主图 1']);
 });
 
+for(const scenario of ['详情带参数','互换副本','主图','SKU','3:4','二次转存']){
+  test('不允许到期失效的临时路径进入最终商品：'+scenario,async()=>{
+    const temp=(key)=>'https://relay.test/listing-api/v1/image-copies/'+hash(key)+'.jpg';
+    const images=['a','b','c','d','e'].map((key,i)=>({image_type:i<3?'main':'detail',source_url:'https://cdn.test/'+key+'.jpg'}));
+    const snapshot={specGroups:[{values:[{url:'https://cdn.test/k.jpg'}]}]};
+    let batch=0;
+    const api={
+      checkImages:async({entries})=>{
+        batch++;
+        return entries.map(({url,label})=>{
+          if(batch===1&&label.startsWith('详情')&&scenario!=='二次转存')return temp(label);
+          if(batch===2&&scenario==='二次转存'&&label==='主图 1')return temp('heavy');
+          return url;
+        });
+      },
+      copyImages:async urls=>urls.map((sourceImage,i)=>{
+        let ossImage='https://images.sursung.com/'+i+'.jpg';
+        if(sourceImage===temp('详情图 1')){
+          if(scenario==='详情带参数')ossImage=sourceImage+'?v=1';
+          if(scenario==='互换副本')ossImage=temp('详情图 2');
+        }
+        if(scenario==='二次转存'&&batch===2)ossImage=sourceImage+'#second';
+        return {sourceImage,ossImage};
+      }),
+      resizeImages:async rows=>rows.map(({url,styleType},i)=>{
+        const echo=scenario==='3:4'?styleType.includes('h_1600'):
+          scenario==='SKU'?i===3:scenario==='主图'&&i===0;
+        return {oldUrl:url,newUrl:echo?temp('other')+'?style=test':url+'?style='+styleType};
+      })
+    };
+    await assert.rejects(prepareProductMedia({detail:{images},snapshot,api,requireThreeFour:true}),/仍为临时副本/);
+    assert.equal(batch,scenario==='二次转存'?2:1);
+  });
+}
+
 test('平台转存后二次超限终止，绝不循环或把临时副本写进商品',async()=>{
   let copies=0;
   const detail={images:[{image_type:'detail',source_url:'https://cdn.test/a.jpg'}]};

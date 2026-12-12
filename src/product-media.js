@@ -31,6 +31,14 @@ function validResultUrl(value){
     !/[\r\n|]/.test(url.href);}
   catch{return false;}
 }
+// The relay copy expires. An echoed URL is still temporary with a query,
+// a different filename or a different host alias.
+function transferred(value){
+  const raw=String(value);
+  const path=decodeURIComponent(new URL(raw).pathname);
+  if(/\/image-copies\//i.test(path))throw new Error('超限图片未转存到聚水潭，仍为临时副本');
+  return raw;
+}
 function stopped(signal){if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});}
 function assetError(error, operation){
   if(isVendorFatal(error)||error?.code==='STOPPED')throw error;
@@ -59,7 +67,7 @@ async function copyImages(api,urls,cache,signal,mainPositions){
         if(position)throw mainImageError('main_image_unavailable',`聚水潭未能读取第 ${position} 张主图`);
         throw new Error('图片转存失败：聚水潭未能读取某张原图');
       }
-      cache.copies.set(url,String(matches[0].ossImage));
+      cache.copies.set(url,transferred(matches[0].ossImage));
     }
   }
 }
@@ -88,7 +96,7 @@ async function styleImages(api,requests,cache,signal,mainPositions){
           if(position)throw mainImageError('main_image_processing_failed',`聚水潭未能转换第 ${position} 张主图`);
           throw new Error('图片格式转换失败：聚水潭未处理某张原图');
         }
-        cache.styles.set(row.key,String(matches[0].newUrl));
+        cache.styles.set(row.key,transferred(matches[0].newUrl));
       }
     }
   }
@@ -168,6 +176,7 @@ export async function prepareProductMedia({detail,snapshot,api,shopId,cache=medi
     }
     await checkBatch(api,shopId,verify,signal,true);
   }
+  for(const {owner,key} of final)transferred(owner[key]);
   stopped(signal);
   return {detail:{...detail,images},snapshot:{...snapshot,specGroups},threeFourImages};
 }
