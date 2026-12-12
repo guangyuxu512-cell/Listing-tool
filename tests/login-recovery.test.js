@@ -813,7 +813,11 @@ test('比特关闭时只启动一次窗口，并使用该次启动生成的自�
       s.autoLogin[profile]={enabled:true,secret:old.secret,accountKey:old.accountKey,submitted:false};});
     let opened=false,opens=0;
     const bit={ports:async()=>opened?{[profile]:1234}:{},resetCache(){},open:async(id,url)=>{
-      assert.equal(id,profile);assert.match(url,/^about:blank#siyu-jst-login-/);
+      assert.equal(id,profile);
+      const dest=new URL(url);
+      assert.equal(dest.origin+dest.pathname,'https://account.scm121.com/user/login');
+      assert.equal(decodeURIComponent(dest.searchParams.get('redirect')),'https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index');
+      assert.match(dest.hash,/^#siyu-jst-login-[a-f0-9-]{36}$/);
       opens++;opened=true;f.pages.push({id:'fresh-tab',type:'page',url});
       if(mode==='lost-response')throw new Error('response lost');
       return 1234;
@@ -824,8 +828,146 @@ test('比特关闭时只启动一次窗口，并使用该次启动生成的自�
       f.service.failedUntil=0;
     }
     const value=await f.service.recover(f.auth);assert.equal(value.token,f.newToken,mode);
-    assert.equal(opens,1,mode);assert.deepEqual(f.countsFresh(),{creates:0,navigations:1,submits:1},mode);
+    assert.equal(opens,1,mode);assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:1},mode);
   }
+});
+
+async function expiredWindowFixture(){
+  const f=await completedGenerationFixture();
+  const nonce='bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb',other='b'.repeat(32),events=[];
+  const ctx={port:1234,other:4321,exited:false,pid:111,instance:'previous',events};
+  f.pages.push({id:'old',url:'about:blank#siyu-jst-login-'+nonce});
+  await f.credentialsStore.update(s=>{
+    const {secret,accountKey}=s.autoLogin[profile];
+    s.autoLogin[profile]={enabled:true,secret,accountKey,submitted:false,owned:false,
+      bitOpenNonce:nonce,bitOpenStarted:true,freshLoginNonce:'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa',
+      freshLoginIntentKind:'initial',freshLoginTarget:'old-session',freshLoginBrowserPid:88,
+      freshLoginCreateStarted:true,freshLoginNavigationStarted:false,freshLoginNavigationAck:false};
+    s.autoLogin[other]={tabId:'untouched',submitted:true};
+  });
+  const bit={
+    ports:async()=>({[other]:ctx.other,...(ctx.port?{[profile]:ctx.port}:{})}),
+    close:async id=>{
+      assert.equal(id,profile);events.push('close');
+      assert.ok((await f.service.settings(profile)).bitClosingV1);
+      ctx.port=0;ctx.exited=true;
+    },
+    open:async(id,url)=>{
+      events.push('open');assert.equal(id,profile);assert.equal(ctx.port,0);assert.ok(ctx.exited);
+      assert.equal(new URL(url).origin+new URL(url).pathname,'https://account.scm121.com/user/login');
+      assert.ok(!url.includes(nonce));ctx.port=6565;ctx.pid=222;ctx.instance='new';
+      f.pages.splice(0,f.pages.length,{id:'fresh-tab',type:'page',url});
+      return ctx.port;
+    }
+  };
+  const service=f.service;
+  service.bitService=async()=>bit;service.browserInstanceId=async()=>ctx.instance;
+  service.browserProcessId=async()=>ctx.pid;
+  service.browserProcessExited=pid=>pid===111&&ctx.exited;
+  const act=async()=>service.ensureProfilePort({bit,profileId:profile,state:await f.store.read(),auth:f.auth,
+    setting:await service.settings(profile),signal:new AbortController().signal});
+  return {...f,ctx,act,bit,other};
+}
+
+test('0.3.54 两代标记和空白页升级，旧进程真正退出后才直开一次，另一窗口和店铺原样保留',async()=>{
+  const f=await expiredWindowFixture(),before=await f.store.read();
+  const close=f.bit.close;f.bit.close=async id=>{
+    await close(id);f.ctx.exited=false;
+    f.service.wait=async()=>{f.ctx.events.push('wait');f.ctx.exited=true;};
+    throw new Error('close response lost');
+  };
+  assert.equal(await f.act(),6565);
+  assert.equal(await f.act(),6565);
+  assert.deepEqual(f.ctx.events,['close','wait','open']);
+  assert.deepEqual(await f.store.read(),before);
+  assert.deepEqual(await f.service.settings(f.other),{tabId:'untouched',submitted:true});
+  const after=await f.service.settings(profile);
+  assert.equal(after.bitClosingV1,null);assert.equal(after.freshLoginTarget,'');
+  assert.equal(after.bitOpenStarted,true);assert.equal(f.service.switchingWindow,false);
+  assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:0});
+});
+
+test('真实恢复入口先登记本轮任务保护，15 号旧空白页退出后只直开一次，完成后关闭',async()=>{
+  const f=await expiredWindowFixture(),before=await f.store.read(),close=f.bit.close;
+  f.bit.close=async id=>{
+    if(f.ctx.instance==='previous')return close(id);
+    assert.equal(id,profile);f.ctx.events.push('closed-after-success');f.ctx.port=0;
+  };
+  const results=await Promise.all([f.service.recover(f.auth),f.service.recover(f.auth)]);
+  assert.ok(results.every(r=>r.token===f.newToken));
+  assert.deepEqual(f.ctx.events,['close','open']);
+  await confirmFixture(f);
+  assert.deepEqual(f.ctx.events,['close','open','closed-after-success']);
+  assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:1});
+  assert.deepEqual((await f.store.read()).selected,before.selected);
+  assert.deepEqual(await f.service.settings(f.other),{tabId:'untouched',submitted:true});
+});
+
+test('进程未退出时不重开，重启后只继续确认退出，不二次关窗',async()=>{
+  const f=await expiredWindowFixture();
+  f.bit.close=async()=>{f.ctx.events.push('close');f.ctx.port=0;};
+  await assert.rejects(f.act(),/尚未退出/);
+  assert.equal(f.service.switchingWindow,false);
+  assert.ok((await f.service.settings(profile)).bitClosingV1);
+  assert.deepEqual(f.ctx.events,['close']);
+  f.ctx.exited=true;assert.equal(await f.act(),6565);
+  assert.deepEqual(f.ctx.events,['close','open']);
+});
+
+test('关窗意图过期前仅观察，过期后仅可重查同一进程，替换进程不受影响',async()=>{
+  for(const replaced of [true,false]){
+    const f=await expiredWindowFixture();let now=100000;f.service.now=()=>now;
+    await f.credentialsStore.update(s=>{s.autoLogin[profile].bitClosingV1=JSON.stringify({pid:111,instance:'previous',at:now});});
+    await assert.rejects(f.act(),/尚未退出/);assert.deepEqual(f.ctx.events,[]);
+    now+=61000;
+    if(replaced){
+      f.ctx.pid=222;f.ctx.instance='different';
+      await assert.rejects(f.act(),/已变化/);assert.deepEqual(f.ctx.events,[]);
+    }else{
+      assert.equal(await f.act(),6565);assert.deepEqual(f.ctx.events,['close','open']);
+    }
+  }
+});
+
+test('有任务、业务页、验证、端口冲突或设置并发变更时均不关窗，不打开第二个窗口',async()=>{
+  for(const cause of ['busy','late-task','late-page','business','verification','shared-port','disabled','disk']){
+    const f=await expiredWindowFixture();let reads=0;
+    if(cause==='busy')f.service.windowBusy=()=>true;
+    if(cause==='business')f.pages.push({id:'work',url:'https://gyl.scm121.com/channel/my/active'});
+    if(cause==='shared-port')f.ctx.other=f.ctx.port;
+    if(cause==='disk')f.credentialsStore.update=async()=>{throw new Error('write failed');};
+    f.service.challengeScopeClear=async()=>{
+      if(++reads===2){
+        if(cause==='late-task')f.service.windowBusy=()=>true;
+        if(cause==='late-page')f.pages.push({id:'new',url:'https://example.test/'});
+        if(cause==='disabled')await f.credentialsStore.update(s=>{s.autoLogin[profile].enabled=false;});
+      }
+      return cause!=='verification';
+    };
+    await assert.rejects(f.act(),undefined,cause);
+    assert.deepEqual(f.ctx.events,[],cause);assert.equal(f.service.switchingWindow,false);
+  }
+});
+
+test('没有明确失效证据或仍有未决登录时只观察原窗口，保存记录不变',async()=>{
+  for(const field of ['submitted','pendingLoginVerification','challengeAttempted','freshLoginNavigationStarted','unknown']){
+    const f=await expiredWindowFixture();
+    if(field==='unknown')f.service.expiredSessionWithoutCookie=async()=>false;
+    else await f.credentialsStore.update(s=>{s.autoLogin[profile][field]=true;});
+    const before=await f.service.settings(profile);
+    assert.equal(await f.act(),1234);assert.deepEqual(f.ctx.events,[]);
+    assert.deepEqual(await f.service.settings(profile),before);
+  }
+});
+
+test('直开页面兼容 Chromium 独立返回的 URL 片段，不接受其他窗口标记',async()=>{
+  const f=await expiredWindowFixture();await f.act();
+  const page=f.pages[0],url=new URL(page.url);
+  const frame={id:'f',loaderId:'l',url:page.url.split('#')[0],urlFragment:url.hash};
+  const cdp={send:async()=>({frameTree:{frame}})};
+  const expected={freshOwnedGeneration:true,freshOwnedFrame:'f',freshOwnedLoader:'l'};
+  assert.equal(await f.service.freshPageMatchesNavigation(cdp,page,expected),true);
+  frame.urlFragment='#another';assert.equal(await f.service.freshPageMatchesNavigation(cdp,page,expected),false);
 });
 
 test('比特明确拒绝可有限重试，启动结果未知不得重复打开',async()=>{

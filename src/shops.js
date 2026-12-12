@@ -1,5 +1,6 @@
 import {checkVendorResult,isVendorFatal,vendorRateLimitError} from './vendor-fatal.js';
 import {requestTiming} from './network-timeout.js';
+import {CHANNEL_URL} from './login-window.js';
 const SHOP_API = 'https://gyl.scm121.com/api/company/shop/queryUserAuthShops';
 const checkStatus=response=>{
   if(response.status===429)throw vendorRateLimitError();
@@ -14,7 +15,7 @@ export function authHeaders(auth) {
       /[\r\n]/.test(auth.token + auth.gwfp)) throw new Error('聚水潭登录信息无效，请重新获取');
   return {Authorization:auth.token, gwfp:auth.gwfp, appCode:'gyl.scm121.com', Source:'CHANNEL',
     'App-Version':auth.version || 'CHANNEL_20261113203251', Accept:'application/json, text/plain, */*',
-    Referer:'https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index'};
+    Referer:CHANNEL_URL};
 }
 
 export async function listShops(auth, fetcher = fetch) {

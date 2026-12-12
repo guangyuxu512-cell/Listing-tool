@@ -22,6 +22,16 @@ function fakeCdp({token=jwt(100,200),origin='https://gyl.scm121.com',gwfp='gwfp-
     close(){this.closed=true;}};
 }
 
+test('登录恢复只观察现有页面，空白窗口与未加载的渠道页不再触发临时建页',async()=>{
+  let created=0;
+  const cdp=fakeCdp();cdp.evaluate=async()=>false;
+  for(const pages of [[],[{webSocketDebuggerUrl:'test'}]]){
+    await assert.rejects(VendorSession.open(1234,{existingOnly:true,listPages:async()=>pages,
+      createPage:async()=>{created++;},connect:async()=>cdp}),/分销商品页|尚未准备好/);
+  }
+  assert.equal(created,0);assert.equal(cdp.sent.length,0);assert.equal(cdp.closed,true);
+});
+
 test('窗口没有聚水潭页时临时建页，关会话时关掉自建页',async()=>{
   const cdp=fakeCdp();
   let createdUrl='';

@@ -10,11 +10,8 @@ import {loginChallengeSnapshot,shouldAttemptLoginChallenge,verifyLoginChallenge,
 import {RETRY_DELAY_MS} from './verification-auto.js';
 import {sliderWorkersIdle} from './slider-run.js';
 
-const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
-// The platform redirects an expired channel page to this login URL with the
-// channel URL double-encoded. Open it directly so our owned tab has one
-// verifiable navigation instead of a subsequent JavaScript redirect.
-const ACCOUNT_LOGIN_URL='https://account.scm121.com/user/login?redirect='+encodeURIComponent(encodeURIComponent(CHANNEL_URL));
+import {CHANNEL_URL,ACCOUNT_LOGIN_URL,loginStartUrl,matchesLaunch,frameUrl,canClosePage,pageSignature,
+  retireExpiredWindow,uniquePort} from './login-window.js';
 const profilePattern=/^[a-f0-9]{32}$/i;
 const isLoginPage=page=>{
   try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}
@@ -115,6 +112,7 @@ export function selectStaleTabs(pages,setting,{sliderVisibleIds=new Set(),expire
     .map(nonce=>'about:blank#siyu-jst-login-'+nonce));
   for(const page of pages||[]){
     const url=String(page?.url||'');
+    if([setting?.bitOpenNonce,setting?.freshLoginNonce].some(n=>n&&url===loginStartUrl(n)))continue;
     if(url.startsWith('about:blank#siyu-jst-login-')&&!markers.has(url)){
       close.push({id:page.id,reason:'stale_marker'});continue;
     }
@@ -195,7 +193,6 @@ export function isInMemoryLoginPending(profileId,accountKey,secret,token){
   return loginPersistenceFailures.has(key)||!!loginReservations.get(key)?.size||
     !!expired&&(!!secret&&expired.secret===secret||!!expired.tokenDigest&&expired.tokenDigest===tokenDigest(token));
 }
-const pageSignature=items=>JSON.stringify(items.map(item=>[item.id,item.url]).sort((a,b)=>a[0].localeCompare(b[0])));
 const relatedVendorHost=host=>['account.scm121.com','gyl.scm121.com','innerorder.scm121.com',
   'gyl.ttdahuo.com','pinpai-jteyamg1.scm121.com'].includes(String(host||'').toLowerCase());
 const verificationHost=host=>String(host||'').toLowerCase().includes('-verify.')&&/captcha/i.test(host);
@@ -226,7 +223,7 @@ async function browserJson(port,path){
 export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
     allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
-    openSession=port=>VendorSession.open(port),fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
+    openSession=port=>VendorSession.open(port,{existingOnly:true}),windowBusy=()=>false,fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
     isSliderWorkerIdle=sliderWorkersIdle,loginEvents=null,failureScenes=null,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
     Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,isSliderWorkerIdle,probeChallenge,verifyChallenge,loginEvents,failureScenes});
@@ -234,6 +231,7 @@ export class LoginRecovery {
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
     this.lastInvalidToken='';this.lastInvalidUntil=0;
     this.expiredEvidence=null;
+    this.windowBusy=windowBusy;this.switchingWindow=false;
     this.rejectedProbe=null;
     this.verificationProbe=null;
   }
@@ -482,7 +480,7 @@ export class LoginRecovery {
     const sameGeneration=value=>Object.entries(expectedVerification).every(([key,expected])=>value?.[key]===expected);
     const intentSettled=pages=>{
       if(setting.bitOpenNonce&&setting.bitOpenStarted===true&&
-        pages.filter(page=>page.url==='about:blank#siyu-jst-login-'+setting.bitOpenNonce).length!==1)return false;
+        pages.filter(page=>matchesLaunch(page.url,setting.bitOpenNonce)).length!==1)return false;
       if(setting.freshLoginNonce&&setting.freshLoginCreateStarted===true&&!setting.freshLoginTarget&&
         pages.filter(page=>page.url==='about:blank#siyu-jst-login-'+setting.freshLoginNonce).length!==1)return false;
       return !(setting.freshLoginNonce&&setting.freshLoginNavigationStarted===true&&setting.freshLoginNavigationAck!==true);
@@ -588,18 +586,22 @@ export class LoginRecovery {
   // sessions. Guarded: only our profile's port, no challenge visible,
   // slider worker idle. A close failure never fails the recovery.
   async closeBitWindowAfterRecovery({port,profileId,setting,auth}){
+    if(this.windowBusy())return;
+    this.switchingWindow=true;
     try{
       const bit=await this.bitService();
       if(typeof bit?.close!=='function')return;
       bit.resetCache?.();const ports=await bit.ports();
-      const bound=Number(ports?.[profileId])===Number(port)&&
-        !Object.entries(ports||{}).some(([key,value])=>key.toLowerCase()!==profileId.toLowerCase()&&Number(value)===Number(port));
-      if(bound&&await this.isSliderWorkerIdle()&&await this.challengeScopeClear(port,await this.pages(port))){
+      const bound=uniquePort(ports,profileId,port);
+      const pages=bound?await this.pages(port):[];
+      if(bound&&pages.every(p=>canClosePage(p,setting))&&await this.isSliderWorkerIdle()&&
+        await this.challengeScopeClear(port,pages)&&!this.windowBusy()){
         await bit.close(profileId);
         this.logEvent({event:'bit_window_closed',profileId,gate:'window',status:'login_recovered'});
         await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
       }else this.logEvent({event:'bit_window_close_skipped',profileId,gate:'window',status:bound?'not_clear':'port_unbound'});
     }catch{this.logEvent({event:'bit_window_close_failed',profileId,gate:'window',status:'close_error'});}
+    finally{this.switchingWindow=false;}
   }
 
   async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true,verificationVisible=false,
@@ -821,7 +823,7 @@ export class LoginRecovery {
       !setting.freshOwnedFrame||!setting.freshOwnedLoader)return false;
     try{
       const result=await cdp.send('Page.getFrameTree',{},3000),frame=result?.frameTree?.frame;
-      return frame?.id===setting.freshOwnedFrame&&frame?.loaderId===setting.freshOwnedLoader&&frame?.url===page.url;
+      return frame?.id===setting.freshOwnedFrame&&frame?.loaderId===setting.freshOwnedLoader&&frameUrl(frame)===page.url;
     }catch{return false;}
   }
 
@@ -864,8 +866,31 @@ export class LoginRecovery {
 
   // Starting Bit itself can also lose its response. Persist a unique marker
   // before the request and never issue another open while its result is unknown.
-  async ensureProfilePort({bit,profileId,state,auth,setting,signal}){
-    bit.resetCache?.();let port=(await bit.ports())[profileId];
+  async ensureProfilePort(context){
+    this.switchingWindow=true;
+    try{return await this.openProfileForLogin(context);}
+    finally{this.switchingWindow=false;}
+  }
+
+  async openProfileForLogin({bit,profileId,state,auth,setting,signal}){
+    bit.resetCache?.();const ports=await bit.ports();let port=ports[profileId];
+    if(port&&!uniquePort(ports,profileId,port))throw Object.assign(new Error('比特窗口归属待确认'),{code:'AUTH'});
+    if((port||setting.bitClosingV1)&&typeof bit.close==='function'){
+      const retired=await retireExpiredWindow(this,{bit,profileId,state,auth,setting,signal},port);
+      if(retired){
+        await this.remember(profileId,setting.secret,{
+          bitClosingV1:null,bitOpenNonce:'',bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0,bitOpenStartedAt:0,
+          freshLoginNonce:'',freshLoginIntentKind:'',freshLoginBrowser:'',freshLoginBrowserPid:0,freshLoginTarget:'',
+          freshLoginCreateStarted:false,freshLoginNavigationStarted:false,freshLoginNavigationAck:false,
+          freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:'',
+          tabId:'',owned:false,submitted:false,...resetChallenge(),lastLoginVerified:false
+        },auth.accountKey,{expected:{bitClosingV1:retired,tabId:setting.tabId,submitted:setting.submitted,bitOpenNonce:setting.bitOpenNonce,
+          freshLoginNonce:setting.freshLoginNonce,pendingLoginGeneration:setting.pendingLoginGeneration}});
+        bit.resetCache?.();
+        if((await bit.ports())[profileId])throw new Error('比特窗口已重新打开，等待核对');
+        port=0;
+      }
+    }
     if(port)return port;
     let active=await this.settings(profileId),nonce=active?.bitOpenNonce;
     if(!active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey)return 0;
@@ -913,13 +938,14 @@ export class LoginRecovery {
     let sent=false;
     try{
       bit.resetCache?.();port=(await bit.ports())[profileId];
-      if(port){await abandonUnsent();return port;}
+      if(port){await abandonUnsent();return 0;}
       const current=this.store.readCurrent(),login=this.credentialsStore.readCurrent().autoLogin?.[profileId];
       if(signal.aborted||this.closed||current.vendor?.profileId!==profileId||current.vendor.secret!==state.vendor.secret||
         !login?.enabled||login.secret!==setting.secret||login.accountKey!==auth.accountKey||
         login.bitOpenNonce!==nonce||login.bitOpenStarted!==true){await abandonUnsent();return 0;}
-      sent=true;port=await bit.open(profileId,'about:blank#siyu-jst-login-'+nonce);
-      return Number.isInteger(Number(port))?Number(port):0;
+      sent=true;port=await bit.open(profileId,loginStartUrl(nonce));
+      bit.resetCache?.();
+      return Number.isInteger(Number(port))&&uniquePort(await bit.ports(),profileId,port)?Number(port):0;
     }catch(error){
       if(!sent)await abandonUnsent();
       else if(error?.code==='BIT_OPEN_REJECTED'){
@@ -998,13 +1024,21 @@ export class LoginRecovery {
         active=await this.settings(profileId);
       }else if(active.bitOpenStarted===true){
         const marker='about:blank#siyu-jst-login-'+bitNonce,pages=await this.pages(port);
-        const matches=pages.filter(page=>page.url===marker);
+        const matches=pages.filter(page=>matchesLaunch(page.url,bitNonce));
         if(matches.length!==1||!await sameBrowser(browserId)||
           pageSignature(pages)!==pageSignature(await this.pages(port)))return null;
+        const direct=matches[0].url!==marker;
+        let frame;
+        if(direct){
+          const cdp=await this.connectPage(port,matches[0]);
+          try{frame=(await cdp.send('Page.getFrameTree',{},3000))?.frameTree?.frame;}
+          finally{cdp.close();}
+          if(!frame?.id||!frame.loaderId||frameUrl(frame)!==matches[0].url||!await sameBrowser(browserId))return null;
+        }
         await this.remember(profileId,setting.secret,{bitOpenNonce:'',bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0,
           freshLoginNonce:bitNonce,freshLoginIntentKind:kind,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
-          freshLoginTarget:matches[0].id,freshLoginCreateStarted:true,freshLoginNavigationStarted:false,
-          freshLoginNavigationAck:false,freshLoginFrame:'',freshLoginLoader:'',freshLoginErrorFrame:'',freshLoginErrorLoader:''},
+          freshLoginTarget:matches[0].id,freshLoginCreateStarted:true,freshLoginNavigationStarted:direct,
+          freshLoginNavigationAck:direct,freshLoginFrame:frame?.id||'',freshLoginLoader:frame?.loaderId||'',freshLoginErrorFrame:'',freshLoginErrorLoader:''},
           auth.accountKey,{expected:{bitOpenNonce:bitNonce,bitOpenStarted:true,freshLoginNonce:active.freshLoginNonce,
             tabId:active.tabId,submitted:active.submitted}});
         active=await this.settings(profileId);nonce=active.freshLoginNonce;
@@ -1412,7 +1446,7 @@ export class LoginRecovery {
       const history=await cdp.send('Page.getNavigationHistory',{},3000),entries=history?.entries,index=history?.currentIndex;
       if(frame?.id!==active.freshOwnedFrame||frame.url!==CHANNEL_URL||typeof frame.loaderId!=='string'||!frame.loaderId||
         !Array.isArray(entries)||!Number.isInteger(index)||index<1||index!==entries.length-1||
-        entries[index]?.url!==CHANNEL_URL||![ACCOUNT_LOGIN_URL,'about:blank#siyu-jst-login-'+active.freshOwnedNonce]
+        entries[index]?.url!==CHANNEL_URL||![ACCOUNT_LOGIN_URL,loginStartUrl(active.freshOwnedNonce),'about:blank#siyu-jst-login-'+active.freshOwnedNonce]
           .includes(entries[index-1]?.url))return false;
       const clean=()=>cdp.evaluate('('+backgroundRedirectIsClean.toString()+')('+JSON.stringify(CHANNEL_URL)+')',3000);
       if(await clean()!==true||!await this.isCandidateCookieCurrent(port,auth,candidate))return false;
@@ -1533,6 +1567,9 @@ export class LoginRecovery {
     const port=await this.ensureProfilePort({bit,profileId,state,auth,setting,signal});
     if(!port)throw Object.assign(new Error('比特窗口启动结果待确认，正在检查'),{code:'AUTH'});
     check();
+    const currentLogin=await this.settings(profileId);
+    if(!currentLogin?.enabled||currentLogin.secret!==setting.secret||currentLogin.accountKey!==auth.accountKey)throw stopped();
+    setting=currentLogin;
     this.logEvent({event:'login_recovery_start',profileId,gate:'recovery'});
     const cleaned=await this.cleanupStaleTabs({port,profileId,setting,signal});
     setting=cleaned.setting;let seededPages=cleaned.pages;
@@ -1719,7 +1756,7 @@ export class LoginRecovery {
         }
         // An existing account page belongs to the user unless the exact tab
         // was recorded by this recovery. Observe it; never fill or close it.
-        if(pages.some(item=>isOwnedLoginForm(item))){
+        if(pages.some(item=>isOwnedLoginForm(item)&&!(setting.bitOpenStarted&&setting.bitOpenNonce&&item.url===loginStartUrl(setting.bitOpenNonce)))){
           this.setStatus('检测到已有登录页，等待登录结果');
           try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
           continue;

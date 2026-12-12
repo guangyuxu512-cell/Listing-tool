@@ -1,7 +1,7 @@
 import {identity, liveBrowserFetch} from "./live-fetch.js";
 import {CdpConnection, listTargets, createTargetPage} from "./cdp.js";
 
-const CHANNEL_URL = "https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index";
+import {CHANNEL_URL} from './login-window.js';
 
 async function readSessionState(cdp) {
   const cookies = await cdp.send("Network.getCookies", {urls:["https://gyl.scm121.com"]});
@@ -59,12 +59,17 @@ export class VendorSession {
   // for verification fallback. Attach to an existing channel page when one
   // is open, otherwise create a temporary page and close it with the
   // session, so no resident page is required or left behind.
-  static async open(port, {listPages = listTargets, createPage = createTargetPage,
+  static async open(port, {listPages = listTargets, createPage = createTargetPage,existingOnly=false,
     connect = CdpConnection.connect, sleep = ms => new Promise(resolve => setTimeout(resolve, ms))} = {}) {
     const pages = await listPages(port);
+    // Recovery owns its login tab. A status read must never start a second
+    // page or inspect an uninitialised document while it is navigating.
+    if(existingOnly&&!pages.length)throw new Error('请在该比特窗口打开聚水潭分销商品页');
     if (pages.length) {
       const cdp = await connect(pages[0].webSocketDebuggerUrl, port);
       try {
+        if(existingOnly&&!await cdp.evaluate("location.origin==='https://gyl.scm121.com' && document.readyState!=='loading'").catch(()=>false))
+          throw new Error('聚水潭页面尚未准备好');
         const {token, env, account} = await readSessionState(cdp);
         if (env?.origin !== "https://gyl.scm121.com" || !env.gwfp) throw new Error("聚水潭页面尚未准备好，请刷新分销商品页");
         return new VendorSession(cdp, token, env, account, port);
