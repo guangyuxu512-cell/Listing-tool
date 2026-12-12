@@ -16,7 +16,13 @@ export class SharedProductChecks {
   async run(key,shopId,check){
     const previous=this.items.get(key);
     if(previous){
-      const value=await previous.promise;
+      let value;
+      try{value=await previous.promise;}
+      catch(error){
+        // A different shop's cancelled request or network outage is not a check result.
+        if(['VENDOR_NETWORK','CLOUD_NETWORK','STOPPED'].includes(error?.code))return check();
+        throw error;
+      }
       if(shareable(value)){
         const report=structuredClone(value);
         report.reusedCheck=true;

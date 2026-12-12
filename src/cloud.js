@@ -10,17 +10,21 @@ export class CloudClient {
   }
   async request(path,body,{signal}={}) {
     let response;
+    const started=Date.now();
+    const requestSummary=()=>({operation:path.startsWith('/api/v1/products/')?
+      (path.endsWith('/edit')?'productEdit':'productDetail'):path==='/api/v1/sku-rules/plan'?'skuPlan':'productLibrary',
+      httpStatus:response?.status||0,elapsedMs:Date.now()-started});
     try {
       const timeout=AbortSignal.timeout(20000);
       response = await this.fetcher(this.base + path, {method:body===undefined?'GET':'POST',
         headers:{Authorization:'Bearer ' + this.token, Accept:'application/json',...(body===undefined?{}:{'Content-Type':'application/json'})},
         body:body===undefined?undefined:JSON.stringify(body),redirect:'error', signal:signal?AbortSignal.any([signal,timeout]):timeout});
     } catch {if(signal?.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
-      throw Object.assign(new Error('商品库连接失败，请检查网络'),{code:'CLOUD_NETWORK'}); }
+      throw Object.assign(new Error('商品库连接失败，请检查网络'),{code:'CLOUD_NETWORK',requestSummary:requestSummary()}); }
     if (response.status === 401 || response.status === 403)
       throw Object.assign(new Error('商品库 Token 无效或权限不足'),{code:'CLOUD_AUTH'});
     if (!response.ok) throw Object.assign(new Error('商品库请求失败（' + response.status + '）'),{
-      status:response.status,...(response.status>=500?{code:'CLOUD_NETWORK'}:{})});
+      status:response.status,...(response.status>=500?{code:'CLOUD_NETWORK',requestSummary:requestSummary()}:{})});
     let data;
     try { data = await response.json(); } catch { throw new Error('商品库返回格式无效'); }
     if (!data || typeof data !== 'object') throw new Error('商品库返回格式无效');

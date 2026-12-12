@@ -20,6 +20,7 @@ import {ProductBatchCache} from './product-batch-cache.js';
 import {writeJournal} from './journal-store.js';
 import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
 import {safeMessage} from './safe-message.js';
+import {scheduleItemRetry} from './item-retry.js';
 export {validatePayload} from './listing-payload.js';
 export {supplierSkuMap} from './supplier-source.js';
 
@@ -33,10 +34,10 @@ const wait=(ms,signal)=>new Promise((resolve,reject)=>{
 
 
 export class PublisherRunner {
-  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks,productCache,lastAttemptByShop=new Map()}){
+  constructor({cloud,api,auth,template,engine,directory,onProgress,onCheck=()=>{},onRecover=()=>{},onJournal=()=>{},onAccountFatal=()=>{},acquireCarrier,tryAcquireCarrier,fetcher=fetch,sleep=wait,now=Date.now,inspect=inspectProduct,sharedChecks,productCache,lastAttemptByShop=new Map(),shopMedia}){
     Object.assign(this,{cloud,api,auth,template,engine,directory,onProgress,onCheck,onRecover,onJournal,onAccountFatal,acquireCarrier,tryAcquireCarrier,fetcher,sleep,now,inspect,sharedChecks,productCache});
     this.stopRequested=false;this.lastAttemptAt=null;this.lastAttemptByShop=lastAttemptByShop;this.job=null;
-    this.mediaCache=mediaCache();
+    this.mediaCache=shopMedia||mediaCache();
     this.metadataCache=new BatchCache({now});
     this.stopSignal=new AbortController();
     fs.mkdirSync(directory,{recursive:true});
@@ -168,7 +169,8 @@ export class PublisherRunner {
     for(const target of plan){
       const reports=results.find(x=>x.shopId===target.shop.id)?.reports||[];
       for(const report of reports)this.job.tasks.push({shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,productId:report.id,
-        title:report.title,productVersion:report.version||'',status:'queued',message:''});
+        title:report.title,productVersion:report.version||'',status:'queued',message:'',
+        ...(report.itemRetry?{itemRetry:report.itemRetry}:{})});
     }
     this.save();for(const target of plan)this.update(target);
     const inspector=prepared.streamChecks?new ListingInspector({cloud:this.cloud,auth:this.auth,vendor:this.api,
@@ -181,6 +183,7 @@ export class PublisherRunner {
       if(report)entries.push({target,report});
     }
     let revisited=false;
+    const checkResults=new Set();
     for(let index=0;index<entries.length||!revisited;index++){
       if(this.stopRequested)break;
       if(index===entries.length){
@@ -217,6 +220,9 @@ export class PublisherRunner {
           record.title=report.title||record.title;record.productVersion=report.version||'';
           record.issueDetails=report.issueDetails||[];
         }catch(error){
+          if(!this.stopRequested&&scheduleItemRetry(record,error,this.now())){
+            this.save();this.update(target);batch.release(report.id);continue;
+          }
           record.status=isVendorFatal(error)?'queued':'failed';
           if(error?.code)record.receiptProblemCode=error.code;
           record.message=safeMessage(error||new Error('检查失败'));
@@ -251,7 +257,12 @@ export class PublisherRunner {
         const result=await this.one(target,report,record,saleType,lease,batch.get(report.id));record.status='success';record.result=result;
       }catch(error){
         if(Array.isArray(error?.issueDetails))record.issueDetails=error.issueDetails;
+        if(!this.stopRequested&&scheduleItemRetry(record,error,this.now()))continue;
+        if(error?.requestSummary)record.failedRequest=error.requestSummary;
         if(error?.code)record.receiptProblemCode=error.code;
+        // A pre-send refusal can only undo the intent marker for this exact call.
+        if(error?.beforeRequest&&!error.uncertain&&record.status==='submitting'&&!record.progressId)
+          delete record.receiptSubmittedAt;
         const safeToRetry=isVendorFatal(error) && !error?.uncertain &&
           (error?.beforeRequest===true || ['preparing','checking'].includes(record.status));
         record.status=error?.uncertain?'uncertain':(error?.code==='STOPPED'||this.stopRequested||safeToRetry)?'queued':
@@ -261,7 +272,10 @@ export class PublisherRunner {
           if(!this.pendingLocks.keys.includes(key))this.pendingLocks.keys.push(key);
         }
         const quota=!error?.uncertain && !this.stopRequested && isShopDailyQuota(error);
-        if(quota){
+        if(error?.uncertain&&record.carrier&&describeStop(error).kind==='network'){
+          // A lost result is never a new write. Finish the ready items first.
+          if(record.progressId)checkResults.add(carrierKey(record.carrier));
+        }else if(quota){
           // An explicit final quota rejection is a failure for this item. The
           // remaining queued products wait for this shop's next platform day.
           this.stop(error);
@@ -279,9 +293,29 @@ export class PublisherRunner {
           } catch {record.carrierReleasePending=true;}
           this.save();
         }
+        this.update(target);batch.release(report.id);
       }
-      this.update(target);
-      batch.release(report.id);
+    }
+    for(const key of checkResults){
+      if(this.stopRequested)break;
+      try{await this.reconcileCarrier(key);}
+      catch(error){
+        if(describeStop(error).kind==='network')continue;
+        if(isVendorFatal(error)){
+          this.stop(error);
+          if(error.code!=='STOPPED')this.onAccountFatal(error);
+          break;
+        }
+        throw error;
+      }
+    }
+    // The packaged client hands queued items back to its parent scheduler.
+    if(!prepared.parentJobId&&!this.stopRequested){
+      const retry=this.job.tasks.find(task=>task.status==='queued'&&task.itemRetry);
+      if(retry)this.stop(retry.itemRetry.reason);
+    }
+    for(const task of this.job.tasks)if(task.status!=='queued'&&task.itemRetry){
+      task.lastRetry=task.itemRetry;delete task.itemRetry;
     }
     this.job.status=this.stopRequested?'stopped':'finished';this.job.finishedAt=new Date().toISOString();this.save();
     return this.job;

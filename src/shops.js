@@ -37,15 +37,27 @@ export async function listShops(auth, fetcher = fetch) {
     .map(row => ({id:String(row.shopId),name:row.shopName,enabled:row.enabled !== false && row.enabled !== 0}));
 }
 
+async function readShopMetadata(fetcher,url,auth,fallback){
+  const started=Date.now();
+  let response;
+  try{
+    response=await fetcher(url,{headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});
+    checkStatus(response);
+    return response;
+  }catch(error){
+    const requestSummary={operation:new URL(url).pathname.split('/').at(-1),
+      httpStatus:response?.status||0,elapsedMs:Date.now()-started};
+    if(error?.code==='VENDOR_NETWORK')error.requestSummary=requestSummary;
+    propagate(error);
+    throw Object.assign(new Error(fallback),{code:'VENDOR_NETWORK',requestSummary});
+  }
+}
+
 export async function listFreight(auth,shopId,fetcher = fetch) {
   if (!/^\d+$/.test(String(shopId || ''))) throw new Error('请选择抖音店铺');
-  let response;
-  try {
-    const url='https://gyl.scm121.com/api/goods/goods/goGoodsDouyin/queryFreightTemplateList?'+
-      new URLSearchParams({shopId:String(shopId)});
-    response=await fetcher(url,{headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});
-  } catch (error) {propagate(error);throw Object.assign(new Error('获取运费模板失败，请检查网络'),{code:'VENDOR_NETWORK'}); }
-  checkStatus(response);
+  const url='https://gyl.scm121.com/api/goods/goods/goGoodsDouyin/queryFreightTemplateList?'+
+    new URLSearchParams({shopId:String(shopId)});
+  const response=await readShopMetadata(fetcher,url,auth,'获取运费模板失败，请检查网络');
   if (!response.ok) throw new Error('获取运费模板失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('运费模板格式无效');}
   checkVendorResult(result);
@@ -59,11 +71,7 @@ export async function listFreight(auth,shopId,fetcher = fetch) {
 export async function categoryProperties(auth,shopId,leafId,fetcher = fetch) {
   if (!/^\d+$/.test(String(shopId || '')) || !/^\d+$/.test(String(leafId || ''))) throw new Error('店铺或类目无效');
   const qs=new URLSearchParams({shopId:String(shopId),categoryLeafId:String(leafId)});
-  let response;
-  try {response=await fetcher('https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCateProperty?'+qs,
-    {headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});}
-  catch (error) {propagate(error);throw Object.assign(new Error('读取店铺类目属性失败'),{code:'VENDOR_NETWORK'});}
-  checkStatus(response);
+  const response=await readShopMetadata(fetcher,'https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCateProperty?'+qs,auth,'读取店铺类目属性失败');
   if(!response.ok)throw new Error('读取店铺类目属性失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('店铺类目属性格式无效');}
   checkVendorResult(result);
@@ -74,11 +82,7 @@ export async function categoryProperties(auth,shopId,leafId,fetcher = fetch) {
 export async function categoryTree(auth,shopId,parentId,fetcher = fetch) {
   if(!/^\d+$/.test(String(shopId||'')) || !/^\d+$/.test(String(parentId??'')))throw new Error('店铺或类目无效');
   const query=new URLSearchParams({shopId:String(shopId),cid:String(parentId)});
-  let response;
-  try{response=await fetcher('https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCategory?'+query,
-    {headers:authHeaders(auth),redirect:'error',...requestTiming(fetcher,18000)});}
-  catch(error){propagate(error);throw Object.assign(new Error('读取店铺类目失败'),{code:'VENDOR_NETWORK'});}
-  checkStatus(response);
+  const response=await readShopMetadata(fetcher,'https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCategory?'+query,auth,'读取店铺类目失败');
   if(!response.ok)throw new Error('读取店铺类目失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('店铺类目格式无效');}
   checkVendorResult(result);
