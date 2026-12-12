@@ -106,7 +106,8 @@ async function start(input){
     const engine=value=>conversionQueue.run(async()=>
       applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType),
       storeRunner.stopSignal.signal);
-    storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher),auth,template,engine,directory:options.directory,
+    const checkImages=input.checkImages?(request,signal)=>parentRequest('check-images',{...request,jobKey},signal):undefined;
+    storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher,checkImages),auth,template,engine,directory:options.directory,
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
       onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>{
         if(isSharedAccountStop(error))manager.stopOthers(adapter,error);
@@ -154,6 +155,7 @@ process.on('message',message=>{
     const item=pending.get(message.id);if(!item)return;
     pending.delete(message.id);item.signal?.removeEventListener('abort',item.cancel);
     if(message.error)item.reject(Object.assign(new Error(message.error.message||'上架任务失败'),{code:message.error.code,
+      ...(message.error.requestSummary?{requestSummary:message.error.requestSummary,status:message.error.status}:{}),
       uncertain:!!message.error.uncertain,beforeRequest:!!message.error.beforeRequest,rateLimited:!!message.error.rateLimited}));
     else item.resolve(message.value);
     return;

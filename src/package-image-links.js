@@ -45,10 +45,9 @@ export async function lookupPublicDns(hostname,fetcher=fetch){
   return groups.flat();
 }
 
-// The executor never downloads user links or forwards credentials to them.
-// Resolve their hosts before using the platform's existing image service.
+// Resolve package hosts before the anonymous media read or vendor transfer.
 export async function checkPackageImageHosts(urls,cache,resolveHost=lookup,resolvePublic=lookupPublicDns){
-  const hosts=new Map();
+  const hosts=new Map(),resolved=new Map();
   urls.forEach((url,index)=>{
     const {hostname}=new URL(url);
     if(!hosts.has(hostname))hosts.set(hostname,index+1);
@@ -65,5 +64,7 @@ export async function checkPackageImageHosts(urls,cache,resolveHost=lookup,resol
       if(!Array.isArray(addresses)||!addresses.length||addresses.some(address=>!publicAddress(address)))
         throw mainImageError('main_image_source_invalid',`第 ${position} 张主图需要使用可公开访问的 HTTPS 链接`);
     }
+    resolved.set(hostname,addresses);
   }));
+  return resolved;
 }

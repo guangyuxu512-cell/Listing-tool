@@ -94,7 +94,24 @@ async function styleImages(api,requests,cache,signal,mainPositions){
   }
 }
 
-export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(),signal,requireThreeFour=false,mainImageUrls}){
+// Input order and image role are part of the listing. Repeated references
+// share a single check, but the original product and package are never edited.
+async function checkBatch(api,shopId,entries,signal,verifyOnly=false){
+  const unique=[...new Map(entries.map(entry=>[entry.url,entry])).values()];
+  const mapped=new Map();
+  if(!unique.length||!api.checkImages)return mapped;
+  const urls=await api.checkImages({shopId,entries:unique,verifyOnly},signal);
+  stopped(signal);
+  if(!Array.isArray(urls)||urls.length!==unique.length)throw new Error('图片大小检查结果不完整');
+  unique.forEach(({url},index)=>{
+    const value=urls[index];
+    if(!validResultUrl(value)||(verifyOnly&&value!==url))throw new Error('图片大小检查结果无效');
+    if(value!==url)mapped.set(url,value);
+  });
+  return mapped;
+}
+
+export async function prepareProductMedia({detail,snapshot,api,shopId,cache=mediaCache(),signal,requireThreeFour=false,mainImageUrls}){
   stopped(signal);
   const images=(Array.isArray(detail.images)?detail.images:[]).map(item=>({...item}));
   const specGroups=(Array.isArray(snapshot.specGroups)?snapshot.specGroups:[]).map(group=>({...group,
@@ -111,8 +128,17 @@ export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(
   }
   const mainRefs=requireThreeFour?selectMainImages(images).map(image=>refs.find(ref=>ref.role==='main'&&ref.url===image.source_url)):[];
   if(requireThreeFour&&(mainRefs.length<3||mainRefs.some(ref=>!ref)))throw new Error('生成 3:4 主图需要至少 3 张可用主图');
-  const mainPositions=mainImageUrls&&new Map(mainImageUrls.map((url,index)=>[url,index+1]));
-  await copyImages(api,refs.map(ref=>ref.url),cache,signal,mainPositions);
+  const names={main:'主图',detail:'详情图',sku:'SKU 图'},counts={main:0,detail:0,sku:0};
+  for(const ref of refs)ref.label=names[ref.role]+' '+(++counts[ref.role]);
+  const inputs=refs.filter(ref=>!cache.copies.has(ref.url)).map(({url,label})=>({url,label}));
+  const replacements=await checkBatch(api,shopId,inputs,signal);
+  const sources=inputs.map(({url})=>replacements.get(url)||url);
+  const positions=mainImageUrls&&new Map(mainImageUrls.map((url,i)=>[replacements.get(url)||url,i+1]));
+  await copyImages(api,sources,cache,signal,positions);
+  for(const [url,copy] of replacements){
+    if(cache.copies.get(copy)===copy)throw new Error('超限图片未转存到聚水潭');
+    cache.copies.set(url,cache.copies.get(copy));
+  }
   const requests=[];
   for(const ref of refs){
     ref.copied=cache.copies.get(ref.url);
@@ -124,6 +150,24 @@ export async function prepareProductMedia({detail,snapshot,api,cache=mediaCache(
   await styleImages(api,requests,cache,signal,copiedPositions);
   for(const ref of refs)ref.owner[ref.key]=ref.style?cache.styles.get(JSON.stringify([ref.copied,ref.style])):ref.copied;
   const threeFourImages=mainRefs.map(ref=>cache.styles.get(JSON.stringify([ref.copied,THREE_FOUR_JPEG])));
+  const final=[...refs.map(({owner,key,label})=>({owner,key,label})),
+    ...threeFourImages.map((_,key)=>({owner:threeFourImages,key,label:'3:4 主图 '+(key+1)}))];
+  const checked=await checkBatch(api,shopId,final.map(({owner,key,label})=>({url:owner[key],label})),signal);
+  if(checked.size){
+    // The vendor's own JPEG conversion can increase the file size. Re-copy
+    // once without running the same style again. Never publish a temporary URL.
+    const copies=[...checked.values()];
+    await copyImages(api,copies,cache,signal);
+    const verify=[];
+    for(const {owner,key,label} of final){
+      const copy=checked.get(owner[key]);
+      if(!copy)continue;
+      const url=cache.copies.get(copy);
+      if(url===copy)throw new Error(label+'未完成聚水潭转存');
+      verify.push({url,label});owner[key]=url;
+    }
+    await checkBatch(api,shopId,verify,signal,true);
+  }
   stopped(signal);
   return {detail:{...detail,images},snapshot:{...snapshot,specGroups},threeFourImages};
 }

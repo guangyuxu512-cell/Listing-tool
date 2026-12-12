@@ -77,7 +77,7 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   const mainImageUrls=target.listingPackages?.[report.id]?.mainImageUrls;
   if(mainImageUrls)await checkPackageImageHosts(mainImageUrls,metadataCache);
   let threeFourImages;
-  ({detail,snapshot,threeFourImages}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal,
+  ({detail,snapshot,threeFourImages}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal,shopId:target.shop.id,
     requireThreeFour:rule?.mainImageThreeFourRule?.required===true,mainImageUrls}));
   if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
   const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
