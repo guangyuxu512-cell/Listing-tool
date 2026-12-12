@@ -10,6 +10,7 @@ from relay_http import RelayHTTPServer, make_handler
 from receipt_contract import ReceiptPolicy
 from receipt_store import ReceiptStore
 from receipt_reporting import ReportingClient, ReportingDelivery
+from cover_retention import start_cover_retention
 
 
 def main():
@@ -37,6 +38,7 @@ def main():
     server=RelayHTTPServer(('127.0.0.1',port),make_handler(store,admin_key,origin,receipts))
     if reporting:
         ReportingDelivery(store.connection,reporting).start()
+    start_cover_retention(store.packages.assets)
     print(f'上架任务服务仅监听 127.0.0.1:{port}',flush=True)
     server.serve_forever()
 

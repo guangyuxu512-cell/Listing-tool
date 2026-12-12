@@ -205,10 +205,14 @@ class Store:
     def submit_batch(self,worker,body,*,expected_library_base=None):
         closure=self.closure
         closed_loop = closure is not None and isinstance(body,dict) and 'closure' in body
+        assets=set()
         if closed_loop and self.packages is not None:
             with self.connection() as db:
-                request_id,payload=closure.validate_batch(body,
-                    package_for=lambda *scope:self.packages.for_dispatch(db,worker['id'],*scope))
+                def package_for(*scope):
+                    packet=self.packages.for_dispatch(db,worker['id'],*scope)
+                    assets.update((packet["libraryBase"],name) for name in self.packages.asset_names(packet))
+                    return packet
+                request_id,payload=closure.validate_batch(body,package_for=package_for)
         else:
             validator=closure.validate_batch if closed_loop else validate_job
             request_id,payload=validator(body)
@@ -228,6 +232,9 @@ class Store:
             current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
             if not current or not current['worker_hash'] or not current['profile_id']:
                 raise ApiError(409,'窗口尚未接入，无法派发新任务')
+            # Serialize with expiry, after returning idempotent replays.
+            for library,asset in assets:
+                self.packages.assets.require_owned(db,library,asset)
             rows=[];task_ids=[]
             for target in payload['targets']:
                 group=target['groupId'];candidates=payload['candidates']
