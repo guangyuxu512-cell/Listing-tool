@@ -197,6 +197,6 @@ export class VendorSession {
       this.cdp.close();
     };
     if(!saved&&!createdTargetId){this.cdp.close();return;}
-    void finish();
+    return finish();
   }
 }

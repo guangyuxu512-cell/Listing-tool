@@ -7,7 +7,7 @@ import {listShops} from './shops.js';
 // the live-session refresh for that workspace so its own encrypted save is
 // not mistaken for a different account being selected by the user.
 export function createVendorAuth({store,boundProfile,bitService,openSession,recoverLogin,activeRecovery,waitForWrite,
-  verifySession=listShops}) {
+  verifySession=listShops,windowRelease}) {
   let refreshing=null;
 
   async function readAuth(refresh,requireUsable=false,background=false,signal) {
@@ -63,8 +63,12 @@ export function createVendorAuth({store,boundProfile,bitService,openSession,reco
       }
       return usable(saved);
     }
-    const synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
-      readPorts:async()=>(await bitService()).ports(),openSession});
+    const release=await windowRelease?.acquire();
+    let synced;
+    try{
+      synced=await refreshVendorSession({saved,profileId:state.vendor.profileId,
+        readPorts:async()=>(await bitService()).ports(),openSession});
+    }finally{release?.();}
     if(synced.live){
       await persistLiveAuth({store,profileId:state.vendor.profileId,
         expectedSecret:state.vendor.secret,auth:synced.auth,verifySession});

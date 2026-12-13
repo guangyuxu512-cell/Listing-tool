@@ -1492,11 +1492,31 @@ test('用户刚点登录且店铺接口返回风控时，立即识别当前滑�
   assert.equal(attempts,1);assert.equal(f.counts().submits,0);assert.equal(f.counts().opens,0);
 });
 
+test('0.3.56 留下的带登录标记的频道页，在确认完成且浏览器空闲时关闭',async()=>{
+  const f=fixture(),nonce='12345678-1234-4567-8901-123456789abc';
+  await f.service.configure({username:'a',password:'b',agreed:true});
+  let closed=0,busy=true;
+  f.service.windowInUse=()=>busy;
+  f.service.isSliderWorkerIdle=async()=>true;
+  f.service.bitService=async()=>({ports:async()=>closed?{}:{[profile]:1234},close:async id=>{assert.equal(id,profile);closed++;}});
+  f.service.pages=async()=>[{id:'tab',type:'page',
+    url:'https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index#siyu-jst-login-'+nonce}];
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{tabId:'tab',owned:true,submitted:true,
+    freshOwnedGeneration:true,freshOwnedBrowser:'/devtools/browser/test-browser',freshOwnedNonce:nonce,
+    unconfirmedSessionVerified:true,unconfirmedChallengeCleared:false,pendingLoginVerification:true,pendingLoginVerificationAt:Date.now()}));
+  await confirmFixture(f);
+  assert.equal(closed,0);
+  assert.equal(f.service.windowRelease.ticket?.status,'in_use');
+  busy=false;await f.service.windowRelease.flush();
+  assert.equal(closed,1);assert.equal(f.counts().submits,0);
+  assert.equal((await f.service.settings(profile)).owned,false);
+});
+
 test('登录恢复成功后关闭比特窗口，浏览器不常开',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{tabId:'tab',submitted:true}));
   let attempts=0,closes=0;const logged=[];
-  f.service.bitService=async()=>({ports:async()=>({[profile]:1234}),open:async()=>1234,
+  f.service.bitService=async()=>({ports:async()=>closes?{}:{[profile]:1234},open:async()=>1234,
     close:async id=>{assert.equal(id,profile);closes++;}});
   f.service.loginEvents={append:event=>logged.push(event)};
   f.service.isSliderWorkerIdle=async()=>true;
