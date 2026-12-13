@@ -126,13 +126,20 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
     const get=async id=>await (await originalFetch(base+'/tasks/'+id,{headers:{Authorization:'Bearer '+credentials.aiToken}})).json();
     let result;const end=Date.now()+45000;
     while(Date.now()<end){result=await get(task.taskId);if(result.status==='attention')break;await delay(100);}
-    assert.equal(result.status,'attention',JSON.stringify(result));assert.equal(result.requiresReview,true);
+    assert.equal(result.status,'attention',JSON.stringify(result));assert.equal(result.requiresReview,false);
     assert.deepEqual(result.results.map(row=>row.status),['success','uncertain']);
     assert.equal(result.results[0].result.productId,'continued-'+product);
     assert.ok(calls.some(call=>call.path.endsWith('/queryShelvesProgres')));
     assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
-    const next=await submit('crash-task-0002');await delay(1000);
-    assert.equal((await get(next.taskId)).status,'queued');
+    const next=await submit('crash-task-0002');
+    let followup;
+    while(Date.now()<end){
+      followup=await get(next.taskId);
+      if(followup.status==='attention')break;
+      await delay(100);
+    }
+    assert.equal(followup.status,'attention',JSON.stringify(followup));
+    assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
   }finally{await workspace?.closeRemote();globalThis.fetch=originalFetch;bit.close();child.kill();}
 });
 function dataResponse(data){return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});}
@@ -668,7 +675,7 @@ test('AI 批量加店后每店独立执行、单独停止并回传', {timeout:12
     let thirdResult;const stopDeadline=Date.now()+25000;
     while(Date.now()<stopDeadline){thirdResult=await get(third.taskId);if(thirdResult.status==='attention')break;await delay(200);}
     assert.equal(thirdResult.status,'attention',JSON.stringify(thirdResult));
-    assert.equal(thirdResult.results[0].status,'uncertain');assert.equal(thirdResult.requiresReview,true);
+    assert.equal(thirdResult.results[0].status,'uncertain');assert.equal(thirdResult.requiresReview,false);
     assert.equal((await get(first.taskId)).status,'running');
     releaseFirst();let firstResult;
     while(Date.now()<deadline){firstResult=await get(first.taskId);if(['completed','attention'].includes(firstResult.status))break;await delay(200);}

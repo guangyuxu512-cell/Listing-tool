@@ -229,6 +229,80 @@ class ClosureTests(unittest.TestCase):
                          [("failed",None,"not_submitted")])
         self.assertEqual(self.finish(expired,"failed")[1]["requiresReview"],False)
 
+    def test_item_review_followed_by_200_and_100_and_late_receipt(self):
+        owner=self.workers[0]
+        old=[self.item(),self.item("manual:98765432")]
+        req=self.request([("11",old)],sale=2)
+        self.send(req)
+        first=self.claim()
+        pending,_=self.observe(first,status="unconfirmed")
+        self.observe(first,status="failed",reason="missing_attribute",product=old[1]["productId"])
+        def batch(start,n):
+            return self.send(self.request([("11",[self.item(f"manual:{x}") for x in range(start,start+n)])],sale=2))[0]
+        large,small=batch(12345678,200),batch(12345878,100)
+        self.assertIsNone(self.claim())
+        def finish(task,states):
+            items=task["payload"]["targets"][0]["products"]
+            body={"profileId":owner["profileId"],"lease":task["lease"],"sequence":1,
+                  "status":"attention","requiresReview":True,
+                  "results":[{"shopId":"11","productId":i["productId"],"status":s}
+                             for i,s in zip(items,states,strict=True)]}
+            code,reply=self.http("POST","/worker/tasks/"+task["taskId"],owner["workerToken"],body)
+            self.assertEqual(code,200)
+            self.assertFalse(reply["requiresReview"])
+        finish(first,["uncertain","failed"])
+        def lookup():
+            code,body=self.http("POST","/worker/listing-history",owner["workerToken"],
+                {"profileId":owner["profileId"],"shopId":"11","libraryBase":LIBRARY,"productIds":[PRODUCT]})
+            self.assertEqual(code,200)
+            return body["items"]
+        self.assertEqual(lookup(),[{"productId":PRODUCT,"state":"uncertain"}])
+        self.send(self.request([("11",[self.item(retry=old[0]["attemptId"])])],
+                               batch=req["closure"]["batchId"],sale=2),expect=409)
+        self.send(self.request([("11",[self.item(old[1]["productId"],retry=old[1]["attemptId"])])],
+                               batch=req["closure"]["batchId"],sale=2))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            claims=list(pool.map(lambda _:self.claim(),range(4)))
+        active,=[c for c in claims if c]
+        self.assertEqual(active["taskId"],large["taskId"])
+        self.assertIsNone(self.claim())
+        failed={**pending,"revision":2,"status":"failed","reasonCode":"listing_rejected"}
+        self.assertEqual(self.push([failed])[1]["items"][0]["status"],"saved")
+        self.assertEqual(self.push([pending])[1]["items"][0]["status"],"duplicate")
+        self.assertEqual(lookup(),[])
+        task=self.relay.get_task(owner["workerId"],first["taskId"])
+        self.assertEqual([r["status"] for r in task["results"]],["failed","failed"])
+        finish(active,["deferred","uncertain"]+["failed"]*198)
+        self.assertEqual(self.claim()["taskId"],small["taskId"])
+
+    def test_worker_ends_without_rows_after_46_receipts_only_missing_four_stay_pending(self):
+        owner=self.workers[0]
+        products=[self.item(f"manual:{n}") for n in range(10000000,10000050)]
+        self.send(self.request([("11",products)],sale=2))
+        first=self.claim()
+        next_task=self.send(self.request([("11",[self.item()])],sale=2))[0]
+        receipts=[fixture.entry(shop="11",product=p["productId"],task_id=first["taskId"],
+                  version=VERSION,sale=2,state="vendor_success" if i<40 else "failed")
+                  for i,p in enumerate(products[:46])]
+        self.assertEqual([r["status"] for r in self.push(receipts)[1]["items"]],["saved"]*46)
+        self.assertIsNone(self.claim())
+        body={"profileId":owner["profileId"],"lease":first["lease"],"sequence":1,
+              "status":"attention","requiresReview":True,"results":[],"message":"上架资料占用尚未释放"}
+        code,reply=self.http("POST","/worker/tasks/"+first["taskId"],owner["workerToken"],body)
+        self.assertEqual(code,200)
+        self.assertFalse(reply["requiresReview"])
+        self.assertEqual(self.claim()["taskId"],next_task["taskId"])
+        self.assertEqual(self.relay.recent_tasks()[-1]["summary"],{"success":40,"failed":6,"uncertain":4})
+        code,history=self.http("POST","/worker/listing-history",owner["workerToken"],
+            {"profileId":owner["profileId"],"shopId":"11","libraryBase":LIBRARY,
+             "productIds":[p["productId"] for p in products]})
+        self.assertEqual(code,200)
+        self.assertEqual({i["productId"] for i in history["items"] if i["state"]=="uncertain"},
+                         {p["productId"] for p in products[-4:]})
+        self.assertEqual(sum(i["state"]=="success" for i in history["items"]),40)
+        self.observe(first,product=products[-1]["productId"])
+        self.assertEqual(self.relay.recent_tasks()[-1]["summary"],{"success":41,"failed":6,"uncertain":3})
+
     def test_fifty_store_load_and_origin_scopes(self):
         batches, assignments = [], {}
         group_batch = str(uuid4())

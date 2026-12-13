@@ -15,7 +15,7 @@ test('两个比特窗口独立接收 AI 任务，一个窗口验证或停店不�
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-two-bit-'));
   const server=spawn('python',['tests/fixtures/relay-test-server.py',path.join(dir,'relay.sqlite3')],
     {cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
-  t.after(()=>{server.kill();fs.rmSync(dir,{recursive:true,force:true});});
+  t.after(()=>server.kill());
   const port=await new Promise((resolve,reject)=>{let buffer='';const timer=setTimeout(()=>reject(new Error('relay timeout')),10000);
     server.stdout.on('data',chunk=>{buffer+=chunk;if(buffer.includes('\n')){clearTimeout(timer);resolve(Number(buffer.trim()));}});
     server.once('error',reject);});
@@ -72,7 +72,11 @@ test('两个比特窗口独立接收 AI 任务，一个窗口验证或停店不�
   assert.equal(stop.status,200);clock+=11000;await a.agent.tick();await settle();
   await a.agent.executions.get(at[0].taskId);
   const stopped=await (await get(a,at[0].taskId)).json();
-  assert.equal(stopped.results[0].status,'uncertain');assert.equal(stopped.requiresReview,true);
+  assert.equal(stopped.results[0].status,'uncertain');assert.equal(stopped.requiresReview,false);
+  const pending=await submit(b,'11000000',22);
+  await b.agent.tick();await settle();await Promise.allSettled([...b.agent.executions.values()]);
+  assert.equal((await (await get(b,pending.taskId)).json()).results[0].status,'deferred');
+  assert.equal(executed.has('B11000000'),false);
   for(const task of at.slice(1))gates.get(task.taskId)('success');
   await Promise.allSettled([...a.agent.executions.values()]);
   for(let attempt=0;attempt<5&&Object.keys(a.agent.store.data.remote.activeTasks||{}).length;attempt++){
