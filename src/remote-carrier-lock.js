@@ -33,8 +33,7 @@ export class RemoteCarrierLock {
           // A writing lease must remain on the server when the result is
           // unknown. A reserved lease can simply be discarded.
           if(hold&&writing)return;
-          const result=await this.client.releaseCarrier(this.token,{...body,confirmed:writing&&!hold});
-          if(!result?.released)throw new Error('上架资料结果待确认');
+          await this.releaseLease(id,writing&&!hold);
         };
         release.remoteLeaseId=id;
         release.beginWrite=async()=>{
@@ -50,9 +49,18 @@ export class RemoteCarrierLock {
     }
   }
 
-  async releaseConfirmed(leaseId){
+  async releaseLease(leaseId,confirmed){
     if(!/^[a-f0-9]{32}$/.test(String(leaseId||'')))throw new Error('资料占用编号无效');
-    const result=await this.client.releaseCarrier(this.token,{...this.body(leaseId),confirmed:true});
-    if(!result?.released)throw new Error('上架资料结果待确认');
+    // The relay accepts a repeated release for the same lease, even if the
+    // first response was lost. Never repeat acquire, mark-writing or submit.
+    const body={...this.body(leaseId),confirmed};
+    const release=()=>this.client.releaseCarrier(this.token,body);
+    const result=await release().catch(error=>{
+      if(error.status&&error.status<500)throw error;
+      return release();
+    });
+    if(result?.released!==true)throw new Error('上架资料结果待确认');
   }
+
+  releaseConfirmed(leaseId){return this.releaseLease(leaseId,true);}
 }

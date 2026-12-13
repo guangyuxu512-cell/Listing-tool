@@ -18,6 +18,16 @@ from relay_contract import (ApiError, HEX_ID, GUID, PRODUCT_ID, LEASE_SECONDS, P
 
 VAULT_CHECK=b'listing-relay-vault-v1'
 
+def item_review(payload, results):
+    """A final item report can leave products pending without occupying the shop."""
+    if not any(item['status']=='uncertain' for item in results):
+        return False
+    targets=payload['targets']
+    if 'closure' in payload:
+        expected={(t['shopId'],p['productId']) for t in targets for p in t['products']}
+        return expected=={(r['shopId'],r['productId']) for r in results}
+    return {t['shopId'] for t in targets}=={r['shopId'] for r in results}
+
 class Store:
     def __init__(self, filename, *, token_key, now=time.time):
         self.filename, self.now = str(filename), now
@@ -72,6 +82,17 @@ class Store:
             if not had_outcomes:
                 for row in db.execute("SELECT id,results,updated_at FROM tasks WHERE status IN ('completed','attention') ORDER BY updated_at,rowid"):
                     self._record_outcomes(db,row['id'],json.loads(row['results']),row['updated_at'])
+            else:
+                # Older releases held entire shops for item reviews. Only a final
+                # report wrote the matching per-product history. A lease expiry did not.
+                for row in db.execute("SELECT id,payload,results FROM tasks WHERE status='attention' AND hold=1 AND results<>'[]'").fetchall():
+                    results=json.loads(row['results'])
+                    if not item_review(json.loads(row['payload']),results):
+                        continue
+                    pending={(r['shopId'],r['productId']) for r in results if r['status']=='uncertain'}
+                    saved=db.execute("SELECT shop_id,product_id FROM listing_outcomes WHERE task_id=? AND state='uncertain'",(row['id'],))
+                    if pending.issubset(map(tuple,saved)):
+                        db.execute("UPDATE tasks SET hold=0 WHERE id=?",(row['id'],))
 
     @contextmanager
     def connection(self):
@@ -100,11 +121,38 @@ class Store:
             self._expire(db,now)
 
     @staticmethod
-    def task_view(row):
+    def _review_results(db,row,payload,results):
+        # On a worker error the closing report may be empty. Use only registered
+        # attempts, never guess which products the worker picked from a group.
+        scope=payload.get('closure')
+        if scope and len(results)<sum(len(t['products']) for t in payload['targets']):
+            seen={(r['shopId'],r['productId']) for r in results}
+            for shop,product in db.execute("""SELECT shop_id,product_id FROM listing_closure_attempts
+                    WHERE task_id=? AND worker_id=? AND library_base=? AND outcome NOT IN ('waiting','not_submitted')
+                    ORDER BY rowid""",(row['id'],row['worker_id'],scope['libraryBase'])):
+                if (shop,product) not in seen:
+                    results.append({'shopId':shop,'productId':product,'status':'uncertain','message':'未收到明确结果'})
+        if not any(r['status']=='uncertain' for r in results):
+            return
+        # A later receipt may confirm a product after the task has ended.
+        base=scope['libraryBase'] if scope else payload.get('expectedLibraryBase')
+        final={(r['shop_id'],r['product_id']):r['state'] for r in db.execute("""
+            SELECT shop_id,product_id,json_extract(body,'$.status') AS state FROM listing_receipts
+            WHERE remote_task_id=? AND worker_id=? AND revision=2 AND (? IS NULL OR library_base=?)""",
+            (row['id'],row['worker_id'],base,base))}
+        for item in results:
+            state=final.get((item['shopId'],item['productId']))
+            if item['status']=='uncertain' and state in ('vendor_success','failed'):
+                item.update(status='success' if state=='vendor_success' else 'failed',message='已按后续回执确认')
+
+    def task_view(self,row,db=None):
         payload=json.loads(row['payload'])
+        results=json.loads(row['results'])
+        if db is not None and self.closure and row['status']=='attention':
+            self._review_results(db,row,payload,results)
         return {'taskId':row['id'],'requestId':row['request_id'],'status':row['status'],
                 'saleType':payload['saleType'],'targets':payload['targets'],'allowRepeat':payload['allowRepeat'],
-                'progress':json.loads(row['progress']),'results':json.loads(row['results']),
+                'progress':json.loads(row['progress']),'results':results,
                 'message':row['message'],'requiresReview':bool(row['hold']),'stopRequested':bool(row['stop_requested']),
                 'createdAt':row['created_at'],'updatedAt':row['updated_at'],
                 **({'closure':payload['closure']} if 'closure' in payload else {})}
@@ -192,7 +240,7 @@ class Store:
             row=db.execute('SELECT * FROM tasks WHERE worker_id=? AND request_id=?',(worker['id'],request_id)).fetchone()
             if row:
                 if row['payload_hash']!=fingerprint: raise ApiError(409,'requestId 已用于不同任务')
-                return self.task_view(row),False
+                return self.task_view(row,db),False
             current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
             if not current or not current['worker_hash'] or not current['profile_id']:
                 raise ApiError(409,'窗口尚未接入，无法派发新任务')
@@ -224,7 +272,7 @@ class Store:
                 rows=[db.execute('SELECT * FROM tasks WHERE id=? AND worker_id=?',(task_id,worker['id'])).fetchone()
                       for task_id in json.loads(existing['task_ids'])]
                 if any(row is None for row in rows):raise ApiError(500,'批量任务记录不完整')
-                return {'tasks':[self.task_view(row) for row in rows]},False
+                return {'tasks':[self.task_view(row,db) for row in rows]},False
             current=db.execute('SELECT worker_hash,profile_id FROM workers WHERE id=? AND enabled=1',(worker['id'],)).fetchone()
             if not current or not current['worker_hash'] or not current['profile_id']:
                 raise ApiError(409,'窗口尚未接入，无法派发新任务')
@@ -260,7 +308,7 @@ class Store:
             else:
                 row=db.execute('SELECT * FROM tasks WHERE id=? AND worker_id=?',(task_id,worker_id)).fetchone()
             if not row: raise ApiError(404,'任务不存在')
-            return self.task_view(row)
+            return self.task_view(row,db)
 
     def recent_tasks(self,worker_id=None):
         with self.connection() as db:
@@ -271,7 +319,7 @@ class Store:
                 rows=db.execute('SELECT * FROM tasks ORDER BY created_at DESC,rowid DESC LIMIT 100')
             recent=[]
             for row in rows:
-                task=self.task_view(row);summary={}
+                task=self.task_view(row,db);summary={}
                 for result in task.pop('results'):
                     status=result['status'];summary[status]=summary.get(status,0)+1
                 recent.append({**task,'workerId':row['worker_id'],'summary':summary})
@@ -421,25 +469,28 @@ class Store:
                 reported={(item['shopId'],item['productId']) for item in results}
                 if len(reported)!=len(results) or reported-targets or (status=='completed' and reported!=targets):
                     raise ApiError(400,'商品结果与闭环派单范围不一致')
-            if seq==row['sequence'] and row['update_hash']==update_hash: return self.task_view(row)
+            if seq==row['sequence'] and row['update_hash']==update_hash: return self.task_view(row,db)
             if seq<=row['sequence']: raise ApiError(409,'任务状态已更新')
             if row['status'] not in ('running','attention') or (row['status']=='attention' and not row['hold']):
                 raise ApiError(409,'任务已经结束')
             # A timed-out lease remains visibly uncertain until a terminal result arrives.
             effective='attention' if row['status']=='attention' and status=='running' else status
-            resolved = 'closure' in payload and (not_submitted or
-                (status!='running' and reported==targets and all(item['status'] in ('failed','success') for item in results)))
-            hold=1 if (effective=='attention' and (review or (row['hold'] and not resolved))) else 0
+            # A terminal report ends the execution. For exact assignments missing
+            # receipts become pending per product in the same transaction below.
+            exact=self.closure is not None and 'closure' in payload
+            accounted=status=='attention' and (exact or not_submitted or item_review(payload,results))
+            hold=int(effective=='attention' and not accounted and (review or row['hold']))
             reason=row['message'] if effective=='attention' and status=='running' else message
             db.execute('UPDATE tasks SET status=?,progress=?,results=?,message=?,hold=?,sequence=?,update_hash=?,lease_until=?,updated_at=? WHERE id=?',
                        (effective,encoded(progress),encoded(results),reason,hold,seq,update_hash,now+LEASE_SECONDS,now,task_id))
-            if status in ('completed','attention'):
-                self._record_outcomes(db,task_id,results,now)
-                if self.closure and 'closure' in payload:
-                    not_submitted_reason='stopped_before_submit' if row['stop_requested'] else 'preparation_not_started'
-                    self.closure.finish_without_receipt(db,task_id,now,results=results if row['stop_requested'] and not hold else (),
-                        not_submitted=not_submitted_reason if not_submitted else False)
-            return self.task_view(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
+            if status!='running' and exact:
+                not_submitted_reason='stopped_before_submit' if row['stop_requested'] else 'preparation_not_started'
+                self.closure.finish_without_receipt(db,task_id,now,results=results if row['stop_requested'] else (),
+                    not_submitted=not_submitted_reason if not_submitted else False)
+            view=self.task_view(db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone(),db)
+            if status!='running':
+                self._record_outcomes(db,task_id,view['results'],now)
+            return view
 
     def listing_history(self,worker,body,*,policy=None):
         required={'profileId','shopId','productIds'}

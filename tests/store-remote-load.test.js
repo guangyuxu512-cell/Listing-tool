@@ -11,11 +11,11 @@ const group='12345678-1234-1234-1234-123456789012',profile='a'.repeat(32);
 const jwt='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100'})).toString('base64url')+'.y';
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
-test('AI 分两轮派发 20 店和 50 店，结果独立且单店待确认不挡其他店', {timeout:120000},async t=>{
+test('AI 分两轮派发 20 店和 50 店，单品待确认不挡同店下一批或其他店', {timeout:120000},async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'listing-relay-load-'));
   const server=spawn('python',['tests/fixtures/relay-test-server.py',path.join(directory,'relay.sqlite3')],
     {cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
-  t.after(()=>{server.kill();fs.rmSync(directory,{recursive:true,force:true});});
+  t.after(()=>server.kill());
   const port=await new Promise((resolve,reject)=>{let buffer='';const timer=setTimeout(()=>reject(new Error('relay timeout')),10000);
     server.stdout.on('data',chunk=>{buffer+=chunk;if(buffer.includes('\n')){clearTimeout(timer);resolve(Number(buffer.trim()));}});
     server.once('error',reject);});
@@ -34,11 +34,15 @@ test('AI 分两轮派发 20 店和 50 店，结果独立且单店待确认不挡
   const agent=new StoreRemoteAgent({store,clientFactory:()=>client,
     normalizeBase:value=>normalizeRemoteBase(value,{allowLoopbackHttp:true}),catalog:null,canClaim:()=>true,busyShops:()=>[],
     execute:(task,hooks)=>new Promise(resolve=>{
-      const shop=task.payload.targets[0].shopId;executed.set(shop,(executed.get(shop)||0)+1);
+      const shop=task.payload.targets[0].shopId;
+      executed.set(shop,(executed.get(shop)||0)+1);
       hooks.onProgress({phase:'publish',shopId:shop,total:1,completed:0});
-      releases.set(shop,status=>resolve({status:'finished',tasks:[{shopId:shop,shopName:'店'+shop,
-        productId:String(Number(shop)+100000000),title:'商品'+shop,status,message:status==='success'?'':'模拟错误',
-        result:status==='success'?{productId:String(Number(shop)+200000000)}:null}]}));
+      const productId=String(Number(shop)+100000000*executed.get(shop));
+      const finish=status=>resolve({status:'finished',tasks:[{shopId:shop,shopName:'店'+shop,
+        productId,title:'商品'+shop,status,message:status==='success'?'':'模拟错误',
+        result:status==='success'?{productId:String(Number(shop)+200000000)}:null}]});
+      if(executed.get(shop)>1)finish('success');
+      else releases.set(shop,finish);
     }),recover:async()=>null});
   t.after(()=>{for(const release of releases.values())release('failed');agent.close();});
   agent.start=()=>{};await agent.pair(base,credentials.pairCode);
@@ -76,12 +80,14 @@ test('AI 分两轮派发 20 店和 50 店，结果独立且单店待确认不挡
     await new Promise(resolve=>setTimeout(resolve,100));
   }
   assert.equal(syncFailures,3);
+  await agent.tick();await settle();await Promise.allSettled([...agent.executions.values()]);
   for(let i=0;i<50;i++){
     const result=await get(tasks[i].taskId),shop=String(10000000+i);
     assert.equal(result.status,i===3||i===4?'attention':'completed',`店铺 ${shop}`);
-    assert.equal(result.results[0].shopId,shop);assert.equal(executed.get(shop),1);
-    if(i===4)assert.equal(result.requiresReview,true);
+    assert.equal(result.results[0].shopId,shop);assert.equal(executed.get(shop),i===4?2:1);
+    if(i===4){assert.equal(result.requiresReview,false);assert.equal(result.results[0].status,'uncertain');}
   }
   const last=await get(extra.taskId);assert.equal(last.status,'completed');assert.equal(last.results[0].shopId,'10000050');
-  await agent.tick();assert.equal((await get(same.taskId)).status,'queued');
+  const next=await get(same.taskId);
+  assert.equal(next.status,'completed');assert.equal(next.results[0].productId,'210000004');
 });

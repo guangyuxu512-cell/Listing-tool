@@ -20,7 +20,7 @@ import {ProductBatchCache} from './product-batch-cache.js';
 import {writeJournal} from './journal-store.js';
 import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
 import {safeMessage} from './safe-message.js';
-import {scheduleItemRetry} from './item-retry.js';
+import {deferUnreleased,scheduleItemRetry} from './item-retry.js';
 export {validatePayload} from './listing-payload.js';
 export {supplierSkuMap} from './supplier-source.js';
 
@@ -290,7 +290,7 @@ export class PublisherRunner {
           try {
             await lease.release({hold:record.status==='uncertain'});
             if(record.status!=='uncertain'){delete record.carrierLeaseId;delete record.carrierReleasePending;}
-          } catch {record.carrierReleasePending=true;}
+          } catch {record.carrierReleasePending=true;deferUnreleased(record);}
           this.save();
         }
         this.update(target);batch.release(report.id);

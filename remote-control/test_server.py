@@ -122,7 +122,7 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':second['taskId'],'lease':second['lease']})['task']['stopRequested'])
         self.assertIsNotNone(self.store.claim(self.worker,mode)['task'])
 
-    def test_parallel_uncertain_shop_does_not_block_another_shop(self):
+    def test_reported_item_does_not_reserve_this_shop_or_another_shop(self):
         first,_=self.store.submit(self.ai,payload())
         claimed=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
         self.store.update(self.worker,first['taskId'],{'profileId':PROFILE,'lease':claimed['lease'],
@@ -131,8 +131,9 @@ class StoreTests(unittest.TestCase):
         other=payload('other-0001');other['targets'][0]['shopId']='456'
         other,_=self.store.submit(self.ai,other)
         claim=self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']
-        self.assertEqual(claim['taskId'],other['taskId'])
-        self.assertEqual(self.store.get_task(self.ai['id'],same['taskId'])['status'],'queued')
+        self.assertEqual(claim['taskId'],same['taskId'])
+        self.assertEqual(self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task']['taskId'],other['taskId'])
+        self.assertEqual(self.store.recent_tasks()[-1]['summary'],{'uncertain':1})
 
     def test_parallel_claim_respects_locally_running_store(self):
         first,_=self.store.submit(self.ai,payload())
@@ -182,7 +183,8 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':first['taskId'],'lease':a['lease']})['task']['stopRequested'])
         self.assertFalse(self.store.heartbeat(self.worker,{'profileId':PROFILE,'taskId':other['taskId'],'lease':b['lease']})['task']['stopRequested'])
         report={'profileId':PROFILE,'lease':a['lease'],'sequence':1,'status':'attention','results':[result('uncertain')]}
-        self.assertTrue(self.store.update(self.worker,first['taskId'],report)['requiresReview'])
+        self.assertFalse(self.store.update(self.worker,first['taskId'],report)['requiresReview'])
+        self.assertEqual(self.store.get_task(self.ai['id'],first['taskId'])['results'][0]['status'],'uncertain')
         self.assertEqual(self.store.get_task(self.ai['id'],other['taskId'])['status'],'running')
         queued,_=self.store.submit(self.ai,payload('queued-stop1'))
         self.assertEqual(self.store.request_stop(queued['taskId'],self.ai['id'])['status'],'cancelled')
@@ -204,16 +206,54 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.update(self.worker,first['taskId'],body)['status'],'completed')
         self.assertEqual(self.store.claim(self.worker,{'profileId':PROFILE})['task']['taskId'],second['taskId'])
 
-    def test_uncertain_result_blocks_new_task_until_acknowledged(self):
+    def test_finished_item_review_is_not_a_store_lock_after_restart(self):
         first,_=self.store.submit(self.ai,payload());self.store.submit(self.ai,payload('request-0002'))
         claimed=self.store.claim(self.worker,{'profileId':PROFILE})['task']
         body={'profileId':PROFILE,'lease':claimed['lease'],'sequence':1,'status':'attention','results':[result('uncertain')]}
-        self.assertTrue(self.store.update(self.worker,first['taskId'],body)['requiresReview'])
-        self.assertIsNone(self.store.claim(self.worker,{'profileId':PROFILE})['task'])
-        self.store.acknowledge(first['taskId'])
+        body['requiresReview']=True
+        saved=self.store.update(self.worker,first['taskId'],body)
+        self.assertFalse(saved['requiresReview'])
+        self.assertEqual(saved['status'],'attention')
+        self.assertEqual(saved['results'][0]['status'],'uncertain')
+        self.store=Store(self.store.filename,token_key=self.token_key,now=lambda:self.now)
+        self.assertEqual(self.store.update(self.worker,first['taskId'],body),saved)
+        self.assertEqual(self.store.listing_history(self.worker,{'profileId':PROFILE,'shopId':'123',
+            'productIds':['manual:123456789']})['items'],[{'productId':'manual:123456789','state':'uncertain'}])
         self.assertIsNotNone(self.store.claim(self.worker,{'profileId':PROFILE})['task'])
         body['sequence']=2;body['status']='completed';body['results']=[result()]
         with self.assertRaises(ApiError):self.store.update(self.worker,first['taskId'],body)
+
+    def test_interruption_without_item_evidence_still_blocks_until_recovery(self):
+        first,_=self.store.submit(self.ai,payload())
+        self.store.submit(self.ai,payload('request-0002'))
+        claim=self.store.claim(self.worker,{'profileId':PROFILE})['task']
+        body={'profileId':PROFILE,'lease':claim['lease'],'sequence':1,'status':'attention','requiresReview':True}
+        self.assertTrue(self.store.update(self.worker,first['taskId'],body)['requiresReview'])
+        self.assertIsNone(self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task'])
+        self.store.acknowledge(first['taskId'])
+        self.assertIsNotNone(self.store.claim(self.worker,{'profileId':PROFILE})['task'])
+
+    def test_previous_item_hold_and_expired_worker_survive_upgrade_differently(self):
+        original,_=self.store.submit(self.ai,payload())
+        task=self.store.claim(self.worker,{'profileId':PROFILE})['task']
+        self.store.update(self.worker,task['taskId'],{'profileId':PROFILE,'lease':task['lease'],
+            'sequence':1,'status':'attention','results':[result('uncertain')]})
+        with self.store.connection() as db:
+            db.execute("UPDATE tasks SET hold=1 WHERE id=?",(original['taskId'],))
+        other=self.store.create_worker({'name':'其他窗口'})
+        pair=self.store.pair({'pairCode':other['pairCode'],'profileId':'b'*32})
+        worker=self.store.authenticate(pair['workerToken'],'worker')
+        ai=self.store.authenticate(other['aiToken'],'ai')
+        next_task,_=self.store.submit(ai,payload('other-queued-1'))
+        for _ in range(2):
+            self.store=Store(self.store.filename,token_key=self.token_key,now=lambda:self.now)
+        self.assertEqual(self.store.claim(worker,{'profileId':'b'*32,'parallel':True})['task']['taskId'],next_task['taskId'])
+        self.assertEqual(self.store.listing_history(worker,{'profileId':'b'*32,'shopId':'123',
+            'productIds':['manual:123456789']})['items'][0]['state'],'uncertain')
+        self.now+=121
+        self.store.submit(self.ai,payload('queued-after-expiry'))
+        self.store=Store(self.store.filename,token_key=self.token_key,now=lambda:self.now)
+        self.assertIsNone(self.store.claim(self.worker,{'profileId':PROFILE,'parallel':True})['task'])
 
     def test_repair_refused_for_running_task_and_wrong_profile(self):
         self.store.submit(self.ai,payload())

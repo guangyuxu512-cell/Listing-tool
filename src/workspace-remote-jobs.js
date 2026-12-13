@@ -135,8 +135,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const refreshed=await vendorAuth({requireUsable:true,signal});
       if(refreshed.accountKey!==auth.accountKey)throw new Error('聚水潭账号已切换，请重新读取登录');
       saved=await recoverPrevious({directory:folder,api:new VendorApi(auth,transport.fetcher),accountKey:auth.accountKey});
-      await releaseResolvedCarrierLeases({directory:folder,job:saved,accountKey:auth.accountKey,
-        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
+      await releaseResolvedCarrierLeases({directory:folder,job:saved,accountKey:auth.accountKey,lock:sharedCarrierLock});
       const chosen=restoreResumePlan(saved,vendor.profileId);
       if(!chosen)return {status:'error',requiresReview:true,tasks:saved.tasks||[],error:'原任务记录无法恢复'};
       if(!saved.tasks.some(task=>task.status==='queued'))return {status:saved.status,tasks:saved.tasks};

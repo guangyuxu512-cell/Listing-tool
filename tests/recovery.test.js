@@ -12,6 +12,24 @@ function job(status='uncertain'){
     {shopId:'1',productId:'item1',progressId:'p1',status},{shopId:'1',productId:'item2',status:'queued'}]}));
   return directory;
 }
+test('旧任务单件释放断线不阻塞后续任务，持久证据隔离到原商品，仅核原资料',async()=>{
+  const directory=job(),file=path.join(directory,'publisher-job.json');
+  const data=JSON.parse(fs.readFileSync(file,'utf8'));
+  data.tasks[0].carrierLeaseId='unknown';data.tasks[1].carrierLeaseId='reserved';
+  data.tasks.push({status:'queued',carrierLeaseId:'other',accountKey:'account-b'},
+    {status:'queued',carrierLeaseId:'written',receiptSubmittedAt:'2026-12-13T03:00:00Z'});
+  const calls=[],lock={releaseLease:async(id,confirmed)=>{
+    calls.push([id,confirmed]);if(calls.length===1)throw new Error('断线');
+  }};
+  await releaseResolvedCarrierLeases({directory,job:data,accountKey:'account-a',lock});
+  const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.equal(saved.tasks[1].status,'deferred');assert.equal(saved.tasks[1].carrierLeaseId,'reserved');
+  await releaseResolvedCarrierLeases({directory,job:saved,accountKey:'account-a',lock});
+  assert.deepEqual(calls,[['reserved',false],['reserved',false]]);
+  assert.equal(saved.tasks[1].carrierLeaseId,undefined);assert.equal(saved.tasks[1].status,'deferred');
+  assert.equal(saved.tasks[0].carrierLeaseId,'unknown');assert.equal(saved.tasks[2].carrierLeaseId,'other');
+});
+
 test('恢复上次超时但实际已发布的商品，保留未执行的商品',async()=>{
   const directory=job();
   const recovered=await recoverPrevious({directory,accountKey:'account-a',api:{progress:async()=>({progressInfo:[
@@ -56,7 +74,9 @@ test('恢复时只释放已经确认结果的原占用，未确认记录继续�
   data.tasks=[{shopId:'1',productId:'done',status:'success',carrierLeaseId:'lease-done'},
     {shopId:'1',productId:'waiting',status:'uncertain',carrierLeaseId:'lease-waiting'}];
   fs.writeFileSync(file,JSON.stringify(data));const released=[];
-  await releaseResolvedCarrierLeases({directory,job:data,accountKey:'account-a',releaseConfirmed:async id=>released.push(id)});
+  await releaseResolvedCarrierLeases({directory,job:data,accountKey:'account-a',lock:{releaseLease:async (id,confirmed)=>{
+    assert.equal(confirmed,true);released.push(id);
+  }}});
   assert.deepEqual(released,['lease-done']);
   const saved=JSON.parse(fs.readFileSync(file,'utf8'));
   assert.equal(saved.tasks[0].carrierLeaseId,undefined);assert.equal(saved.tasks[1].carrierLeaseId,'lease-waiting');
@@ -67,7 +87,7 @@ test('协调服务断线时保留占用编号，不覆盖可恢复记录',async(
   const data=JSON.parse(fs.readFileSync(file,'utf8'));data.tasks[0].status='success';data.tasks[0].carrierLeaseId='lease-done';
   fs.writeFileSync(file,JSON.stringify(data));
   await assert.rejects(releaseResolvedCarrierLeases({directory,job:data,accountKey:'account-a',
-    releaseConfirmed:async()=>{throw new Error('断线');}}),/断线/);
+    lock:{releaseLease:async()=>{throw new Error('断线');}}}),/断线/);
   assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).tasks[0].carrierLeaseId,'lease-done');
 });
 

@@ -76,6 +76,38 @@ test('同店一件故障让出资料和执行位，后续先提交；20 和 50 �
   }
 });
 
+test('50 件中 4 件遇读取故障，仅释放未确认的那一件暂缓，另三件正常续跑',async()=>{
+  const ids=Array.from({length:50},(_,i)=>'P'+i),attempts=new Set(),sent=[];
+  const {job,calls,directory}=await runStores('release-pending',1,async({row,lease})=>{
+    const id=row.productId;
+    if(ids.slice(0,4).includes(id)&&!attempts.has(id)){
+      attempts.add(id);
+      if(id==='P1'){
+        row.carrierLeaseId='f'.repeat(32);
+        lease.release=async()=>{throw network();};
+      }
+      throw network();
+    }
+    sent.push(id);return {productId:id};
+  },{ids});
+  assert.equal(job.status,'finished');assert.equal(calls.length,53);
+  assert.deepEqual(sent,[...ids.slice(4),'P0','P2','P3']);
+  assert.equal(job.tasks.filter(t=>t.status==='success').length,49);
+  const disk=JSON.parse(fs.readFileSync(path.join(directory,'publisher-job.json'),'utf8'));
+  const row=disk.tasks[1];
+  assert.equal(row.status,'deferred');assert.equal(row.receiptProblemCode,'carrier_waiting');
+  assert.ok(row.carrierReleasePending);assert.equal(row.carrierLeaseId,'f'.repeat(32));
+  assert.equal(row.itemRetry,undefined);assert.equal(row.lastRetry.attempts,1);
+  assert.match(row.message,/未提交/);
+  // A 0.3.56 parent can still say queued and keep the same lease.
+  const old=structuredClone(disk);old.status='running';old.tasks[1].status='queued';
+  old.tasks[1].itemRetry=row.lastRetry;old.tasks[2]={...old.tasks[2],status:'queued',result:undefined};
+  const next=await runStores('release-upgrade',1,async()=>({}),{ids,previous:old});
+  assert.deepEqual(next.calls,[['1','P2']]);assert.equal(next.job.tasks[1].status,'deferred');
+  old.tasks[1].receiptSubmittedAt=new Date(start).toISOString();
+  await assert.rejects(runStores('release-submitted',1,async()=>assert.fail(),{ids,previous:old}),/提交记录/);
+});
+
 test('预检故障独立延时 5/10/20/30/60 秒并封顶，正常商品先执行，切换操作重置',async()=>{
   let remaining=6;
   const {job,waits,calls}=await runStores('checks',1,async()=>({}),{stream:true,

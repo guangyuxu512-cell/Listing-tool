@@ -192,7 +192,9 @@ async function refreshDrawer(store){
   if(!store.task)return;
   const job=await call(publisher.storeResult,{taskId:store.task.id});
   if(state.drawerShop!==store.id)return;
-  const rows=Array.isArray(job.tasks)?job.tasks.filter(row=>String(row.shopId)===store.id):[];state.drawerRows=rows;
+  const rows=Array.isArray(job.tasks)?job.tasks.filter(row=>String(row.shopId)===store.id):[];
+  const review=row=>row.status==='uncertain'||row.status==='deferred';
+  rows.sort((a,b)=>Number(review(b))-Number(review(a)));state.drawerRows=rows;
   const count=status=>rows.filter(row=>row.status===status).length;
   $('drawer-stat-success').textContent=count('success');$('drawer-stat-failed').textContent=count('failed')+count('uncertain')+count('deferred');
   updateDuration(store);
@@ -200,7 +202,7 @@ async function refreshDrawer(store){
   $('drawer-progress-text').textContent=`${done} / ${total} (${pct}%)`;
   const bar=$('drawer-progress-bar');for(const name of [...bar.classList])if(/^progress-\d+$/.test(name))bar.classList.remove(name);bar.classList.add('progress-'+pct);
   const labels={success:'已提交',failed:'失败',uncertain:'待确认',deferred:'暂缓',queued:'未执行',checking:'检查中',preparing:'准备中',upserting:'写入中',submitting:'提交中',watching:'等待平台结果'};
-  $('drawer-log-list').innerHTML=rows.length?rows.map(row=>`<div class="py-3 text-xs"><div class="font-medium text-slate-800">${C.esc(row.title||row.productId||'商品')}</div><div class="text-slate-500 mt-1">${C.esc(labels[row.status]||'处理中')}${row.message?'：'+C.esc(row.message):''}</div>${row.productId?`<button data-product="${C.esc(row.productId)}" class="mt-1 text-blue-600 hover:text-blue-700">打开商品库</button>`:''}</div>`).join(''):'<div class="py-6 text-xs text-slate-400">暂无处理记录</div>';
+  $('drawer-log-list').innerHTML=rows.length?rows.map(row=>`<div class="py-3 text-xs"><div class="font-medium text-slate-800">${C.esc(row.title||row.productId||'商品')}</div><div class="${review(row)?'font-medium text-amber-700':'text-slate-500'} mt-1">${C.esc(labels[row.status]||'处理中')}${row.message?'：'+C.esc(row.message):''}</div>${row.productId?`<button data-product="${C.esc(row.productId)}" class="mt-1 text-blue-600 hover:text-blue-700">打开商品库</button>`:''}</div>`).join(''):'<div class="py-6 text-xs text-slate-400">暂无处理记录</div>';
 }
 
 $('account-tabs-list').onclick=event=>{

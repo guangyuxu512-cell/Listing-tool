@@ -7,7 +7,7 @@ import {writeJournal} from './journal-store.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {stopReason as describeStop,manualStopReason,isAutoRetryReason,isSharedAccountStop,nextQuotaReset} from './job-stop-reason.js';
 import {snapshotResumePlan,queuedRound,validateResumeRoute} from './resume-plan.js';
-import {retryAt} from './item-retry.js';
+import {deferUnreleased,retryAt} from './item-retry.js';
 import {mediaCache} from './product-media.js';
 
 const idPattern=/^\d{1,32}$/;
@@ -133,6 +133,10 @@ export class ParallelStoreRunner {
       for(const [shop,pause] of Object.entries(this.job.storePauses))
         if(Date.parse(pause.resumeAt)<=this.now())delete this.job.storePauses[shop];
       const blocked=Object.keys(this.job.storePauses);
+      // Covers interrupted child workers as well as old parent journals.
+      let changed=false;
+      for(const task of this.job.tasks)if(deferUnreleased(task))changed=true;
+      if(changed)this.save();
       const round=queuedRound(prepared,this.job,{excludeShops:blocked,now:this.now()});
       if(!round.plan.length){
         if(!this.job.tasks.some(task=>task.status==='queued'))break;
