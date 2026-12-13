@@ -357,8 +357,14 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),
         onProgress,onCheck,onRecover,onVerification,onRateLimited:()=>vendorPacer.blockFor(),
-        onJobResult:(key,job,error)=>{if(key==='initial'&&!initialReport&&!willResume(job))
-          initialReport=reportInitial(job,error).catch(failure=>console.error(safeMessage(failure)));},
+        onJobResult:(key,job,error)=>{
+          if(key!=='initial'||initialReport||willResume(job))return;
+          // The account process may still serve other shops. The final shop
+          // report can arrive without a 100% progress event, e.g. manual stop.
+          if(job&&!error&&['finished','stopped'].includes(job.status))
+            for(const target of chosen.plan)release.shop?.(target.shop.id);
+          initialReport=reportInitial(job,error).catch(failure=>console.error(safeMessage(failure)));
+        },
         onVerificationFailure:reason=>notifyVerificationFailure(vendor.profileName,reason)});
       workerInput={auth,cloud:{base:cloud.base,token:cloud.token},
         template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
@@ -466,6 +472,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       job=JSON.parse(fs.readFileSync(file,'utf8'));
       if(job.accountKey!==savedAuth.accountKey||!['running','waiting','stopped'].includes(job.status) ||
         job.stopReason?.kind==='manual'||!job.tasks?.some(task=>task.status==='queued'))return;
+      if(job.remoteTaskId&&job.receiptScope?.source==='remote'){
+        // Only the remote agent can resume an AI assignment after its
+        // heartbeat. A stale root journal is not an outstanding assignment.
+        const active=remoteAgent.activeMap(state.remote||{})[job.remoteTaskId];
+        if(!directoryOverride||!active||active.final)return;
+      }
       if(!job.autoResume||![1,2].includes(job.resumePlan?.version)||job.resumePlan?.profileId!==state.vendor.profileId)return;
       eligible=true;autoResumePending=true;
       if(journalRevision(directory)!==expectedRevision)throw new Error('原任务记录已变化');
@@ -489,8 +501,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       chosen=restoreResumePlan(job,vendor.profileId);
       if(!chosen||!job.tasks.some(task=>task.status==='queued')){eligible=false;return;}
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
-      await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,
-        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
+      await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,lock:sharedCarrierLock});
       const recoveredRevision=journalRevision(directory);
       expectedRevision=recoveredRevision;
       const template=JSON.parse(fs.readFileSync(templatePath,'utf8'));
@@ -659,8 +670,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         const directory=directoryFor(auth.accountKey),job=await recoverPrevious({directory,
           api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
         try {const lock=await remoteCarrierLock(auth,vendor.profileId);
-          await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,
-            releaseConfirmed:lock?value=>lock.releaseConfirmed(value):undefined});}catch{}
+          await releaseResolvedCarrierLeases({directory,job,accountKey:auth.accountKey,lock});}catch{}
         return visibleJob(job,auth.accountKey);
       });
     } finally { release(); }
@@ -807,8 +817,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
       const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
-      await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,
-        releaseConfirmed:sharedCarrierLock?value=>sharedCarrierLock.releaseConfirmed(value):undefined});
+      await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,lock:sharedCarrierLock});
       const accountJobs=readAccountJobs(directory,auth.accountKey).map(item=>item.job);
       const allPending=pendingTasks({accountKey:auth.accountKey,tasks:[],pendingTasks:accountJobs.flatMap(pendingTasks)});
       const relatedPending=allPending.filter(task=>sameAccount(task,auth.accountKey));

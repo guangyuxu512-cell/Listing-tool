@@ -108,6 +108,10 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
       pendingTasks:[],completedTasks:[],tasks:[{shopId:'101',shopName:'测试店',groupId:group,productId:product,status:'queued'},
         {shopId:'101',shopName:'测试店',groupId:group,productId:'jushuitan:10000002',status:'uncertain',progressId:'p1',carrier:{spu:'spu',co:'88'}}]};
     fs.writeFileSync(path.join(folder,'publisher-job.json'),JSON.stringify(job));
+    const stale=path.join(directoryFor(accountKey),'publisher-job.json');
+    const old=JSON.stringify({...job,status:'running',remoteTaskId:'9'.repeat(32),
+      receiptScope:{source:'remote',profileId:profile,workerId:credentials.workerId,libraryBase:'https://example.test'}});
+    fs.writeFileSync(stale,old);
     const mock=fakePlatform(originalFetch,calls);
     globalThis.fetch=async(address,options={})=>{
       const url=new URL(typeof address==='string'?address:address.url);
@@ -129,6 +133,7 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
     assert.equal(result.status,'attention',JSON.stringify(result));assert.equal(result.requiresReview,false);
     assert.deepEqual(result.results.map(row=>row.status),['success','uncertain']);
     assert.equal(result.results[0].result.productId,'continued-'+product);
+    assert.equal(fs.readFileSync(stale,'utf8'),old,'未登记的远程旧主任务不能在启动时自行恢复');
     assert.ok(calls.some(call=>call.path.endsWith('/queryShelvesProgres')));
     assert.ok(!calls.some(call=>/singleShelvesDouDian|upsertPlatformData/.test(call.path)));
     const next=await submit('crash-task-0002');

@@ -2,6 +2,18 @@ import {stopReason} from './job-stop-reason.js';
 
 const waits=[5,10,20,30,60];
 
+// A failed release after a read error affects only that unsubmitted item.
+// Keep the original lease and retry evidence, without scheduling another write.
+export function deferUnreleased(task){
+  if(task.status!=='queued'||(!task.carrierReleasePending&&!task.carrierLeaseId)||
+    task.progressId||task.receiptSubmittedAt)return false;
+  task.status='deferred';task.carrierReleasePending=true;
+  task.message='资料释放待核对，本商品未提交';
+  task.receiptProblemCode='carrier_waiting';
+  if(task.itemRetry){task.lastRetry=task.itemRetry;delete task.itemRetry;}
+  return true;
+}
+
 // The journal owns deadlines. Only unsubmitted work may enter another round.
 export function scheduleItemRetry(task,error,now){
   if(!['VENDOR_NETWORK','CLOUD_NETWORK'].includes(error?.code))return false;

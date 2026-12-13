@@ -73,6 +73,19 @@ test('单店开始与停止发给正确店铺，运行中的另一店进度和�
   assert.equal(w.mockUI.calls.find(call=>call[0]==='openProduct')[1].productId,'p0');
 });
 
+test('仅在结果中置顶待确认和暂缓商品，保留原进度和商品入口',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelector('tr[data-shop="1001"]'));
+  const tasks=['success','deferred','failed','uncertain','queued'].map((status,i)=>({shopId:'1001',productId:'p'+i,status}));
+  w.publisher.storeResult=async()=>({ok:true,data:{tasks}});
+  w.document.querySelector('tr[data-shop="1001"] [data-action="result"]').click();
+  const log=w.document.querySelector('#drawer-log-list');
+  await until(()=>log.querySelectorAll('[data-product]').length===5);
+  assert.deepEqual([...log.querySelectorAll('[data-product]')].map(el=>el.dataset.product),['p1','p3','p0','p2','p4']);
+  assert.equal(log.querySelectorAll('.text-amber-700').length,2);
+  assert.match(w.document.querySelector('#drawer-progress-text').textContent,/4 \/ 5/);
+  assert.equal(tasks[0].status,'success');
+});
+
 test('晚到的其他任务事件不能覆盖当前店铺任务，店名按文本处理',async t=>{
   const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
   w.mockUI.emit('onStoreTask',{id:'old',shopId:'1001',status:'finished'});

@@ -5,6 +5,7 @@ import {sameAccount} from './pending.js';
 import {isVendorFatal} from './vendor-fatal.js';
 import {JOB_FILENAME} from './account-journal.js';
 import {writeJournal} from './journal-store.js';
+import {deferUnreleased} from './item-retry.js';
 import {stopReason as describeStop} from './job-stop-reason.js';
 
 function safeReason(error){
@@ -40,6 +41,7 @@ export function mergeStoreJournals(directory,job,accountKey){
       // A later recovery or successful release is newer than the child's last
       // on-disk snapshot and must never be reverted on a second restart.
       if(terminal.has(current.status)||(current.status==='uncertain'&&!terminal.has(row.status)))continue;
+      if(current.status==='deferred'&&row.status==='queued')continue;
       job.tasks[index]={...row};changed=true;
     }
   }
@@ -67,18 +69,26 @@ export function recoverPrevious(options){
 
 // Terminal results can be confirmed while a remote lock-release request is
 // offline. Retry the exact saved lease before the job journal is replaced.
-export async function releaseResolvedCarrierLeases({directory,job,accountKey,releaseConfirmed}){
+export async function releaseResolvedCarrierLeases({directory,job,accountKey,lock}){
   if(!job)return;
   const tasks=[...(Array.isArray(job.pendingTasks)?job.pendingTasks:[]),
     ...((!job.accountKey||job.accountKey===accountKey)&&Array.isArray(job.tasks)?job.tasks:[])];
-  const ready=tasks.filter(task=>sameAccount(task,accountKey)&&task.carrierLeaseId&&
-    ['success','failed','queued'].includes(task.status));
-  if(ready.length && typeof releaseConfirmed!=='function')throw new Error('请连接原窗口的资料协调服务，恢复上次占用');
-  for(const task of ready){
-    await releaseConfirmed(task.carrierLeaseId);
-    delete task.carrierLeaseId;delete task.carrierReleasePending;
-    const file=path.join(directory,JOB_FILENAME);
-    writeJournal(file,job);
+  for(const task of tasks){
+    if(!sameAccount(task,accountKey)||!task.carrierLeaseId)continue;
+    const confirmed=task.status==='success'||task.status==='failed';
+    if(!confirmed){
+      if(task.progressId||task.receiptSubmittedAt)continue;
+      if(task.status!=='queued'&&!(task.status==='deferred'&&task.carrierReleasePending))continue;
+    }
+    if(!lock)throw new Error('请连接原窗口的资料协调服务，恢复上次占用');
+    try{
+      await lock.releaseLease(task.carrierLeaseId,confirmed);
+      delete task.carrierLeaseId;delete task.carrierReleasePending;
+    }catch(error){
+      if(confirmed)throw error;
+      if(!deferUnreleased(task))continue;
+    }
+    writeJournal(path.join(directory,JOB_FILENAME),job);
   }
 }
 
