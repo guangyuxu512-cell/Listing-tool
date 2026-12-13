@@ -77,6 +77,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const register = (name, fn) => {
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
+      if((name==='vendor-connect'||name==='auto-login')&&loginRecovery.windowRelease.closing)
+        await loginRecovery.windowRelease.closing.catch(()=>{});
       if(loginRecovery.switchingWindow)throw new Error('当前比特窗口正在重开，请稍后');
       const finishActivity=watchdogActivity?.begin();let uncertain=false;
       try{return await fn(...args);}
@@ -152,6 +154,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,loginEvents,failureScenes,
     // A background catalogue read prevents closing Bit, but can overlap a read-only shop check.
     windowBusy:()=>listingBusy()||!!carrierPreparation.active,
+    windowInUse:()=>connecting,
     allowLegacyRenderRetry:id=>allowedRetryProfile(id)&&!!legacyRenderRetryPermit?.profileId&&!legacyRenderRetryPermit.consumed&&
       String(id).toLowerCase()===legacyRenderRetryPermit.profileId,
     consumeLegacyRenderRetry:id=>{
@@ -176,6 +179,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     notify:notifyLoginFailure});
   const loginWriteGate=createLoginWriteGate({store,credentialsStore:notificationStore,requestProbe:()=>loginRecovery.checkExpired()});
   const vendorAuth=createVendorAuth({store,boundProfile,bitService,openSession:port=>VendorSession.open(port),waitForWrite:loginWriteGate,
+    windowRelease:loginRecovery.windowRelease,
     recoverLogin:auth=>loginRecovery.recover(auth),
     activeRecovery:auth=>loginRecovery.pendingAccount===auth.accountKey?loginRecovery.pending:null});
   if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,loginEvents,failureScenes,
@@ -216,6 +220,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     }catch{return false;}
   };
   const openVendorFetcher=createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,mayAutoVerify,
+    windowRelease:loginRecovery.windowRelease,
     waitForWrite:loginWriteGate,failureScenes,recordDetailOutcome:event=>loginEvents.append(event),
     recoverLogin:(auth,binding)=>loginRecovery.recover(auth,binding,{platformExpired:true}),currentLogin:()=>loginRecovery.current,
     onSessionStatus:(status,auth,binding)=>sessionObserver?.observe(status,{...binding,accountKey:auth?.accountKey,token:auth?.token})});

@@ -45,7 +45,7 @@ async function detailResultCode(response){
 export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttempt,notifyVerificationFailure,
   openSession=port=>VendorSession.open(port),fetchDirect=(url,options)=>fetch(url,options),recoverLogin,currentLogin,onSessionStatus,
   mayAutoVerify=async()=>true,waitForWrite=async()=>{},responseCheckTimeoutMs=2000,
-  failureScenes=null,recordDetailOutcome=()=>{},saveLiveAuth=persistLiveAuth}){
+  failureScenes=null,recordDetailOutcome=()=>{},saveLiveAuth=persistLiveAuth,windowRelease}){
   return async (auth,{onVerification,isCancelled,verification}={})=>{
     const canVerify=typeof onVerification==='function';
     let vendor;
@@ -66,6 +66,7 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       accountKey:auth.accountKey,signal:options.signal,isCancelled:()=>closed||!!isCancelled?.()}):Promise.resolve();
     async function openForVerification(){
       let candidate;
+      const release=await windowRelease?.acquire();
       try {
         // The browser is temporary: open the Bit window only when a
         // verification actually needs it, and close it again when the
@@ -77,20 +78,23 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
           port=await bit.open(vendor.profileId,'about:blank');
           openedWindow=true;
         }
-        if(!port||closed||isCancelled?.())return null;
+        if(!port||closed||isCancelled?.()){release?.();return null;}
+        let instance=await windowRelease?.identify(vendor.profileId,port,openedWindow);
         candidate=await openSession(port);
+        if(windowRelease&&!instance)instance=await windowRelease.identify(vendor.profileId,port,openedWindow);
         candidate.openedWindow=openedWindow;
+        candidate.windowUse={release,instance,port,readers:0,failed:false};
       }catch(error){
+        release?.();
         if(error?.code==='AUTH')throw error;
         return null;
       }
       if(candidate.account.key!==auth.accountKey){
-        candidate.close();
-        if(candidate.openedWindow)try{await (await bitService()).close?.(vendor.profileId);}catch{}
+        try{candidate.close();}finally{release?.();}
         throw Object.assign(new Error('聚水潭账号已切换，请重新读取登录'),{code:'AUTH'});
       }
-      if(closed||isCancelled?.()){candidate.close();
-        if(candidate.openedWindow)try{await (await bitService()).close?.(vendor.profileId);}catch{}
+      if(closed||isCancelled?.()){
+        try{candidate.close();}finally{release?.();}
         return null;}
       session=candidate;
       session.onVerification=onVerification;
@@ -111,15 +115,24 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       };
       return session;
     }
-    const closeSession=()=>{
+    const closeSession=(confirmed=false)=>{
       const current=session;session=null;opening=null;
-      try{current?.close();}catch{}
-      if(current?.openedWindow){
-        // Best effort: a window this fetcher opened for verification
-        // closes with the session instead of sitting open.
-        Promise.resolve().then(async()=>{const bit=await bitService();await bit.close?.(vendor.profileId);}).catch(()=>{});
-      }
+      if(!current)return;
+      const {release,port,instance}=current.windowUse;
+      // Temporary detail tabs are removed asynchronously. Wait for that
+      // cleanup before inspecting the window, outside the listing request.
+      void (async()=>{
+        try{await current.close();}finally{release?.();}
+        if(!confirmed)return;
+        if(windowRelease)await windowRelease.request({profileId:vendor.profileId,port,instance,reason:'detail_verified'});
+        else if(current.openedWindow)await (await bitService()).close?.(vendor.profileId);
+      })().catch(()=>{});
     };
+    function finishRead(browser,confirmed){
+      if(!confirmed)browser.windowUse.failed=true;
+      browser.windowUse.readers--;
+      if(browser.windowUse.readers===0&&browser===session)closeSession(!browser.windowUse.failed);
+    }
     const request=async (url,options={})=>{
       let binding,use,selected;
       for(;;){
@@ -244,6 +257,7 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
       opening??=openForVerification();
       const browser=await opening;
       if(!browser||options.signal?.aborted||closed||isCancelled?.())return response;
+      browser.windowUse.readers++;
       let verified;
       try{verified=await browser.fetch(url,options);}
       catch(error){
@@ -251,11 +265,12 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
           try{await failureScenes?.capture({profileId:vendor.profileId,event:'detail_verification_failed',
             gate:'detail_verification',reasonCode:String(error?.code||''),status:String(error?.message||'').slice(0,120)});}catch{}
         }
-        closeSession();
+        finishRead(browser,false);
         throw error;
       }
+      const verifiedCode=await detailResultCode(verified);
       recordDetailOutcome({event:'detail_outcome',profileId:vendor.profileId||'',channel:'browser',
-        code:await detailResultCode(verified)});
+        code:verifiedCode});
       // The browser was opened only for this verification. Persist the
       // page's current token/gwfp back to the direct credentials, confirm
       // the same read succeeds directly, then close the browser session so
@@ -270,12 +285,12 @@ export function createVendorFetcher({store,bitService,vendorPacer,runSliderAttem
           recordDetailOutcome({event:'detail_outcome',profileId:vendor.profileId||'',
             channel:'direct_recheck',code:recheckCode});
           if(!['10209998','1020200','1006','401'].includes(recheckCode)){
-            closeSession();
+            finishRead(browser,recheckCode==='ok');
             return recheck;
           }
         }
       }catch{}
-      closeSession();
+      finishRead(browser,verifiedCode==='ok');
       return verified;
     };
     const paced=vendorPacer.wrap(request,{retryReads:canVerify,

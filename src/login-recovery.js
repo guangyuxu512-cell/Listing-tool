@@ -10,7 +10,8 @@ import {loginChallengeSnapshot,shouldAttemptLoginChallenge,verifyLoginChallenge,
 import {RETRY_DELAY_MS} from './verification-auto.js';
 import {sliderWorkersIdle} from './slider-run.js';
 
-import {CHANNEL_URL,ACCOUNT_LOGIN_URL,loginStartUrl,matchesLaunch,frameUrl,canClosePage,pageSignature,
+import {BitWindowRelease} from './bit-window-release.js';
+import {CHANNEL_URL,ACCOUNT_LOGIN_URL,loginStartUrl,matchesLaunch,frameUrl,pageSignature,
   retireExpiredWindow,uniquePort} from './login-window.js';
 const profilePattern=/^[a-f0-9]{32}$/i;
 const isLoginPage=page=>{
@@ -224,7 +225,7 @@ export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
     allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
     openSession=port=>VendorSession.open(port,{existingOnly:true}),windowBusy=()=>false,fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
-    isSliderWorkerIdle=sliderWorkersIdle,loginEvents=null,failureScenes=null,
+    isSliderWorkerIdle=sliderWorkersIdle,loginEvents=null,failureScenes=null,windowInUse,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
     Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,isSliderWorkerIdle,probeChallenge,verifyChallenge,loginEvents,failureScenes});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
@@ -232,6 +233,8 @@ export class LoginRecovery {
     this.lastInvalidToken='';this.lastInvalidUntil=0;
     this.expiredEvidence=null;
     this.windowBusy=windowBusy;this.switchingWindow=false;
+    this.windowInUse=windowInUse||(()=>this.windowBusy());
+    this.windowRelease=new BitWindowRelease(this);
     this.rejectedProbe=null;
     this.verificationProbe=null;
   }
@@ -316,10 +319,12 @@ export class LoginRecovery {
   }
 
   close(){
+    this.windowRelease.reset();
     this.closed=true;clearInterval(this.timer);this.timer=null;this.controller?.abort();
   }
 
   reset(auth=null){
+    this.windowRelease.reset();
     this.controller?.abort();this.failedSecret='';this.failedUntil=0;this.current=auth;this.lastNotice='';
     this.setStatus('');
   }
@@ -354,6 +359,7 @@ export class LoginRecovery {
   }
 
   async recover(auth,expectedBinding=null,{platformExpired=false}={}){
+    if(this.windowRelease.closing)await this.windowRelease.closing.catch(()=>{});
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
     if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)
       throw Object.assign(new Error('当前工作区的比特窗口已变化'),{code:'AUTH'});
@@ -417,6 +423,7 @@ export class LoginRecovery {
     let finishActivity;
     try{finishActivity=this.activity?.begin();}
     catch(error){this.setStatus('看门狗状态无法保存，自动登录未启动');throw error;}
+    this.windowRelease.cancel();
     const controller=new AbortController();this.controller=controller;this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
     let work;
     try{
@@ -586,22 +593,10 @@ export class LoginRecovery {
   // sessions. Guarded: only our profile's port, no challenge visible,
   // slider worker idle. A close failure never fails the recovery.
   async closeBitWindowAfterRecovery({port,profileId,setting,auth}){
-    if(this.windowBusy())return;
-    this.switchingWindow=true;
-    try{
-      const bit=await this.bitService();
-      if(typeof bit?.close!=='function')return;
-      bit.resetCache?.();const ports=await bit.ports();
-      const bound=uniquePort(ports,profileId,port);
-      const pages=bound?await this.pages(port):[];
-      if(bound&&pages.every(p=>canClosePage(p,setting))&&await this.isSliderWorkerIdle()&&
-        await this.challengeScopeClear(port,pages)&&!this.windowBusy()){
-        await bit.close(profileId);
-        this.logEvent({event:'bit_window_closed',profileId,gate:'window',status:'login_recovered'});
-        await this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},auth.accountKey);
-      }else this.logEvent({event:'bit_window_close_skipped',profileId,gate:'window',status:bound?'not_clear':'port_unbound'});
-    }catch{this.logEvent({event:'bit_window_close_failed',profileId,gate:'window',status:'close_error'});}
-    finally{this.switchingWindow=false;}
+    const instance=setting.freshOwnedBrowser||await this.browserInstanceId(port);
+    await this.windowRelease.request({port,profileId,instance,reason:'login_recovered',
+      onClosed:()=>this.remember(profileId,setting.secret,{tabId:'',owned:false,submitted:false,...resetChallenge()},
+        auth.accountKey,{expected:{tabId:setting.tabId,freshOwnedNonce:setting.freshOwnedNonce}})});
   }
 
   async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true,verificationVisible=false,
