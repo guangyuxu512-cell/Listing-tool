@@ -93,8 +93,17 @@ export class StoreRemoteAgent extends RemoteAgent {
     const controller=new AbortController();this.controllers.set(id,controller);
     const targets=Array.isArray(task.payload?.targets)?task.payload.targets:(Array.isArray(task.targets)?task.targets:[]);
     const origin={profileId:task.profileId,accountKey:task.accountKey};
-    const hooks={onProgress:value=>{this.progressTask(id,value);try{this.onLocalProgress(id,safeProgress(value),origin);}catch{}},signal:controller.signal};
-    const notice=async outcome=>{try{await this.onLocalTask({taskId:id,targets,outcome,recover,...origin});}catch{}};
+    // The shared publisher can outlive this execution. A later recovery of the
+    // same task gets its own hooks, never the previous execution's callbacks.
+    let ended=false;
+    const hooks={onProgress:value=>{
+      if(ended)return;
+      this.progressTask(id,value);try{this.onLocalProgress(id,safeProgress(value),origin);}catch{}
+    },signal:controller.signal};
+    const notice=async outcome=>{
+      if(outcome)ended=true;
+      try{await this.onLocalTask({taskId:id,targets,outcome,recover,...origin});}catch{}
+    };
     const work=Promise.resolve().then(async()=>{
       await notice(null);return recover?this.recover(id,hooks):this.execute(task,hooks);
     }).then(async outcome=>{

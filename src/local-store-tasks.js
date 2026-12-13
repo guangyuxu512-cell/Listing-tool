@@ -113,9 +113,10 @@ export class LocalStoreTasks {
   }
 
   async execute(item,sender,signal,recovering){
-    let resolveInitial;const initialResult=new Promise(resolve=>{resolveInitial=resolve;});
-    const proxy={isDestroyed:()=>!sender||sender.isDestroyed(),send:(channel,value)=>{
-      if(channel==='publisher:finished'){resolveInitial(value);return;}
+    let resolveInitial,ended=false;const initialResult=new Promise(resolve=>{resolveInitial=resolve;});
+    const proxy={isDestroyed:()=>ended||!sender||sender.isDestroyed(),send:(channel,value)=>{
+      if(ended)return;
+      if(channel==='publisher:finished'){ended=true;resolveInitial(value);return;}
       if(channel==='publisher:progress'){
         try{Promise.resolve(this.onProgress(item.id,value,item)).catch(()=>{});}catch{}
         this.send(sender,'publisher:store-progress',{...value,taskId:item.id});return;
@@ -175,6 +176,7 @@ export class LocalStoreTasks {
           }
         }
       }
+      ended=true;
       const rows=Array.isArray(outcome?.tasks)?outcome.tasks:[];
       const counts={};for(const row of rows)counts[row.status]=(counts[row.status]||0)+1;
       const status=outcome?.requiresReview?'attention':outcome?.status==='error'?'error':signal.aborted||outcome?.status==='stopped'?'stopped':'finished';
@@ -183,6 +185,7 @@ export class LocalStoreTasks {
       this.send(sender,'publisher:store-finished',{...outcome,taskId:item.id,shopId:item.shopId});
       return status==='attention'||rows.some(row=>['uncertain','watching','submitting','upserting'].includes(row.status));
     }catch(error){
+      ended=true;
       const status=error?.requiresReview?'attention':signal.aborted||error?.code==='STOPPED'?'stopped':'error';
       const message=status==='stopped'?'已停止':safeMessage(error||new Error('任务失败'));
       await this.update(item.id,{status,message,finishedAt:new Date().toISOString()},sender);

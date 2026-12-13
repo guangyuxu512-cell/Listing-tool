@@ -51,12 +51,14 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
       if(closure)error.notSubmitted=true;
       throw error;
     }
-    let finish,started=false,lastProgress={};
+    let finish,started=false,ended=false,lastProgress={};
     const initialSender=getSender();
     executing++;
     if(initialSender&&!initialSender.isDestroyed())initialSender.send('publisher:remote-state',{busy:true});
     const finished=new Promise(resolve=>{finish=resolve;});
-    const sender={isDestroyed:()=>!getSender()||getSender().isDestroyed(),send:(channel,value)=>{
+    const sender={isDestroyed:()=>ended||!getSender()||getSender().isDestroyed(),send:(channel,value)=>{
+      if(ended)return;
+      if(channel==='publisher:finished')ended=true;
       const current=getSender();
       if(current&&!current.isDestroyed())current.send(channel,value);
       if(channel==='publisher:progress'){lastProgress=value;hooks.onProgress(value);}
@@ -110,6 +112,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
       if(closure&&!maySubmit&&!error.requiresReview)error.notSubmitted=true;
       throw error;
     } finally {
+      ended=true;
       executing--;
       const current=getSender();
       if(!executing&&current&&!current.isDestroyed())current.send('publisher:remote-state',{busy:false});

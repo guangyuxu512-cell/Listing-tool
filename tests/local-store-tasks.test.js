@@ -71,6 +71,21 @@ test('无法记录看门狗状态时，不创建本地队列或启动任务',asy
   assert.equal(h.pending.size,0);
 });
 
+test('首店结束后不再转发旧进度，追加店继续独立上报',async()=>{
+  const h=harness(),reports=[];
+  h.scheduler.onProgress=(id,value)=>reports.push([id,value.completed]);
+  await h.scheduler.start({targets:h.targets(1000,2),saleType:1},h.sender);
+  await until(()=>h.pending.size===2);
+  const [[first,a],[second,b]]=[...h.pending];
+  h.finish(first);reports.length=0;
+  a.proxy.send('publisher:progress',{shopId:a.target.shopId,total:50,completed:46});
+  b.proxy.send('publisher:progress',{shopId:b.target.shopId,total:50,completed:27});
+  h.finish(second);
+  await until(()=>h.events.filter(e=>e.name==='publisher:store-finished').length===2);
+  b.proxy.send('publisher:progress',{shopId:b.target.shopId,total:50,completed:28});
+  assert.deepEqual(reports,[[second,27]]);
+});
+
 test('同一比特批量 20 店后加入 30 店，独立停止并回传各店结果', {timeout:30000},async()=>{
   const h=harness();
   const first=await h.scheduler.start({targets:h.targets(1000,20),saleType:1},h.sender);

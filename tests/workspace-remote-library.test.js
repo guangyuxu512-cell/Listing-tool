@@ -2,6 +2,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createWorkspaceRemoteAgent} from '../src/workspace-remote.js';
 
+test('追加任务仍在运行时，结束的首店不会因迟到的验证消息重报等待',async()=>{
+  const accountKey='a'.repeat(64),events=[],progress=[];
+  const ui={isDestroyed:()=>false,send:name=>events.push(name)};
+  let first;
+  const agent=createWorkspaceRemoteAgent({
+    store:{async read(){return {remote:{accountKey}};}},vendorAuth:async()=>({accountKey}),
+    getSender:()=>ui,isBusy:()=>false,getPrepared:()=>({accountKey}),
+    handlers:new Map([
+      ['preflight',async()=>({results:[{shopId:'11',reports:[{id:'10000000',issues:[]}]}]})],
+      ['start',async(_input,{sender})=>{
+        first=sender;
+        sender.send('publisher:progress',{phase:'publish',shopId:'11',completed:46,total:50});
+        sender.send('publisher:finished',{status:'stopped',tasks:[]});
+        sender.send('publisher:verification',{state:'waiting'});
+        return {started:true};
+      }]
+    ])
+  });
+  const result=await agent.execute({taskId:'c'.repeat(32),payload:{targets:[{shopId:'11'}]}},
+    {onProgress:value=>progress.push(value)});
+  first.send('publisher:verification',{state:'resolved'});
+  assert.equal(result.status,'stopped');
+  assert.deepEqual(progress.map(r=>r.completed),[46]);
+  assert.ok(!events.includes('publisher:verification'));
+});
+
 test('AI 任务到达后若商品库已切换，不执行预检或上架',async()=>{
   let preflight=0,appended=0,vendorCalls=0;
   const store={async read(){return {remote:{accountKey:'a'.repeat(64)},vendor:{profileId:'b'.repeat(32)}};}};
