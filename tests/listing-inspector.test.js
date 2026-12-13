@@ -16,7 +16,9 @@ const cloud={detail:async id=>({product:{product_id:id,group_id:group,title:'测
 const genericRule=()=>({productSpecRule:{supportPropertyDiy:true,requiredSpecDetails:['款式','规格'].map(name=>
   ({sellPropertyName:name,required:false,supportDiy:true,propertyValues:[]}))}});
 const ruleVendor={productRule:async()=>genericRule()};
-const propertyFetcher=async()=>({ok:true,json:async()=>({success:true,data:[]})});
+const catalogue=(url,props=[])=>({ok:true,json:async()=>({success:true,data:new URL(url).pathname.endsWith('/getCategory')?
+  [{parent_id:'0',id:'10',name:'家居',is_leaf:true,enable:true}]:props})});
+const propertyFetcher=async url=>catalogue(url);
 
 test('复用商品库的记录，只对未命中商品执行实时检查和回写',async()=>{
   let checks=0,queries=0;const written=[];
@@ -52,8 +54,8 @@ test('跨店复用预检时仍核对目标店最新规格规则，变化时回�
   const vendor={productRule:async shop=>{calls.push(shop);return {productSpecRule:shop==='101'?
     genericRule().productSpecRule:
     {supportPropertyDiy:false,requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true}]}};}};
-  const fetcher=async url=>({ok:true,json:async()=>({success:true,data:new URL(url).searchParams.get('shopId')==='102'?
-    [{property_id:'42',property_name:'材质',required:true,type:'text'}]:[]})});
+  const fetcher=async url=>catalogue(url,new URL(url).searchParams.get('shopId')==='102'?
+    [{property_id:'42',property_name:'材质',required:true,type:'text'}]:[]);
   const service=new ListingInspector({cloud:{...cloud,edit:async()=>structuredClone(snapshot)},auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,
     history:async()=>[row],onCheck:async item=>written.push(item)});
   const first=await service.check(target,ids[0]);
@@ -79,7 +81,7 @@ test('50 家店复用商品结果时各自核对并回写 SKU 规则结果',asyn
   const vendor={productRule:async shop=>{ruleReads++;await new Promise(resolve=>setTimeout(resolve,Number(shop)%4));
     return {productSpecRule:Number(shop)%2?genericRule().productSpecRule:
       {supportPropertyDiy:false,requiredSpecDetails:[{sellPropertyName:'颜色分类',required:true,supportDiy:true}]}};}};
-  const fetcher=async()=>({ok:true,json:async()=>({success:true,data:[]})});
+  const fetcher=propertyFetcher;
   const make=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,sharedChecks,
     history:async()=>{historyReads++;await new Promise(resolve=>setTimeout(resolve,5));return [row];},
     inspect:async()=>{checks++;throw new Error('不应重复商品预检');},onCheck:async value=>written.push(value)});
@@ -107,7 +109,7 @@ test('50 家店复用旧通过记录时仅刷新一次原货源属性，避免�
     supplier:async()=>({newProductFormat:{42:{property_id:'42',property_name:'材质',type:'text',value:'原商品材质'}}}),
     platform:async()=>{platformReads++;return {brandName:'其他商品品牌'};},
     productRule:async()=>genericRule()};
-  const fetcher=async()=>({ok:true,json:async()=>({success:true,data:[{property_id:'42',property_name:'材质',required:true,type:'text'}]})});
+  const fetcher=async url=>catalogue(url,[{property_id:'42',property_name:'材质',required:true,type:'text'}]);
   const make=()=>new ListingInspector({cloud:sharedCloud,auth:{accountKey,token:'x',gwfp:'y'},vendor,fetcher,sharedChecks,
     history:async()=>[row],inspect:async()=>{checks++;throw new Error('不应重复商品预检');},onCheck:async value=>written.push(value)});
   const results=await Promise.all(Array.from({length:50},(_,i)=>make().check({...target,shop:{id:String(201+i)}},ids[0])));

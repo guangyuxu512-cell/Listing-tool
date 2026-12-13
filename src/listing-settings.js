@@ -25,6 +25,22 @@ function option(options,value){
   return Array.isArray(options)?options.find(item=>text(item?.value)===value):undefined;
 }
 
+async function matchedService(vendor,cache,id,ids,parent=false){
+  const match=await cache.get(['after-sale',id,...ids],()=>vendor.afterSaleTemplate(ids,id));
+  if(match==null)return null;
+  const path=match.categoryData;
+  if(path!=null&&!Array.isArray(path))throw new Error('聚水潭售后配置类目格式无效');
+  const matched=(path||[]).map(item=>text(typeof item==='object'?item?.categoryId:item));
+  if(matched.length>ids.length||matched.some((value,index)=>!value||value!==ids[index]))
+    throw new Error('聚水潭售后配置与商品类目不一致');
+  // A parent lookup can be used only when the merchant explicitly configured
+  // this parent for descendants. Never inherit a sibling's service or duration.
+  if(parent&&(!matched.length||matched.length!==ids.length||match.isParent!=='Y'))return null;
+  if(matched.length&&matched.length<ids.length&&match.isParent!=='Y')
+    throw new Error('聚水潭售后配置未确认适用于此子类目');
+  return match.afterSaleService||null;
+}
+
 // A matched category template supplies actual merchant commitments; never
 // invent a warranty type or duration from the platform's available choices.
 export async function resolveAfterSale({vendor,cache,rule,category,snapshot,loadOriginal}){
@@ -34,16 +50,9 @@ export async function resolveAfterSale({vendor,cache,rule,category,snapshot,load
     return {value:{},issues:[]};
   const config=await shelvesConfig(vendor,cache);
   let configured=null;
-  if(config&&typeof vendor?.afterSaleTemplate==='function'){
-    const ids=category.map(item=>text(item.id));
-    const match=await cache.get(['after-sale',config.id,...ids],()=>vendor.afterSaleTemplate(ids,config.id));
-    if(Array.isArray(match?.categoryData)&&match.categoryData.length){
-      const matched=match.categoryData.map(item=>text(typeof item==='object'?item?.categoryId:item));
-      if(matched.length>ids.length||matched.some((id,index)=>!id||id!==ids[index]))
-        throw new Error('聚水潭售后配置与商品类目不一致');
-    }
-    configured=match?.afterSaleService||null;
-  }
+  const ids=category.map(item=>text(item.id));
+  const canMatch=config&&typeof vendor?.afterSaleTemplate==='function';
+  if(canMatch)configured=await matchedService(vendor,cache,config.id,ids);
   const issues=[],value={};
   const add=(code,message)=>issues.push({kind:'compatibility',code,message});
   const returns=rules.supplyDayReturnRule;
@@ -62,10 +71,16 @@ export async function resolveAfterSale({vendor,cache,rule,category,snapshot,load
       const original=originalAfterSale(await loadOriginal(),category);
       if(original)current=original.three_guarantees;
     }
+    if(guarantees.required&&canMatch&&!configured&&!text(current.service_type)&&!text(current.duration)){
+      for(let n=ids.length-1;n>0;n--){
+        const inherited=await matchedService(vendor,cache,config.id,ids.slice(0,n),true);
+        if(inherited){current=inherited.three_guarantees||{};break;}
+      }
+    }
     const kind=text(current.service_type),duration=text(current.duration);
     if(kind||duration||guarantees.required){
       const selected=option(guarantees.options,kind);
-      if(!kind||!duration)add('after_sale_guarantee','此类目需要三包服务，请在聚水潭配置服务和期限');
+      if(!kind||!duration)add('after_sale_guarantee','此类目需要三包服务，请在聚水潭配置服务和期限（'+category.at(-1).name+'）');
       else if(!selected||!option(selected.optionList,duration))
         add('after_sale_guarantee','聚水潭三包服务或期限不符合目标店铺类目');
       else value.three_guarantees={service_type:kind,duration};

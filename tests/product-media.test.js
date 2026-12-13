@@ -58,3 +58,20 @@ test('需要 3:4 主图时仅处理商品自己的主图，保留 SKU 图和商�
   assert.equal(f.calls.length,calls);
   await assert.rejects(prepareProductMedia({...fixture(),requireThreeFour:true}),/至少 3 张/);
 });
+
+test('按详情顺序去重，转存撞图再次去重，保留不同参数、主图及 SKU',async()=>{
+  const f=fixture(),link='https://example.test/image.jpg?i=';
+  f.detail.images=[f.detail.images[0],...[2,0,1,3].map(i=>({image_type:'detail',sort_order:i,source_url:link+[1,2,1,3][i]}))];
+  f.snapshot.specGroups[0].values[0].url=link+'1';
+  const input=structuredClone(f.detail);
+  f.api.copyImages=async urls=>urls.map(sourceImage=>({sourceImage,
+    ossImage:'https://images.sursung.com/'+(sourceImage.endsWith('3')?'1':sourceImage.at(-1))+'.jpg'}));
+  const result=await prepareProductMedia(f);
+  assert.deepEqual(result.detail.images.filter(x=>x.image_type==='detail').map(x=>[x.sort_order,x.source_url]),
+    [[0,'https://images.sursung.com/1.jpg'],[1,'https://images.sursung.com/2.jpg']]);
+  assert.equal(result.detail.images.filter(x=>x.image_type==='main').length,1);
+  assert.ok(result.snapshot.specGroups[0].values[0].url);
+  assert.deepEqual(f.detail,input);
+  const over=fixture();for(let i=0;i<59;i++)over.detail.images.push({image_type:'detail',source_url:link+i});
+  await assert.rejects(prepareProductMedia(over),/60 张.*50 张/);assert.deepEqual(over.calls,[]);
+});

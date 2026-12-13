@@ -1,6 +1,6 @@
 // A passed product check is shared across shops and computers. The product
 // version is the fence; shop-specific publishing data is never carried over.
-export const CHECK_CACHE_VERSION='2026.11.29.1';
+export const CHECK_CACHE_VERSION='2026.12.13.1';
 export const CHECK_CACHE_MAX_AGE_MS=7*24*60*60*1000;
 const accountPattern=/^[a-f0-9]{64}$/;
 const safeText=(v,max=200,allowEmpty=false)=>{

@@ -66,3 +66,21 @@ test('50 店并发按各店规则检查，同类目只读取一次配置且不�
   assert.equal(independent.value.three_guarantees.duration,'730');
   assert.equal(results[0].value.three_guarantees.duration,'365');
 });
+
+test('只继承明确适用的上级三包，期限按店验证，部分配置不拼接',async()=>{
+  const parent={categoryData:[{categoryId:'100'}],isParent:'Y',afterSaleService:{
+    three_guarantees:{service_type:'1',duration:'365'}}};
+  const check=async(value,leaf=null,settings=rule())=>{
+    const f=fixture();f.vendor.afterSaleTemplate=async ids=>ids.length>1?leaf:value;
+    return resolveAfterSale({...f,rule:settings,category});
+  };
+  assert.deepEqual((await check(parent)).value.three_guarantees,parent.afterSaleService.three_guarantees);
+  for(const value of [{...parent,isParent:'N'},{...parent,categoryData:[]},null]){
+    assert.equal((await check(value)).issues[0].code,'after_sale_guarantee');
+  }
+  await assert.rejects(check({...parent,categoryData:['999']}),/不一致/);
+  const partial={afterSaleService:{three_guarantees:{service_type:'1'}}};
+  assert.equal((await check(parent,partial)).issues[0].code,'after_sale_guarantee');
+  const changed=rule();changed.afterSaleService.threeGuaranteesRule.options[0].optionList=[{value:'90'}];
+  assert.equal((await check(parent,null,changed)).issues[0].code,'after_sale_guarantee');
+});

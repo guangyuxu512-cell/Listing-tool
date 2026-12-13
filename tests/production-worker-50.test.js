@@ -122,6 +122,7 @@ test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
         const freight=String(Number(url.searchParams.get('shopId'))+700);
         return success({expressTemplateDetailVOS:[{id:freight,templateName:'运费'}]});
       }
+      case 'getCategory':return success([{parent_id:'0',id:'11',name:'类目',is_leaf:true,enable:true}]);
       case 'getCateProperty':return success([{property_id:'0',property_name:'品牌',required:true}]);
       case 'selectStoresInfo':return success(shops.map(shopId=>({shopId,shopName:'店'+shopId,enabled:true,supplierId:'88',sessionStatus:2})));
       case 'queryPlatformData':return success(saved.get(body.itemSpuId)||{id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11']});

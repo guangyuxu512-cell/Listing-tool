@@ -1,4 +1,4 @@
-import {inspectProduct} from './preflight.js';
+import {inspectProduct,resolveCategory} from './preflight.js';
 import {failedCheckReport} from './listing-feedback.js';
 import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
 import {cachedCheck} from './check-cache.js';
@@ -12,7 +12,7 @@ import {platformRuleIssues} from './platform-rules.js';
 import {resolveSizeTemplate} from './size-template.js';
 import {shelvesConfig,resolveAfterSale} from './listing-settings.js';
 import {selectMainImages} from './product-images.js';
-import {categoryProperties} from './shops.js';
+import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {inspectCategoryAttributes} from './category-attributes.js';
 
@@ -106,6 +106,10 @@ export class ListingInspector {
       const issues=[];
       report.warnings=(report.warnings||[]).filter(item=>item!=='商品尺码表缺失，本次使用匹配的店铺尺码表');
       try{
+        const shop=String(target.shop.id);
+        report.category=await resolveCategory(
+          {categoryTree:parent=>categoryTree(this.auth,shop,parent,this.fetcher)},
+          {targetCategory:report.category},this.categoryCache,shop);
         const [snapshot,detail,properties]=await Promise.all([
           this.cachedCloud.edit(productId),this.cachedCloud.detail(productId),
           this.currentRuleCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(this.auth,target.shop.id,leaf,this.fetcher))]);

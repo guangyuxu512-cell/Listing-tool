@@ -20,7 +20,8 @@ import {ProductBatchCache} from './product-batch-cache.js';
 import {writeJournal} from './journal-store.js';
 import {stopReason as describeStop,manualStopReason,isShopDailyQuota} from './job-stop-reason.js';
 import {safeMessage} from './safe-message.js';
-import {deferUnreleased,scheduleItemRetry} from './item-retry.js';
+import {deferUnreleased,scheduleItemRetry,scheduleBusyRetry} from './item-retry.js';
+import {confirmBusyRejection} from './listing-outcome.js';
 export {validatePayload} from './listing-payload.js';
 export {supplierSkuMap} from './supplier-source.js';
 
@@ -206,8 +207,13 @@ export class PublisherRunner {
         if(!ready.length)break;
         entries.push(...ready);
       }
-      const {target}=entries[index];let {report}=entries[index];
+      let {target,report}=entries[index];
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
+      const rejected=record.itemRetry?.rejected;
+      const originalVersion=target.expectedVersions?.[report.id];
+      if(rejected){
+        target={...target,expectedVersions:{...target.expectedVersions,[report.id]:rejected.productVersion}};
+      }
       if(target.blockedProductIds?.includes(report.id)){
         record.status='deferred';record.message='已有上架记录，结果待核对';
         record.receiptProblemCode='existing_listing_pending';
@@ -233,7 +239,8 @@ export class PublisherRunner {
         }
       }
       const expectedVersion=target.expectedVersions?.[report.id];
-      if(expectedVersion&&report.version&&report.version!==expectedVersion){
+      if((rejected&&originalVersion&&originalVersion!==rejected.productVersion)||
+          (expectedVersion&&report.version&&report.version!==expectedVersion)){
         record.status='failed';record.message='商品资料已改变，请按当前版本重新派发';
         record.receiptProblemCode='product_version_changed';record.issueDetails=[];
         this.save();this.update(target);batch.release(report.id);continue;
@@ -254,9 +261,21 @@ export class PublisherRunner {
       record.status='preparing';record.attempted=true;this.save();
       const lease={};
       try{
+        if(rejected){
+          // Re-read after the delay, before reserving or modifying a carrier.
+          // If the old result changed, it remains the only submission.
+          let evidence;
+          try{evidence=await confirmBusyRejection(this.api,rejected.progressId,record.shopId);}
+          finally{if(evidence?.state!=='rejected')Object.assign(record,rejected);}
+          if(evidence.state==='success'){
+            record.status='success';record.result=evidence.result;record.recoveredFromUnknown=true;continue;
+          }
+          if(evidence.state!=='rejected')throw Object.assign(new Error('繁忙后原提交结果待确认'),{uncertain:true});
+        }
         const result=await this.one(target,report,record,saleType,lease,batch.get(report.id));record.status='success';record.result=result;
       }catch(error){
         if(Array.isArray(error?.issueDetails))record.issueDetails=error.issueDetails;
+        if(!this.stopRequested&&scheduleBusyRetry(record,error,this.now()))continue;
         if(!this.stopRequested&&scheduleItemRetry(record,error,this.now()))continue;
         if(error?.requestSummary)record.failedRequest=error.requestSummary;
         if(error?.code)record.receiptProblemCode=error.code;
