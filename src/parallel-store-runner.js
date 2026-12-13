@@ -19,7 +19,7 @@ export const MAX_CONCURRENT_STORES=50;
 export class ParallelStoreRunner {
   constructor({script,directory,acquireCarrier,tryAcquireCarrier,acquireWorker=async()=>()=>{},vendorFetch,onProgress,onCheck,onRecover,onVerification,
     onVerificationFailure,onRateLimited,workerFactory,maxWorkers=MAX_CONCURRENT_STORES,
-    sleep=(ms,signal)=>delay(ms,undefined,{signal}),now=Date.now,retryBaseMs=60000,retryMaxMs=900000,retryLimit=Infinity,reconcilePending=null}){
+    sleep=(ms,signal)=>delay(ms,undefined,{signal}),now=Date.now,retryBaseMs=60000,retryMaxMs=60000,retryLimit=3,reconcilePending=null}){
     if(typeof workerFactory!=='function')throw new Error('店铺执行器不可用');
     Object.assign(this,{script,directory,acquireCarrier,tryAcquireCarrier,acquireWorker,vendorFetch,onProgress,onCheck,onRecover,
       onVerification,onVerificationFailure,onRateLimited,workerFactory,maxWorkers,sleep,now,retryBaseMs,retryMaxMs,retryLimit,reconcilePending});
@@ -126,7 +126,7 @@ export class ParallelStoreRunner {
     // Verify exact membership before writing over an existing journal.
     queuedRound(prepared,this.job);
     this.save();
-    let retryCount=0;
+    let retryCount=this.job.retryCount||0;
     for(;;){
       if(this.manualStop)break;
       this.job.storePauses ||= {};
@@ -170,7 +170,12 @@ export class ParallelStoreRunner {
       this.job.stopReason=this.pauseReason;
       if(!isAutoRetryReason(this.pauseReason))break;
       if(!this.job.tasks.some(task=>task.status==='queued'))break;
-      if(retryCount>=this.retryLimit)break;
+      if(retryCount>=this.retryLimit){
+        // Keep queued evidence for manual recovery. Reopening the app must
+        // not silently grant another retry budget to the same stopped job.
+        this.job.autoResume=false;
+        break;
+      }
       retryCount++;
       const waitMs=Math.min(this.retryMaxMs,this.retryBaseMs*2**Math.min(retryCount-1,10));
       this.job.status='waiting';this.job.lastPauseReason=this.pauseReason;this.job.retryCount=retryCount;

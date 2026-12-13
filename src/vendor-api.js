@@ -59,9 +59,13 @@ export class VendorApi {
         throw Object.assign(new Error('聚水潭商品详情读取失败（1020200），任务已暂停，请稍后重试'),{code:'VENDOR_PAUSE',vendorCode:code});
       const message=String(result?.message||result?.msg||'').replace(/<[^>]*>/g,'').replace(/&nbsp;/gi,' ')
         .replace(/pdc_[A-Za-z0-9_-]+/g,'[已隐藏]').slice(0,180);
+      if(!write&&code==='5000'&&/^(系统异常[,，]\s*请重试|平台接口服务繁忙.*请稍后重试)[。！!]?$/u.test(message.trim()))
+        throw failure(Object.assign(new Error(message),{code:'VENDOR_NETWORK',vendorCode:code}));
       const error=new Error(code==='10209998'?'聚水潭要求安全验证，请在聚水潭页面完成验证后重试':
         ('聚水潭未成功'+(code?'（'+code+'）':'')+(message?'：'+message:'')));
-      error.code=code;if(write&&code==='1006')error.uncertain=true;throw error;
+      error.code=code;
+      if(write&&(code==='1006'||code==='5000'&&/系统异常|服务繁忙/.test(message)))error.uncertain=true;
+      throw error;
     }
     return result.data;
   }
@@ -97,8 +101,12 @@ export class VendorApi {
       {query:{shopId,leafCategoryId}});
   }
   async sizeTemplates(shopId){
-    return this.request('/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
+    const data=await this.request('/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
       {query:{shopId,pageSize:1000,pageNum:0,templateType:'size_info'}});
+    if(!Array.isArray(data?.sizeTemplateList))
+      throw Object.assign(new Error('店铺尺码模板列表读取不完整，暂时无法确认'),{code:'VENDOR_NETWORK',
+        requestSummary:{operation:'queryComponentTemplateList'}});
+    return data;
   }
   async shelvesConfigs(){
     return this.request('/api/goods/goods/goItemShelvesTemplate/queryConfigTemplateListV2');
@@ -143,7 +151,9 @@ export class VendorApi {
     // 与原有上架工具一致：预测列表未命中时沿用商品库已核验的类目，
     // 仅使用平台返回的推荐编号，不改成预测的其他类目。
     const recommended=options[0]?.forecastCategory;
-    if(!Array.isArray(recommended)||!recommended.length)throw new Error('目标店铺未返回类目预测');
+    if(!Array.isArray(recommended)||!recommended.length)
+      throw Object.assign(new Error('目标店铺未返回类目预测'),{code:'VENDOR_NETWORK',
+        requestSummary:{operation:'categoryForecastDyWithNameAndMainImageV2'}});
     const recommendationId=recommended[0]?.categoryRecommendId;
     return category.map((x,index)=>({categoryId:String(x.id),categoryName:String(x.name||''),
       isLeaf:index===category.length-1,categoryRecommendId:recommendationId}));

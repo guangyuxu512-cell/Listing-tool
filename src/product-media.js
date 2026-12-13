@@ -1,5 +1,5 @@
 import {isVendorFatal} from './vendor-fatal.js';
-import {mainImageError,selectMainImages} from './product-images.js';
+import {detailImagePlan,mainImageError,selectMainImages} from './product-images.js';
 
 // These styles and response mappings match 聚水潭's own image tools. Main and
 // SKU pictures retain the original content with padding; detail images keep
@@ -121,7 +121,10 @@ async function checkBatch(api,shopId,entries,signal,verifyOnly=false){
 
 export async function prepareProductMedia({detail,snapshot,api,shopId,cache=mediaCache(),signal,requireThreeFour=false,mainImageUrls}){
   stopped(signal);
-  const images=(Array.isArray(detail.images)?detail.images:[]).map(item=>({...item}));
+  const source=Array.isArray(detail.images)?detail.images:[];
+  const plan=detailImagePlan(source);
+  if(plan.issue)throw new Error(plan.issue);
+  const images=[...source.filter(x=>x.image_type!=='detail'),...plan.unique].map(item=>({...item}));
   const specGroups=(Array.isArray(snapshot.specGroups)?snapshot.specGroups:[]).map(group=>({...group,
     values:(Array.isArray(group.values)?group.values:[]).map(value=>({...value}))}));
   const refs=[];
@@ -178,7 +181,10 @@ export async function prepareProductMedia({detail,snapshot,api,shopId,cache=medi
   }
   for(const {owner,key} of final)transferred(owner[key]);
   stopped(signal);
-  return {detail:{...detail,images},snapshot:{...snapshot,specGroups},threeFourImages};
+  // Separate source links can become a single URL after conversion.
+  const converted=detailImagePlan(images);
+  return {detail:{...detail,images:[...images.filter(x=>x.image_type!=='detail'),...converted.unique]},
+    snapshot:{...snapshot,specGroups},threeFourImages};
 }
 
 export {SQUARE_JPEG,THREE_FOUR_JPEG,FORMAT_JPEG};

@@ -24,6 +24,7 @@ test('50 店同一已预检商品不重复预检，分别提交各店和运费',
     images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:`https://images.sursung.com/${i}.jpg`})),
     sourceAttributes:[{id:'0',name:'品牌',values:['无品牌']}],targetAttributes:[]};
   let historyReads=0,prechecks=0;
+  const checkedShops=new Set();
   const cloud={request:async route=>{assert.equal(route,'/api/v1/listing-readiness/query');historyReads++;return {reports:[prior]};},
     edit:async()=>structuredClone(snapshot),detail:async()=>structuredClone(detail),skuPlan:mockSkuPlan(()=>snapshot)};
   const records=new Map(),submitted=[];
@@ -42,6 +43,11 @@ test('50 店同一已预检商品不重复预检，分别提交各店和运费',
     },progress:async progressId=>({progressInfo:[{isEnd:true,successInfo:{productId:'posted-'+progressId.slice(1)}}]})};
   const fetcher=async url=>{
     const parsed=new URL(url),shop=parsed.searchParams.get('shopId');
+    if(parsed.pathname.endsWith('/getCategory')){
+      assert.equal(parsed.searchParams.get('cid'),'0');
+      checkedShops.add(shop);
+      return {ok:true,json:async()=>({success:true,data:[{parent_id:'0',id:'11',name:'类目',is_leaf:true,enable:true}]})};
+    }
     return {ok:true,json:async()=>url.includes('queryFreightTemplateList')?
       {success:true,data:{expressTemplateDetailVOS:[{id:String(Number(shop)+700),templateName:'运费'}]}}:
       {success:true,data:[{property_id:'0',property_name:'品牌'}]}};
@@ -66,6 +72,7 @@ test('50 店同一已预检商品不重复预检，分别提交各店和运费',
   const job=await manager.run({auth:{accountKey:'b'.repeat(64)},prepared:{saleType:1,plan,results,streamChecks:true,
     carrierCandidates:Array.from({length:60},(_,i)=>({spu:'carrier-'+i,co:'88'}))}});
   assert.equal(historyReads,1);assert.equal(prechecks,0);assert.equal(submitted.length,50);
+  assert.deepEqual(checkedShops,new Set(plan.map(row=>row.shop.id)));
   assert.equal(new Set(submitted).size,50);
   assert.deepEqual(job.tasks.filter(row=>row.status!=='success').map(row=>row.message),[]);
   for(const row of job.tasks)assert.equal(row.result.productId,'posted-'+row.shopId);

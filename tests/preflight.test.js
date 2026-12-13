@@ -194,3 +194,29 @@ test('新版平台 SKU 规则不匹配时报告，三张主图可用于生成 3:
   assert.ok(report.issueDetails.some(issue=>issue.code==='sku_platform_rule'&&/尺码大小/.test(issue.message)));
   assert.equal(report.issueDetails.some(issue=>issue.code==='main_image_three_four'),false);
 });
+
+test('同一条父子路径按 ID 跟随改名，禁用、歧义和换店不能套用原店结果',async()=>{
+  const targetCategory=[{id:'1001',name:'旧箱包'},{id:'1002',name:'功能箱包'},{id:'1003',name:'旧功能包'}];
+  const cache=new Map(),product={targetCategory};
+  const tree=(shopId,items)=>({categoryTree:async parent=>({shopId,items:parent==='1002'?items:branches[parent]})});
+  const leaf=branches['1002'][0];
+  const found=await resolveCategory(tree('1',[leaf,{...leaf,id:'9'}]),product,cache,'1');
+  assert.equal(found.at(-1).name,leaf.name);assert.equal(found[0].name,'箱包');
+  assert.equal(targetCategory[0].name,'旧箱包');
+  await assert.rejects(resolveCategory(tree('2',[{...leaf,enabled:false}]),product,cache,'2'),/未开放/);
+  await assert.rejects(resolveCategory(tree('3',[leaf,leaf]),product,cache,'3'),/无法确认/);
+  await assert.rejects(resolveCategory(tree('4',[{...leaf,id:'999'}]),product,cache,'4'),/无法确认/);
+  await assert.rejects(resolveCategory(tree('5',[{...leaf,isLeaf:false}]),product,cache,'5'),/层级不完整/);
+});
+
+test('预检按去重后的详情图数判断上限，不修改原图',()=>{
+  const detail=sample(),add=i=>detail.images.push({image_type:'detail',source_url:'https://example.test/'+i+'.jpg'});
+  for(let i=0;i<52;i++)add(Math.min(24,i));
+  const first=checkProduct(detail,snapshot(),groupId);
+  assert.equal(first.detailCount,25);assert.deepEqual(first.issues,[]);
+  for(let i=25;i<60;i++)add(i);
+  const next=checkProduct(detail,snapshot(),groupId);
+  assert.equal(next.detailCount,60);assert.match(next.issues[0],/60 张.*50 张/);
+  assert.equal(next.issueDetails[0].code,'images');
+  assert.equal(detail.images.length,90);
+});

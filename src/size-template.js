@@ -35,7 +35,8 @@ function matchesForm(form,required){
 export function chooseSizeTemplate(rule,response,snapshot){
   const settings=rule?.componentTemplateRule;
   if(!settings?.sizeTemplateIsShow || !settings?.sizeTemplateRequired)return null;
-  const templates=Array.isArray(response?.sizeTemplateList)?response.sizeTemplateList:[];
+  if(!Array.isArray(response?.sizeTemplateList))throw new Error('店铺尺码模板列表读取不完整，暂时无法确认');
+  const templates=response.sizeTemplateList;
   if(!templates.length)throw new Error('店铺未设置尺码模板，此商品类目需要尺码模板');
   const required=requiredSizes(snapshot);
   const subtype=text(settings.supportTemplateSubType);

@@ -11,6 +11,7 @@ import {restoreResumePlan,queuedRound} from '../src/resume-plan.js';
 import {scheduleItemRetry} from '../src/item-retry.js';
 import {SharedProductChecks} from '../src/shared-product-checks.js';
 import {submitListing} from '../src/listing-submission.js';
+import {waitForListingResult} from '../src/listing-outcome.js';
 import {mergeStoreJournals} from '../src/recovery.js';
 import {listFreight,categoryProperties,categoryTree} from '../src/shops.js';
 import {CloudClient} from '../src/cloud.js';
@@ -21,7 +22,7 @@ const network=(code='VENDOR_NETWORK')=>Object.assign(new Error('连接中断'),{
 const auth={accountKey:'a'.repeat(64)};
 const start=Date.parse('2026-12-12T04:00:00Z');
 
-function runStores(name,count,execute,{ids=['A','B','C'],onWait,stream=false,inspect,previous,account=auth,now=start}={}){
+function runStores(name,count,execute,{ids=['A','B','C'],onWait,stream=false,inspect,previous,account=auth,api={},now=start}={}){
   const directory=path.join(root,name),waits=[],calls=[],lastAttemptByShop=new Map();
   const plan=Array.from({length:count},(_,i)=>({shop:{id:String(i+1),name:'店'+(i+1)},groupId:'g',freightId:'7',productIds:ids}));
   const prepared={profileId:'a'.repeat(32),accountKey:account.accountKey,saleType:2,streamChecks:stream,plan,
@@ -34,7 +35,7 @@ function runStores(name,count,execute,{ids=['A','B','C'],onWait,stream=false,ins
       await onWait?.(manager,ms);now+=ms;
     },
     workerFactory:opts=>{
-      const worker=new PublisherRunner({...opts,auth:account,cloud:{edit:async()=>({}),detail:async()=>({})},api:{},
+      const worker=new PublisherRunner({...opts,auth:account,cloud:{edit:async()=>({}),detail:async()=>({})},api,
         now:()=>now,sleep:async ms=>{now+=ms;},lastAttemptByShop,shopMedia:opts.mediaCache,inspect});
       worker.one=async(target,report,row,mode,lease,prefetch)=>{
         await prefetch;
@@ -108,21 +109,21 @@ test('50 件中 4 件遇读取故障，仅释放未确认的那一件暂缓，�
   await assert.rejects(runStores('release-submitted',1,async()=>assert.fail(),{ids,previous:old}),/提交记录/);
 });
 
-test('预检故障独立延时 5/10/20/30/60 秒并封顶，正常商品先执行，切换操作重置',async()=>{
-  let remaining=6;
+test('预检故障最多补读三次，正常商品先执行，切换操作不重置总次数',async()=>{
+  let remaining=3;
   const {job,waits,calls}=await runStores('checks',1,async()=>({}),{stream:true,
     inspect:async({productId})=>{
       if(productId==='A'&&remaining-->0)throw network();
       return {id:productId,issues:[],category:[],warnings:[]};
     }});
   assert.deepEqual(calls,[['1','B'],['1','C'],['1','A']]);
-  assert.deepEqual(waits,[10000,20000,30000,60000,60000]); // B/C used the first 5 seconds
+  assert.deepEqual(waits,[10000,20000]); // B/C used the first 5 seconds
   const last=job.tasks[0].lastRetry;
   assert.equal(Date.parse(last.history[1].at)-Date.parse(last.history[0].at),15000);
-  assert.equal(last.attempts,6);assert.equal(last.history.length,5);assert.equal(job.retryCount,undefined);
+  assert.equal(last.attempts,3);assert.equal(last.history.length,2);assert.equal(job.retryCount,undefined);
   const row={status:'checking',itemRetry:last};
   assert.ok(scheduleItemRetry(row,Object.assign(network(),{requestSummary:{operation:'queryGoodsDetail'}}),start));
-  assert.equal(Date.parse(row.itemRetry.nextAt)-start,5000);
+  assert.equal(row.status,'failed');assert.equal(row.itemRetry,undefined);assert.match(row.message,/上限，未提交/);
 });
 
 test('转存与格式转换接口模拟 504，29 张图只重取未确认部分，分店隔离',async()=>{
@@ -147,9 +148,93 @@ test('转存与格式转换接口模拟 504，29 张图只重取未确认部分�
   assert.deepEqual(requests,{'1':[20,9,9],'2':[20,9]});assert.deepEqual(formats,requests);
   const retry=job.tasks[0].lastRetry;
   assert.equal(retry.history[0].request.operation,'imageToOss');
-  assert.equal(retry.reason.request.operation,'imageResize');assert.equal(retry.attempts,1);
+  assert.equal(retry.reason.request.operation,'imageResize');assert.equal(retry.attempts,2);
   assert.equal(retry.reason.request.httpStatus,504);assert.ok(retry.reason.request.elapsedMs>=0);
   assert.doesNotMatch(JSON.stringify(retry),/example.test|fixture|mock/);
+});
+
+test('同一商品连续故障只补读三次，换接口、换检查阶段和重启均不重置，其他商品先完成',async()=>{
+  let saved;
+  const fail=async({row})=>{
+    if(row.productId!=='A')return {productId:row.productId};
+    throw Object.assign(network(),{requestSummary:{operation:row.itemRetry?'imageResize':'queryFreightTemplateList'}});
+  };
+  const {job,calls}=await runStores('cap',2,fail,{onWait:async manager=>{
+    saved=structuredClone(manager.job);
+  }});
+  assert.equal(job.status,'finished');assert.equal(job.retryCount,undefined);
+  for(const shop of ['1','2']){
+    const items=job.tasks.filter(t=>t.shopId===shop);
+    assert.deepEqual(items.map(t=>t.status),['failed','success','success']);
+    assert.equal(items[0].receiptProblemCode,'read_retries_exhausted');
+    assert.deepEqual(calls.filter(([id])=>id===shop).map(([,p])=>p),['A','B','C','A','A','A']);
+  }
+  const after=await runStores('cap-resume',2,fail,{previous:saved,now:Date.parse(saved.nextRetryAt)});
+  assert.equal(after.job.status,'finished');
+  assert.ok(after.calls.length>0&&after.calls.length<=2&&after.calls.every(([,p])=>p==='A'));
+  const legacy={status:'checking',itemRetry:{...job.tasks[0].lastRetry,attempts:1}};
+  assert.equal(scheduleItemRetry(legacy,network('CLOUD_NETWORK'),start),true);
+  assert.equal(legacy.status,'failed');
+});
+
+const busy='【抖店】平台接口服务繁忙，请稍后重试，如果多次报错，可以联系在线客服。';
+const busyEvent={progressInfo:[{isEnd:true,exceptionStatus:true,errorMsg:busy}]};
+const busyFailure={state:'failed',message:'上架失败：'+busy};
+test('平台繁忙仅双重证实的单店单品终局失败可以延后一次，迟到成功、冲突、重启均不重发',async()=>{
+  for(const mode of ['second-failed','later-success','log-empty','lost','new-success','conflict','stop','prior-success']){
+    let polls=0,logs=0,writes=0,saved;
+    const api={
+      progress:async(id,shop)=>{
+        assert.equal(shop,'1');assert.match(id,/^attempt-[12]$/);polls++;
+        if(polls>=2&&mode==='lost')throw network();
+        if(mode==='prior-success')return {progressInfo:[{successInfo:{productId:'seen'}},...busyEvent.progressInfo]};
+        if(polls===2&&mode==='later-success'||polls===3&&mode==='new-success')
+          return {progressInfo:[{isEnd:true,successInfo:{productId:'accepted'}}]};
+        return busyEvent;
+      },
+      batchResult:async(id,shop)=>{
+        logs++;assert.equal(shop,'1');assert.match(id,/^attempt-[12]$/);
+        if(mode==='lost'&&polls>=2)throw network();
+        if(mode==='log-empty'||mode==='conflict'&&logs===2)return {state:'unresolved'};
+        return busyFailure;
+      }
+    };
+    const run=async({worker,row,now})=>{
+      if(row.productId!=='A')return {productId:'other'};
+      assert.ok(++writes<=2);
+      row.productVersion='d'.repeat(64);row.receiptSubmittedAt=new Date(now).toISOString();
+      row.carrier={spu:'7',co:'9'};row.status='watching';row.progressId='attempt-'+writes;
+      worker.save();
+      return waitForListingResult({api,progressId:row.progressId,shopId:'1',now:()=>now,sleep:assert.fail,onProgress:assert.fail});
+    };
+    const {job,calls}=await runStores('busy-'+mode,1,run,{ids:['A','B'],api,onWait:async manager=>{
+      saved=structuredClone(manager.job);if(mode==='stop')manager.stop();
+    }});
+    assert.equal(job.tasks[1].status,'success');
+    assert.deepEqual(calls.slice(0,2),[['1','A'],['1','B']]);
+    assert.equal(writes,['second-failed','new-success'].includes(mode)?2:1);
+    assert.equal(job.tasks[0].status,({ 'new-success':'success','later-success':'success','second-failed':'failed',
+      stop:'queued'})[mode]||'uncertain',mode);
+    if(mode==='stop'){
+      assert.equal(saved.tasks[0].itemRetry.rejected.progressId,'attempt-1');
+      api.progress=async()=>({progressInfo:[{isEnd:true,successInfo:{productId:'accepted'}}]});
+      const reopened=await runStores('busy-resume',1,run,{previous:saved,ids:['A','B'],api});
+      assert.equal(reopened.job.tasks[0].status,'success');assert.equal(writes,1);
+      assert.equal(reopened.job.tasks[0].progressId,'attempt-1');
+    }
+  }
+});
+
+test('读取模板和类目预测异常有限重读，5000 的写入未知不进入读取队列',async()=>{
+  const fake={token:'fake',gwfp:'fake'},response=data=>async()=>({ok:true,status:200,json:async()=>data});
+  const api=new VendorApi(fake,response({success:false,code:5000,message:'系统异常,请重试'}));
+  await assert.rejects(api.submit({}),error=>error.uncertain===true);
+  const transient=e=>e.code==='VENDOR_NETWORK';
+  await assert.rejects(api.productRule('101','7'),transient);
+  await assert.rejects(listFreight(fake,'101',response({success:false})),transient);
+  await assert.rejects(new VendorApi(fake,response({success:true,data:[]})).forecast('101',{spu:'1'},'标题','',[]),transient);
+  await assert.rejects(new VendorApi(fake,response({success:true,data:{}})).sizeTemplates('101'),transient);
+  await assert.rejects(listFreight(fake,'101',response({success:false,code:1006})),e=>e.code==='1006');
 });
 
 test('提交已发出后查询 504 只核对进度，缺进度号保持待确认，后面的商品仍能提交',async()=>{
@@ -271,4 +356,28 @@ test('店铺与商品库的网络错误记录固定操作名、耗时、状态�
     assert.deepEqual(error.requestSummary,{operation:op,elapsedMs:error.requestSummary.elapsedMs,httpStatus:504});
     return error.requestSummary.elapsedMs>=0;
   });
+});
+
+test('执行器反复中断最多自动恢复三次，保留未发商品，重启不重置次数',async()=>{
+  const directory=path.join(root,'bounded-worker');
+  let calls=0,now=start,interrupted;
+  const waits=[];
+  const prepared={profileId:'a'.repeat(32),accountKey:auth.accountKey,saleType:2,
+    plan:[{shop:{id:'1',name:'一店'},groupId:'g',freightId:'7',productIds:['A']}],
+    results:[{shopId:'1',reports:[{id:'A',issues:[]}]}]};
+  const manager=()=>new ParallelStoreRunner({directory,now:()=>now,
+    workerFactory:()=>{calls++;throw new Error('执行器启动失败');},
+    sleep:async ms=>{
+      waits.push(ms);assert.ok(waits.length<=4);now+=ms;
+      if(waits.length===2)interrupted=JSON.parse(fs.readFileSync(path.join(directory,'publisher-job.json'),'utf8'));
+    }});
+  const result=await manager().run({prepared,auth});
+  assert.equal(calls,4);assert.deepEqual(waits,[60000,60000,60000]);
+  assert.equal(result.autoResume,false);assert.equal(result.status,'stopped');assert.equal(result.tasks[0].status,'queued');
+  const saved=JSON.parse(fs.readFileSync(path.join(directory,'publisher-job.json'),'utf8'));
+  assert.equal(saved.retryCount,3);assert.equal(saved.autoResume,false);
+  assert.equal(restoreResumePlan(saved,prepared.profileId),null);
+  assert.equal(interrupted.retryCount,2);
+  const resumed=await manager().run({prepared:{...prepared,resumeJob:interrupted},auth});
+  assert.equal(calls,6);assert.equal(waits.length,4);assert.equal(resumed.autoResume,false);
 });

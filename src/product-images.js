@@ -1,4 +1,19 @@
 // Prepare images in memory for one publication; the cloud product is never changed.
+// Only identical detail URLs are interchangeable. Keep query strings, image
+// roles and the first occurrence in the order used by the converter.
+export function detailImagePlan(images){
+  const rows=(Array.isArray(images)?images:[]).filter(x=>x?.image_type==='detail')
+    .sort((a,b)=>(a.sort_order??0)-(b.sort_order??0));
+  const seen=new Set(),unique=[];
+  for(const row of rows){
+    const url=String(row.source_url??'').trim();
+    if(!url||seen.has(url))continue;
+    seen.add(url);unique.push(row);
+  }
+  const count=unique.length;
+  return {unique,count,issue:count>50?'详情图去重后仍有 '+count+' 张，超过 50 张，请精简详情图':''};
+}
+
 function mainImageKey(raw) {
   try {
     const url = new URL(String(raw || '').trim());

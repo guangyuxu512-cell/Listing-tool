@@ -23,6 +23,25 @@ function rejected(message){
   return error;
 }
 
+// A busy message alone is not proof of rejection. batchResult only returns
+// failed for a single-product, single-shop batch with one failure and no sale.
+export const isBusyFailure=message=>/^上架失败[：:]\s*【抖店】平台接口服务繁忙[，,]请稍后重试(?:[，,]如果多次报错[，,]可以联系在线客服)?[。.]?$/.test(message);
+
+export async function confirmBusyRejection(api,progressId,shopId,current){
+  try{
+    const data=current??await api.progress(progressId,shopId);
+    const result=readProgress(data),last=data?.progressInfo?.at(-1);
+    if(result.state==='success')return result;
+    if(last?.isEnd!==true||result.state!=='failed'||!isBusyFailure(result.message)||!api.batchResult||
+       data.progressInfo.some(row=>row?.successInfo?.productId||row?.successInfo?.link))
+      return {state:'unresolved'};
+    const log=await api.batchResult(progressId,shopId);
+    if(log?.state==='success')return log;
+    if(log?.state==='failed'&&isBusyFailure(log.message))return {state:'rejected',message:result.message};
+    return {state:'unresolved'};
+  }catch(error){throw uncertainResult('平台繁忙，原提交结果尚未复核',error);}
+}
+
 // Only polls the already-submitted task. It never replays a write.
 export async function waitForListingResult({api,progressId,shopId,now,sleep,onProgress}){
   const deadline=now()+45000;
@@ -31,7 +50,13 @@ export async function waitForListingResult({api,progressId,shopId,now,sleep,onPr
     let current;
     try{current=await api.progress(progressId,shopId);}catch(error){throw uncertainResult('上架已提交，进度读取失败，请检查店铺',error);}
     const result=readProgress(current);
-    if(result.state==='failed')throw rejected(result.message);
+    if(result.state==='failed'){
+      if(!isBusyFailure(result.message))throw rejected(result.message);
+      const verified=await confirmBusyRejection(api,progressId,shopId,current);
+      if(verified.state==='success')return verified.result;
+      if(verified.state==='rejected')throw Object.assign(rejected(verified.message),{rejectedProgressId:progressId});
+      throw uncertainResult('平台繁忙，原提交结果尚未复核');
+    }
     if(result.state==='success')return result.result;
     if(typeof api.batchResult==='function' && (result.state==='unresolved'||now()>=nextLogCheck)){
       nextLogCheck=now()+10000;
@@ -39,7 +64,7 @@ export async function waitForListingResult({api,progressId,shopId,now,sleep,onPr
       try{log=await api.batchResult(progressId,shopId);}
       catch(error){if(isVendorFatal(error))throw uncertainResult('上架已提交，结果待确认',error);}
       if(log?.state==='success')return log.result;
-      if(log?.state==='failed')throw rejected(log.message);
+      if(log?.state==='failed'&&!isBusyFailure(log.message))throw rejected(log.message);
     }
     if(result.state==='unresolved')throw uncertainResult('上架已结束，但未返回商品结果，请检查店铺');
     try{onProgress(result.message);}

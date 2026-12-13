@@ -1,7 +1,7 @@
 import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
-import {selectMainImages} from './product-images.js';
+import {selectMainImages,detailImagePlan} from './product-images.js';
 import {applyListingPackage} from './listing-package.js';
 import {resolveSizeTemplate} from './size-template.js';
 import {shelvesConfig,resolveAfterSale} from './listing-settings.js';
@@ -12,7 +12,7 @@ import {inspectCategoryAttributes} from './category-attributes.js';
 import {BatchCache} from './batch-cache.js';
 
 function baseIssue(message){
-  const images=/主图|图片/.test(message),sku=/SKU|规格/.test(message);
+  const images=/主图|图片|详情图/.test(message),sku=/SKU|规格/.test(message);
   return {kind:'product',code:images?'images':sku?'sku':'product_data',message,tab:images?'images':sku?'sku':'base'};
 }
 
@@ -20,9 +20,10 @@ export function checkProduct(detail,snapshot,groupId) {
   const product=detail?.product, issues=[],warnings=[];
   if(!product || String(product.group_id || '')!==groupId)throw new Error('商品不在选定分组中');
   const images=Array.isArray(detail.images)?detail.images:[];
-  const imageCount=kind=>images.filter(x=>x.image_type===kind && /^https:\/\//i.test(String(x.source_url||''))).length;
-  const mainCount=selectMainImages(images).length,detailCount=imageCount('detail');
+  const mainCount=selectMainImages(images).length,plan=detailImagePlan(images);
+  const detailCount=plan.unique.filter(x=>/^https:\/\//i.test(String(x.source_url||''))).length;
   if(mainCount<3)issues.push('可用主图不足 3 张');
+  if(plan.issue)issues.push(plan.issue);
   const groups=Array.isArray(snapshot?.specGroups)?snapshot.specGroups:[];
   const rows=Array.isArray(snapshot?.skus)?snapshot.skus:[];
   if(!groups.length || !rows.length)issues.push('缺少 SKU 规格');
@@ -47,23 +48,30 @@ export async function resolveCategory(cloud,detail,cache=new Map(),scope='') {
   const names=target.length?target.map(x=>String(x.name||'').trim()):String(detail.product?.category_path||'')
     .split(/\s*(?:→|>>|>)\s*/).map(x=>x.trim()).filter(Boolean);
   if(!names.length || names.length>4 || names.some(name=>!name))throw new Error('缺少完整的抖音类目');
-  const expected=target.length?target.map(x=>String(x.id||'')):[];
+  const expected=target.map(x=>String(x.id||''));
+  if(expected.some(id=>!/^\d+$/.test(id)))throw new Error('缺少完整的抖音类目 ID');
   if(!target.length && !/^\d+$/.test(String(detail.sourceCategoryId||'')))throw new Error('缺少抖音叶子类目 ID');
   let parentId='0',shopId='';const category=[];
   for(let i=0;i<names.length;i++){
     const key=scope+'|'+shopId+'|'+parentId;
     let branch=cache.get(key);
     if(!branch){branch=await cloud.categoryTree(parentId,shopId);cache.set(key,branch);}
-    if(!branch?.shopId || !Array.isArray(branch.items) || (shopId && branch.shopId!==shopId))throw new Error('类目树数据不完整');
+    if(!branch?.shopId || !Array.isArray(branch.items) || (shopId && branch.shopId!==shopId)||
+       (scope&&String(branch.shopId)!==String(scope)))throw new Error('类目树数据不完整');
     shopId=branch.shopId;
-    const choices=branch.items.filter(x=>x && String(x.name||'').trim()===names[i] &&
-      (expected.length?String(x.id)===expected[i]:true) && x.enabled!==false);
-    if(choices.length!==1)throw new Error('抖音类目名称或层级无法确认');
+    const id=target.length?expected[i]:(i===names.length-1?String(detail.sourceCategoryId):'');
+    // Reconcile renamed categories by ID inside the current parent only.
+    // Never use another shop's name, or silently choose a look-alike ID.
+    const choices=branch.items.filter(x=>x&&(id?String(x.id)===id:String(x.name||'').trim()===names[i]));
+    if(!choices.length&&id&&branch.items.some(x=>x&&String(x.name||'').trim()===names[i]))
+      throw new Error('抖音类目 ID 与名称不一致');
+    if(choices.length!==1||!String(choices[0].name||'').trim())
+      throw new Error('抖音类目名称或层级无法确认（'+names[i]+'）');
     const item=choices[0];
+    if(item.enabled===false)throw new Error('目标店铺未开放类目“'+item.name+'”');
     if(typeof item.isLeaf!=='boolean' || item.isLeaf!==(i===names.length-1))throw new Error('抖音类目层级不完整');
     category.push({id:String(item.id),name:String(item.name).trim()});parentId=String(item.id);
   }
-  if(!target.length && category.at(-1).id!==String(detail.sourceCategoryId))throw new Error('抖音类目 ID 与名称不一致');
   return category;
 }
 
@@ -72,7 +80,8 @@ async function resolveCategoryIds(tree,ids,cache,scope){
   for(const [index,id] of ids.entries()){
     const key=scope+'|'+treeShop+'|'+parentId;
     let branch=cache.get(key);if(!branch){branch=await tree.categoryTree(parentId,treeShop);cache.set(key,branch);}
-    if(!branch?.shopId || !Array.isArray(branch.items) || (treeShop&&branch.shopId!==treeShop))throw new Error('类目树数据不完整');
+    if(!branch?.shopId || !Array.isArray(branch.items) || (treeShop&&branch.shopId!==treeShop)||
+       (scope&&String(branch.shopId)!==String(scope)))throw new Error('类目树数据不完整');
     treeShop=branch.shopId;
     const matches=branch.items.filter(item=>String(item.id)===id && item.enabled!==false);
     if(matches.length!==1 || matches[0].isLeaf!==(index===ids.length-1))throw new Error('聚水潭原商品类目在店铺中不可用');

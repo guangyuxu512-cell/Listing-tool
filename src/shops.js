@@ -63,7 +63,12 @@ export async function listFreight(auth,shopId,fetcher = fetch) {
   let result;try{result=await response.json();}catch{throw new Error('运费模板格式无效');}
   checkVendorResult(result);
   const data=result?.data;
-  if(result?.success!==true || !data || !Array.isArray(data.expressTemplateDetailVOS)) throw new Error('获取运费模板失败');
+  if(result?.success!==true || !Array.isArray(data?.expressTemplateDetailVOS)){
+    const error=new Error('获取运费模板失败');
+    if(!result?.code||String(result.code)==='5000'||result.success===true)
+      Object.assign(error,{code:'VENDOR_NETWORK',requestSummary:{operation:'queryFreightTemplateList'}});
+    throw error;
+  }
   return {defaultId:String(data.defaultExpressId ?? ''),items:data.expressTemplateDetailVOS
     .filter(x=>x && /^\d+$/.test(String(x.id)) && typeof x.templateName==='string')
     .map(x=>({id:String(x.id),name:x.templateName,calculateType:Number(x.calculateType)}))};
@@ -91,6 +96,6 @@ export async function categoryTree(auth,shopId,parentId,fetcher = fetch) {
   return {shopId:String(shopId),items:result.data.map(item=>{
     if(typeof item.id==='number'&&!Number.isSafeInteger(item.id))throw new Error('店铺类目 ID 精度无效');
     if(String(item.parent_id)!==String(parentId) || typeof item.is_leaf!=='boolean')throw new Error('店铺类目层级无效');
-    return {id:String(item.id),name:String(item.name||''),isLeaf:item.is_leaf,enabled:item.enable!==false};
+    return {id:String(item.id),name:String(item.name||''),isLeaf:item.is_leaf,enabled:item.enable!==false&&item.enable!==0};
   })};
 }
