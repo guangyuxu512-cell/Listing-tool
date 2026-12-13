@@ -61,6 +61,84 @@ test('manual and remote task progress uses one durable source and keeps its sequ
   restarted.close();
 });
 
+test('旧版结算后仍等待的店铺只纠正一次展示，原 46/50 与回执不变，正常恢复仍可继续',async t=>{
+  const root=await temp(t),store=memoryStore(),sent=[];
+  const options={store,directoryFor:key=>path.join(root,key),clientFactory:()=>({
+    async storeProgress(_token,{progress}){
+      sent.push(...progress);
+      return {items:progress.map(item=>({...item,status:'saved'}))};
+    }
+  })};
+  const reporter=new StoreProgressReporting(options),scope=await reporter.scope();
+  const file=reporter.file(scope,task,'11');
+  const view={taskId:task,accountKey,profileId:profile,status:'stopped',finishedAt:'2026-12-13T06:54:22Z',
+    targets:[{shopId:'11'}],counts:{11:{success:40,failed:6,queued:4}}};
+  store.data.remoteTaskViews={[task]:view};
+  const baseline=structuredClone(store.data);
+  const row={scope,sequence:632,pending:null,last:{shopName:'测试店',completedCount:46,totalCount:50,status:'waiting'}};
+  await reporter.mutate(file,()=>row);
+  await reporter.tick();await reporter.tick();
+  await new StoreProgressReporting(options).tick();
+  assert.deepEqual(sent.map(r=>[r.status,r.completedCount,r.totalCount,r.sequence]),[['paused',46,50,633]]);
+  assert.deepEqual(store.data,baseline);
+  assert.equal((await readOnlyFile(root)).pending,null);
+  store.data.remote.activeTasks={[task]:{taskId:task}};
+  await reporter.progress(task,{phase:'publish',shopId:'11',completed:47,total:50});
+  await reporter.close();
+  const next=await readOnlyFile(root);
+  assert.equal(next.sequence,634);assert.equal(next.last.status,'working');assert.equal(next.last.completedCount,47);
+});
+
+test('旧版结算修正跳过在途、证据不足、身份变化、待发送和冲突记录',async t=>{
+  const root=await temp(t),store=memoryStore(),sent=[];
+  const reporter=new StoreProgressReporting({store,directoryFor:key=>path.join(root,key),
+    clientFactory:()=>({async storeProgress(_token,{progress}){sent.push(...progress);return {items:[]};}})});
+  const scope=await reporter.scope(),file=reporter.file(scope,task,'11');
+  const view={taskId:task,accountKey,profileId:profile,targets:[{shopId:'11'}],status:'attention',finishedAt:new Date().toISOString()};
+  const row={scope,sequence:30,pending:null,last:{shopName:'店',completedCount:46,totalCount:50,status:'waiting'}};
+  for(const patch of [{finishedAt:null},{status:'starting'},{targets:[{shopId:'19'}]},{profileId:'f'.repeat(32)},
+    {accountKey:'d'.repeat(64)},{taskId:'e'.repeat(32)}]){
+    store.data.remoteTaskViews={[task]:{...view,...patch}};
+    await reporter.mutate(file,()=>row);await reporter.tick();
+    assert.deepEqual(await readOnlyFile(root),row);
+  }
+  store.data.remoteTaskViews={[task]:view};
+  for(const patch of [{active:{taskId:task}},{activeTasks:{[task]:{taskId:task}}}]){
+    store.data.remote={...state().remote,...patch};await reporter.tick();
+    assert.deepEqual(await readOnlyFile(root),row);
+  }
+  store.data.remote=state().remote;
+  for(const patch of [{scope:{...scope,workerId:'d'.repeat(32)}},{scope:{...scope,relayBase:'https://other.example'}},
+    {rejected:{status:'invalid'}},{last:{...row.last,status:'paused'}},{sequence:undefined},
+    {pending:{taskId:task,shopId:'11',sequence:30,status:'waiting'}}]){
+    const original={...row,...patch};await reporter.mutate(file,()=>original);await reporter.tick();
+    assert.deepEqual(await readOnlyFile(root),JSON.parse(JSON.stringify(original)));
+  }
+  assert.deepEqual(sent.map(r=>r.status),['waiting']);
+});
+
+test('旧版结算扫描期间有新进度落盘，不回退进度；临时写失败留原记录下轮修正',async t=>{
+  const root=await temp(t),store=memoryStore(),sent=[];
+  let blocked=false;
+  const reporter=new StoreProgressReporting({store,directoryFor:key=>path.join(root,key),
+    writeAtomic:async(...args)=>{if(blocked)throw new Error('写入失败');return writeFileAtomic(...args);},
+    clientFactory:()=>({async storeProgress(_token,{progress}){
+      sent.push(...progress);return {items:progress.map(item=>({...item,status:'saved'}))};
+    }})});
+  const scope=await reporter.scope(),file=reporter.file(scope,task,'11');
+  store.data.remoteTaskViews={[task]:{taskId:task,accountKey,profileId:profile,
+    targets:[{shopId:'11'}],status:'attention',finishedAt:new Date().toISOString()}};
+  const old={scope,sequence:8,pending:null,last:{shopName:'店',completedCount:46,totalCount:50,status:'working'}};
+  const newer={...old,sequence:9,last:{...old.last,completedCount:47}};
+  await reporter.mutate(file,()=>newer);
+  await reporter.pauseFinished(file,old,scope,store.data.remoteTaskViews);
+  assert.deepEqual(await readOnlyFile(root),newer);
+  blocked=true;await reporter.tick();
+  assert.deepEqual(await readOnlyFile(root),newer);assert.equal(sent.length,0);
+  blocked=false;await reporter.tick();await reporter.tick();
+  assert.deepEqual(sent.map(r=>[r.status,r.completedCount,r.sequence]),[['paused',47,10]]);
+});
+
 test('a late acknowledgement never discards a newer store snapshot',async t=>{
   const root=await temp(t),store=memoryStore();let release,started;
   const waiting=new Promise(resolve=>{release=resolve;});

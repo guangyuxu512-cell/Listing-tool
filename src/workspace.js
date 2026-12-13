@@ -317,14 +317,16 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(!task.carrierLeaseId||!sharedCarrierLock)return false;
       try{await sharedCarrierLock.releaseConfirmed(task.carrierLeaseId);return true;}catch{return false;}
     };
+    let initialReport=null;
     const onVerification=(state,observedAuth)=>{
       observeVerification(state,observedAuth||auth,vendor.profileId);
-      for(const target of [sender,...[...extraJobs.values()].map(item=>item.sender)])
+      const targets=initialReport?[]:[sender];
+      for(const {sender:target} of extraJobs.values())targets.push(target);
+      for(const target of targets)
         if(!target.isDestroyed())target.send('publisher:verification',{state});
     };
     const willResume=job=>!!job?.autoResume&&job.tasks?.some(task=>task.status==='queued')&&
       (job.status==='stopped'||job.status==='error');
-    let initialReport=null;
     const reportInitial=async (job,error)=>{
       const finished=job || {...current.job,status:'error',saleType:chosen.saleType};
       queueFeedback(cloud,auth.accountKey,publishReports(finished,chosen),sender);

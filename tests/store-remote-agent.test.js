@@ -78,6 +78,29 @@ test('领取任务后进度携带原窗口和账号，遥测失败不阻塞任�
   assert.equal(origins[0].accountKey,f.store.data.remote.accountKey);
   assert.ok(tasks.length>=2);assert.ok(tasks.every(row=>row.profileId===profile&&row.accountKey===origins[0].accountKey));
 });
+test('结束批次的迟到验证消息在结算期间、结算后及同号恢复时均不重开进度',async()=>{
+  const {agent}=fixture(),reported=[],heartbeat=[],callbacks=[];
+  const task={taskId:ids[0],profileId:profile,targets:[{shopId:'11'}]};
+  const progress={shopId:'11',phase:'publish',completed:46,total:50};
+  const late=()=>callbacks[0]({...progress,current:'等待聚水潭安全验证'});
+  agent.progressTask=(_id,value)=>heartbeat.push(value.completed);
+  agent.onLocalProgress=(_id,value)=>reported.push(value.completed);
+  agent.execute=async(_task,hooks)=>{
+    callbacks.push(hooks.onProgress);
+    hooks.onProgress(progress);
+    return {status:'stopped',tasks:[]};
+  };
+  agent.onLocalTask=async({outcome})=>{if(outcome)late();};
+  agent.finishTask=async()=>{late();return false;};
+  agent.beginTask(task);await agent.executions.get(task.taskId);
+  late();
+  agent.recover=async(_id,hooks)=>{
+    late();hooks.onProgress({...progress,completed:47});return {status:'stopped',tasks:[]};
+  };
+  agent.beginTask(task,{recover:true});await agent.executions.get(task.taskId);
+  assert.deepEqual(reported,[46,47]);assert.deepEqual(heartbeat,[46,47]);
+});
+
 test('已有店铺执行时继续接收另一店铺，并分别回传结果',async()=>{
   const f=fixture();f.agent.busy=()=>false;await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
   f.agent.busy=()=>true;await f.agent.tick();await settle();

@@ -106,9 +106,10 @@ export class StoreProgressReporting {
       void this.flush();
     }
   }
-  async stage(active,snapshot){
+  async stage(active,snapshot,guard){
     const observed=new Date(this.now()).toISOString();
-    await this.mutate(active.file,row=>{
+    return this.mutate(active.file,async row=>{
+      if(guard&&!await guard(row))return null;
       if(row?.scope&&(row.scope.profileId!==active.scope.profileId||row.scope.accountKey!==active.scope.accountKey||
         row.scope.libraryBase!==active.scope.libraryBase))throw new Error('店铺进度来源已变化');
       const sequence=(Number.isSafeInteger(row?.sequence)?row.sequence:0)+1;
@@ -116,6 +117,28 @@ export class StoreProgressReporting {
         libraryBase:active.scope.libraryBase,sequence,occurredAt:observed,status:snapshot.status,
         completedCount:snapshot.completedCount,totalCount:snapshot.totalCount};
       return {...row,scope:row?.scope||active.scope,sequence,last:snapshot,pending:data};
+    });
+  }
+  // Older clients could re-open a paused batch with another shop's events.
+  // Correct its display only. Never infer product results or resume a job.
+  async pauseFinished(file,row,scope,views){
+    const [profile,task,shop]=path.basename(file,'.json').split('-');
+    const last=row.last;
+    if(!views?.[task]?.finishedAt||profile!==scope.profileId||row.scope.workerId!==scope.workerId||row.rejected||
+      !Number.isSafeInteger(row.sequence)||row.sequence<1||!['waiting','working'].includes(last?.status)||
+      count(last.completedCount)===null||count(last.totalCount)===null||last.completedCount>=last.totalCount)return;
+    return this.stage({file,scope,task,shop},{...last,status:'paused'},async current=>{
+      if(current?.sequence!==row.sequence||current.pending||current.rejected||current.last?.status!==last.status||
+        current.scope?.workerId!==scope.workerId||current.scope.relayBase!==scope.relayBase)return false;
+      const state=await this.store.read(),remote=state.remote,view=state.remoteTaskViews?.[task];
+      return view?.taskId===task&&view.profileId===profile&&view.accountKey===scope.accountKey&&
+        ['attention','stopped','error'].includes(view.status)&&Number.isFinite(Date.parse(view.finishedAt))&&
+        Array.isArray(view.targets)&&view.targets.some(target=>target?.shopId===shop)&&
+        remote?.workerId===scope.workerId&&remote.accountKey===scope.accountKey&&remote.profileId===profile&&
+        normalizeRemoteBase(remote.base||DEFAULT_REMOTE_BASE)===scope.relayBase&&
+        state.vendor?.profileId===profile&&state.cloud?.base===scope.libraryBase&&
+        !remote.activeTasks?.[task]&&remote.active?.taskId!==task&&
+        !this.active.has(profile+':'+task+':'+shop)&&!this.updates.has(task+':'+shop)&&!this.closed;
     });
   }
   async progress(task,value,expected={}){
@@ -187,9 +210,14 @@ export class StoreProgressReporting {
       for(const name of ordered){
         const file=path.join(folder,name);let row;
         try{row=JSON.parse(await fs.readFile(file,'utf8'));}catch{continue;}
-        if(!row?.pending||row.scope?.profileId!==scope.profileId||row.scope.accountKey!==scope.accountKey||
+        if(row?.scope?.profileId!==scope.profileId||row.scope.accountKey!==scope.accountKey||
           row.scope.libraryBase!==scope.libraryBase||row.scope.relayBase!==scope.relayBase||
           (row.scope.workerId&&row.scope.workerId!==remote.workerId))continue;
+        if(!row.pending){
+          if(!state.remoteTaskViews||terminal.has(row.last?.status))continue;
+          try{row=await this.pauseFinished(file,row,scope,state.remoteTaskViews);}catch{continue;}
+          if(!row?.pending)continue;
+        }
         entries.push({file,data:row.pending});this.cursor=name;if(entries.length===100)break;
       }
       if(!entries.length)return;
