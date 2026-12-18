@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {relay} from './fixtures/local-relay.js';
 import {once} from 'node:events';
 import {AutoEnrollment} from '../src/auto-enrollment.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
@@ -12,20 +12,14 @@ import {identity} from '../src/live-fetch.js';
 test('自动接入真实本地中转：多窗口令牌、任务隔离和重启',async t=>{
   const parent=path.resolve(os.tmpdir());
   const dir=fs.mkdtempSync(path.join(parent,'listing-auto-enrollment-test-'));
-  const child=spawn(process.env.PYTHON||'python',['tests/fixtures/relay-test-server.py',path.join(dir,'test.sqlite3')],
-    {cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const {child,origin}=await relay(path.join(dir,'test.sqlite3'));
   t.after(async()=>{
     if(child.exitCode===null){child.kill();await Promise.race([once(child,'exit'),new Promise(resolve=>setTimeout(resolve,2000))]);}
     const resolved=path.resolve(dir);
     if(path.dirname(resolved)!==parent||!path.basename(resolved).startsWith('listing-auto-enrollment-test-'))throw new Error('测试目录不安全');
     fs.rmSync(resolved,{recursive:true,force:true});
   });
-  const port=await new Promise((resolve,reject)=>{
-    let data='';const timer=setTimeout(()=>reject(new Error('本地中转启动超时')),10000);
-    child.stdout.on('data',chunk=>{data+=chunk;if(data.includes('\n')){clearTimeout(timer);resolve(Number(data.trim()));}});
-    child.once('error',reject);child.once('exit',code=>reject(new Error('本地中转退出 '+code)));
-  });
-  const origin='http://127.0.0.1:'+port,base=origin+'/listing-api/v1';
+  const base=origin+'/listing-api/v1';
   const adminHeaders={'Content-Type':'application/json','X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),Origin:origin};
   const created=await fetch(origin+'/listing/admin/workers',{method:'POST',headers:adminHeaders,body:JSON.stringify({name:'原窗口'})});
   assert.equal(created.status,201);
