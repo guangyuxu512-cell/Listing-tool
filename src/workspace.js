@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {VendorSession} from './vendor.js';
@@ -134,7 +135,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const storeProgress=new StoreProgressReporting({store,directoryFor});
   const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
-  const userDataDirectory=notificationStore.file?path.dirname(notificationStore.file):process.cwd();
+  const userDataDirectory=notificationStore.file?path.dirname(notificationStore.file):tmpdir();
   const loginEvents=createLoginEventLog({file:path.join(userDataDirectory,'login-events.jsonl')});
   const failureScenes=createFailureSceneRecorder({directory:path.join(userDataDirectory,'failure-scenes'),
     readSetting:async profileId=>(await notificationStore.read()).autoLogin?.[profileId]||null,
@@ -164,6 +165,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     },
     onChallengeObservation:(status,expected,observedAt)=>sessionObserver?.observe(status,expected,observedAt),
     onStatus:(status,observation)=>{
+      if(observation?.timedOut)sessionObserver?.refreshSoon();
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:login-state',{status});
       const expected={profileId:observation?.profileId||loginRecovery.pendingProfile,
         accountKey:observation?.accountKey||loginRecovery.pendingAccount};
@@ -189,7 +191,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       return state.vendor?.profileId!==id||hasPendingLoginVerification(login)||
         isInMemoryLoginPending(id,account.key,state.vendor.secret,saved.token);
     },
-    isBusy:()=>listingBusy()||!!loginRecovery.pending,
+    isBusy:()=>listingBusy()&&!loginRecovery.pending,
+    isRecovering:()=>!!loginRecovery.pending,
     observationEpoch:loginObservationEpoch,
     reserveExpiredObservation:(auth,binding)=>reserveLoginObservation(binding.profileId,auth.accountKey),
     onExpiredObservationUnknown:(auth,binding)=>markLoginObservationUnknown(binding.profileId,auth.accountKey),

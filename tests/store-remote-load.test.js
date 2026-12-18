@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {relay} from './fixtures/local-relay.js';
 import {StoreRemoteAgent} from '../src/store-remote-agent.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 
@@ -13,13 +13,9 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
 test('AI 分两轮派发 20 店和 50 店，单品待确认不挡同店下一批或其他店', {timeout:120000},async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'listing-relay-load-'));
-  const server=spawn('python',['tests/fixtures/relay-test-server.py',path.join(directory,'relay.sqlite3')],
-    {cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const {child:server,origin}=await relay(path.join(directory,'relay.sqlite3'));
   t.after(()=>server.kill());
-  const port=await new Promise((resolve,reject)=>{let buffer='';const timer=setTimeout(()=>reject(new Error('relay timeout')),10000);
-    server.stdout.on('data',chunk=>{buffer+=chunk;if(buffer.includes('\n')){clearTimeout(timer);resolve(Number(buffer.trim()));}});
-    server.once('error',reject);});
-  const origin='http://127.0.0.1:'+port,base=origin+'/listing-api/v1';
+  const base=origin+'/listing-api/v1';
   const admin=await fetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',
     'X-Listing-Admin-Key':'local-test-proxy-secret-'+'x'.repeat(32),Origin:origin},body:JSON.stringify({name:'窗口 A'})});
   const credentials=await admin.json(),client=new RemoteClient(base,{allowLoopbackHttp:true});

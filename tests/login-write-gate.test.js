@@ -58,6 +58,18 @@ test('写入前遇到状态正在更新，更新完成后重新检查',async()=>
   assert.equal(checks,2);assert.equal(sleeps,1);
 });
 
+test('调用方没给超时时间，单窗口验证也只等两分钟，过期不补发',async t=>{
+  const f=setup(profile,'bounded'),deadline=new AbortController();
+  let limit,writes=0;
+  t.mock.method(AbortSignal,'timeout',ms=>{limit=ms;return deadline.signal;});
+  const pending=f.gate({profileId:f.id,accountKey:f.accountKey}).then(()=>writes++);
+  await tick();assert.equal(limit,120000);
+  deadline.abort(new DOMException('timeout','TimeoutError'));
+  await assert.rejects(pending,e=>e.beforeRequest&&e.code==='PRE_SEND_TIMEOUT');
+  await f.credentials.update(s=>{s.autoLogin[profile].pendingLoginVerification=false;});
+  await tick();assert.equal(writes,0);
+});
+
 test('状态读取卡住时，停止或超时能中断等待且不发送', {timeout:5000},async()=>{
   for(const target of ['store','credentials'])for(const mode of ['abort','timeout','cancelled']){
     const f=setup(profile,`hung-${target}-${mode}`,false),controller=new AbortController();let cancelled=false;

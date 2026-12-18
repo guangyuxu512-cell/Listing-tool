@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {relay} from './fixtures/local-relay.js';
 import {StoreRemoteAgent} from '../src/store-remote-agent.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 import {remoteListingHistory} from '../src/remote-listing-history.js';
@@ -13,13 +13,9 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
 test('两个比特窗口独立接收 AI 任务，一个窗口验证或停店不影响另一个窗口', {timeout:120000},async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-two-bit-'));
-  const server=spawn('python',['tests/fixtures/relay-test-server.py',path.join(dir,'relay.sqlite3')],
-    {cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const {child:server,origin}=await relay(path.join(dir,'relay.sqlite3'));
   t.after(()=>server.kill());
-  const port=await new Promise((resolve,reject)=>{let buffer='';const timer=setTimeout(()=>reject(new Error('relay timeout')),10000);
-    server.stdout.on('data',chunk=>{buffer+=chunk;if(buffer.includes('\n')){clearTimeout(timer);resolve(Number(buffer.trim()));}});
-    server.once('error',reject);});
-  const origin='http://127.0.0.1:'+port,base=origin+'/listing-api/v1';
+  const base=origin+'/listing-api/v1';
   let clock=100000;const gates=new Map(),byTask=new Map(),executed=new Map();
   const window=async(label,profile)=>{
     const response=await fetch(origin+'/listing/admin/workers',{method:'POST',headers:{'Content-Type':'application/json',

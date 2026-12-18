@@ -17,6 +17,18 @@ function fixture(t){
   return window;
 }
 
+test('已保存账号遇到超时显示待确认，验证后保留原窗口名',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  const label=()=>w.document.querySelector('#vendor-status').textContent;
+  const name=label();
+  w.mockUI.emit('onLoginState',{status:'登录验证未完成，稍后自动复查'});
+  assert.equal(label(),name+' · 登录待确认');
+  w.mockUI.emit('onLoginState',{status:'登录已恢复，验证待确认'});
+  assert.equal(label(),name+' · 登录待确认');
+  w.mockUI.emit('onLoginState',{status:'登录已恢复'});
+  assert.equal(label(),name);
+});
+
 test('真实设置和店铺数据显示在原稿布局，账号令牌只显示已保存',async t=>{
   const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
   assert.equal(w.document.querySelector('#cloud-base').value,'https://pdc.example');

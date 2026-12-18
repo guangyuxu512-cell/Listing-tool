@@ -33,9 +33,10 @@ if digest(args.baseline) != args.baseline_sha256.lower():
     raise SystemExit('基线安装包校验失败')
 package = json.loads((project / 'package.json').read_text(encoding='utf8'))
 fresh = {'resources/app/package.json': project / 'package.json', '使用说明.md': project / '使用说明.md'}
-for file in (project / 'dist').rglob('*'):
+dist = Path(os.environ.get('LISTING_DIST_ROOT') or project / 'dist').resolve()
+for file in dist.rglob('*'):
     if file.is_file():
-        fresh['resources/app/dist/' + file.relative_to(project / 'dist').as_posix()] = file
+        fresh['resources/app/dist/' + file.relative_to(dist).as_posix()] = file
 for name in ['main.cjs', 'publisher-child.cjs', 'maintenance/resume-legacy-job.cjs',
              'engine/publisher-engine.exe', 'engine/jst-slider.exe']:
     if 'resources/app/dist/' + name not in fresh:

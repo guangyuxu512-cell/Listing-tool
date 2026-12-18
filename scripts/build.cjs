@@ -7,7 +7,7 @@ if(!fs.existsSync(path.join(depsRoot,'node_modules','esbuild')))
   throw new Error('缺少构建依赖，请在项目目录执行 npm ci');
 const deps = createRequire(path.join(depsRoot,'package.json'));
 const esbuild = deps('esbuild');
-const dist = path.join(project,'dist');
+const dist = process.env.LISTING_DIST_ROOT ? path.resolve(process.env.LISTING_DIST_ROOT) : path.join(project,'dist');
 fs.mkdirSync(dist,{recursive:true});
 esbuild.buildSync({entryPoints:[path.join(project,'src/main.js')],bundle:true,platform:'node',format:'cjs',
   target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],external:['electron','bufferutil','utf-8-validate'],

@@ -3,21 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {relay} from './fixtures/local-relay.js';
 import {RemoteAgent} from '../src/remote-agent.js';
 import {RemoteClient,normalizeRemoteBase} from '../src/remote-client.js';
 import {RemoteCarrierLock} from '../src/remote-carrier-lock.js';
 
 async function server(){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-relay-test-'));
-  const child=spawn('python',['tests/fixtures/relay-test-server.py',path.join(dir,'test.sqlite3')],
-    {cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
-  const port=await new Promise((resolve,reject)=>{
-    let data='';const timer=setTimeout(()=>reject(new Error('本地服务启动超时')),10000);
-    child.stdout.on('data',chunk=>{data+=chunk;if(data.includes('\n')){clearTimeout(timer);resolve(Number(data.trim()));}});
-    child.once('error',reject);child.once('exit',code=>reject(new Error('本地服务提前退出 '+code)));
-  });
-  return {child,origin:'http://127.0.0.1:'+port};
+  return relay(path.join(dir,'test.sqlite3'));
 }
 
 test('本地 AI 提交、对应窗口领取并返回逐商品结果',async()=>{

@@ -11,6 +11,7 @@ import {RETRY_DELAY_MS} from './verification-auto.js';
 import {sliderWorkersIdle} from './slider-run.js';
 
 import {BitWindowRelease} from './bit-window-release.js';
+import {LOGIN_RECHECK_MS,loginWait,runLoginRound,waitMessage} from './login-round.js';
 import {CHANNEL_URL,ACCOUNT_LOGIN_URL,loginStartUrl,matchesLaunch,frameUrl,pageSignature,
   retireExpiredWindow,uniquePort} from './login-window.js';
 const profilePattern=/^[a-f0-9]{32}$/i;
@@ -209,7 +210,7 @@ function stopped(){
 const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challengeHidden:false,
   challengeKey:'',challengeRounds:0,challengeAttempts:0,challengeAt:0,challengeOutcome:'',
   challengeReason:'',legacyRenderRetryUsed:false,unconfirmedRetryUsed:false,unconfirmedRetryAt:0,
-  unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false,
+  unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false,loginWaitV1:null,
   challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:'',freshOwnedGeneration:false,
   freshOwnedFrame:'',freshOwnedLoader:'',freshOwnedBrowser:'',freshOwnedBrowserPid:0,freshOwnedNonce:''});
 
@@ -298,7 +299,7 @@ export class LoginRecovery {
       // Re-saving credentials must not erase an in-flight submission or the
       // durable one-time retry marker. An explicit rejection is terminal.
       const sameOwnedRejected=correcting&&previous?.freshOwnedGeneration===true;
-      shared.autoLogin[profileId]=pending?{...previous,secret,accountKey,enabled:true}:sameOwnedRejected?
+      shared.autoLogin[profileId]=pending?{...previous,secret,accountKey,enabled:true,loginWaitV1:null}:sameOwnedRejected?
         {...previous,secret,accountKey,enabled:true,submitted:false,...resetChallenge(),freshOwnedGeneration:true,
           freshOwnedFrame:previous.freshOwnedFrame,freshOwnedLoader:previous.freshOwnedLoader,
           freshOwnedBrowser:previous.freshOwnedBrowser,freshOwnedBrowserPid:previous.freshOwnedBrowserPid,
@@ -343,12 +344,15 @@ export class LoginRecovery {
         clearPersistenceFailure(id,account.key,epoch);setting=await this.settings(id);
       }
       if(hasPendingLoginVerification(setting,this.now())&&!this.verificationProbe){
-        const probe=this.clearConfirmedVerification({state,setting,profileId:id,
-          auth:{...saved,accountKey:account.key,companyKey:account.companyKey}});
+        const controller=new AbortController();
+        const probe=runLoginRound(controller,()=>this.clearConfirmedVerification({state,setting,profileId:id,
+          signal:controller.signal,auth:{...saved,accountKey:account.key,companyKey:account.companyKey}}));
         this.verificationProbe=probe;
         void probe.catch(()=>{}).finally(()=>{if(this.verificationProbe===probe)this.verificationProbe=null;});
       }
       if(!setting.enabled||!setting.secret)return;
+      const waiting=loginWait(setting,this.now());
+      if(waiting){this.setStatus(waitMessage(waiting.kind));return;}
       const evidence=this.expiredEvidence,observedExpired=!!evidence&&evidence.profileId===id&&
         evidence.token===saved.token&&Date.now()<evidence.until;
       if(hasPendingLoginVerification(setting,this.now())&&Number.isFinite(account.expires)&&account.expires>Date.now()/1000&&!observedExpired)return;
@@ -399,13 +403,15 @@ export class LoginRecovery {
     }
     if(!setting?.enabled||!setting.secret)throw Object.assign(new Error('聚水潭登录已失效，请重新读取登录'),{code:'AUTH'});
     if(setting.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请重新设置自动登录'),{code:'AUTH'});
-    if(setting.secret===this.failedSecret&&Date.now()<this.failedUntil)
-      throw Object.assign(new Error(this.status||'自动登录需要处理'),{code:'AUTH'});
+    const waiting=loginWait(setting,this.now());
+    if(waiting||setting.secret===this.failedSecret&&this.now()<this.failedUntil)
+      throw Object.assign(new Error(waiting?waitMessage(waiting.kind):this.status||'自动登录需要处理'),{code:'AUTH',beforeRequest:true});
     if(this.closed)throw stopped();
     const releaseReservation=reserveLoginObservation(profileId,auth.accountKey);
     const persistenceEpoch=loginObservationEpoch(profileId,auth.accountKey);
     try{
-      await this.remember(profileId,setting.secret,{pendingLoginVerification:true,pendingLoginVerificationAt:this.now(),pendingLoginGeneration:randomUUID()},auth.accountKey);
+      await this.remember(profileId,setting.secret,{pendingLoginVerification:true,pendingLoginVerificationAt:this.now(),pendingLoginGeneration:randomUUID(),
+        ...(setting.loginWaitV1?{loginWaitV1:null}:{})},auth.accountKey);
       setting=await this.settings(profileId);
       if(!setting?.pendingLoginVerification)throw new Error('登录验证状态无法保存');
       clearPersistenceFailure(profileId,auth.accountKey,persistenceEpoch);
@@ -427,25 +433,38 @@ export class LoginRecovery {
     const controller=new AbortController();this.controller=controller;this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
     let work;
     try{
-      work=this.run({state,auth,profileId,setting,signal:controller.signal});
+      work=runLoginRound(controller,progress=>this.run({state,auth,profileId,setting,signal:controller.signal,progress}));
       this.pending=work;
       return await work;
     }
     catch(error){
-      if(error?.code!=='STOPPED'){
+      if(error?.loginTimeout){
+        const until=this.now()+LOGIN_RECHECK_MS;
+        this.failedSecret=setting.secret;this.failedUntil=until;
+        this.setStatus(error.message,{timedOut:true,profileId});
+        this.logEvent({event:'login_timed_out',profileId,gate:'recovery',code:error.loginTimeout,status:error.message});
+        // Do not make release of this window depend on a notification or disk I/O.
+        void this.remember(profileId,setting.secret,{loginWaitV1:{until,kind:error.loginTimeout}},auth.accountKey,
+          {expected:{pendingLoginGeneration:setting.pendingLoginGeneration}}).catch(()=>{
+            this.logEvent({event:'login_wait_not_saved',profileId,gate:'recovery',status:'unknown'});
+          });
+        void this.notifyOnce(state.vendor.profileName||'聚水潭账号',error.message);
+      }else if(error?.code!=='STOPPED'){
         this.failedSecret=setting.secret;
-        this.failedUntil=Date.now()+30000;
+        this.failedUntil=this.now()+30000;
         this.setStatus(error?.message||'自动登录未完成');
         this.logEvent({event:'login_recovery_failed',profileId,gate:'recovery',
           code:String(error?.code||''),status:this.status});
-        const detail=await this.captureScene({profileId,event:'login_recovery_failed',gate:'recovery',
-          reasonCode:String(error?.code||''),setting:await this.settings(profileId).catch(()=>null)});
-        await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status,detail);
+        const status=this.status;
+        void this.captureScene({profileId,event:'login_recovery_failed',gate:'recovery',
+          reasonCode:String(error?.code||''),setting}).then(detail=>{
+            if(!this.closed&&this.status===status)return this.notifyOnce(state.vendor.profileName||'聚水潭账号',status,detail);
+          }).catch(()=>{});
       }
       throw error;
     }finally{
       if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
-      if(this.controller===controller)this.controller=null;
+      if(this.controller===controller){this.controller=null;this.switchingWindow=false;}
       finishActivity?.();
     }
   }
@@ -478,7 +497,7 @@ export class LoginRecovery {
 
   // After authentication, a stale popup can remain visible. Keep the original
   // retry marker until both the pages are clear and the account is rechecked.
-  async clearConfirmedVerification({state,setting,profileId,auth}){
+  async clearConfirmedVerification({state,setting,profileId,auth,signal}){
     if(this.closed||this.pending)return;
     const observedEpoch=loginObservationEpoch(profileId,auth.accountKey);
     const expectedVerification=Object.fromEntries(['tabId','unconfirmedRetryAt','unconfirmedRetryUsed',
@@ -511,7 +530,7 @@ export class LoginRecovery {
     };
     for(let i=0;i<6;i++){
       const pages=await this.pages(port);
-      if(this.closed||this.pending||!intentSettled(pages)||!await noVisibleChallenge(pages)||
+      if(signal?.aborted||this.closed||this.pending||!intentSettled(pages)||!await noVisibleChallenge(pages)||
         pageSignature(await this.pages(port))!==originalPages)return;
       if(i<5)await this.wait(1000);
     }
@@ -531,11 +550,11 @@ export class LoginRecovery {
         !intentSettled(await this.pages(port))||!await noVisibleChallenge(await this.pages(port))||
         pageSignature(await this.pages(port))!==originalPages||!await sameBrowser())return false;
       const current=this.store.readCurrent(),shared=this.credentialsStore.readCurrent(),login=shared.autoLogin?.[profileId];
-      return !this.closed&&!this.pending&&current.vendor?.profileId===profileId&&current.vendor.secret===encrypted&&
+      return !signal?.aborted&&!this.closed&&!this.pending&&current.vendor?.profileId===profileId&&current.vendor.secret===encrypted&&
         !!login&&login.secret===setting.secret&&login.accountKey===auth.accountKey&&hasPendingLoginVerification(login,this.now())&&
         sameGeneration(login);
     };
-    const result=await this.acceptCandidate({candidate,state,auth,profileId,setting,port,
+    const result=await this.acceptCandidate({candidate,state,auth,profileId,setting,port,signal,
       closeLoginPage:false,preserveGeneration:true,allowDisabled:!active.enabled,confirmClear,
       expectedVerification,observationEpoch:observedEpoch});
     if(result)clearExpiredLogin(profileId,auth.accountKey,state.vendor.secret,observedEpoch);
@@ -556,7 +575,7 @@ export class LoginRecovery {
     this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
     let work;
     try{
-      work=(async()=>{
+      work=runLoginRound(controller,async()=>{
         let port,candidate,timer;
         try{
           const bit=await this.bitService();port=(await bit.ports())[profileId];
@@ -577,9 +596,9 @@ export class LoginRecovery {
         if(latest.vendor?.profileId!==profileId||latest.vendor.secret!==state.vendor.secret||
           !active?.enabled||active.secret!==setting.secret||active.accountKey!==auth.accountKey||
           controller.signal.aborted||this.closed)throw stopped();
-        return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+        return this.acceptCandidate({candidate,state,auth,profileId,setting,port,signal:controller.signal,closeLoginPage:false,
           ...(hasPendingLoginVerification(setting,this.now())?{verificationVisible:true,preserveGeneration:true}:{})});
-      })();
+      });
       this.pending=work;
       return await work;
     }finally{
@@ -599,14 +618,17 @@ export class LoginRecovery {
         auth.accountKey,{expected:{tabId:setting.tabId,freshOwnedNonce:setting.freshOwnedNonce}})});
   }
 
-  async acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage=true,verificationVisible=false,
+  async acceptCandidate({candidate,state,auth,profileId,setting,port,signal,closeLoginPage=true,verificationVisible=false,
     challengeObservedAt=null,preserveGeneration=false,allowDisabled=false,confirmClear=null,expectedVerification=null,observationEpoch=null}){
+    const check=()=>{if(signal?.aborted||this.closed)throw stopped();};
+    check();
     if(candidate.accountKey!==auth.accountKey)throw Object.assign(new Error('聚水潭账号已变化，请核对当前窗口'),{code:'AUTH'});
     if(verificationVisible){
       const releaseReservation=reserveLoginObservation(profileId,auth.accountKey);
       const persistenceEpoch=loginObservationEpoch(profileId,auth.accountKey);
       try{
         await this.credentialsStore.update(shared=>{
+          check();
           const current=shared.autoLogin?.[profileId];
           if(!current||current.secret!==setting.secret||current.accountKey!==auth.accountKey||
             (!current.enabled&&!allowDisabled))throw stopped();
@@ -623,11 +645,14 @@ export class LoginRecovery {
     const {observedAt,...savedCandidate}=candidate;
     const encrypted=this.store.encrypt(JSON.stringify(savedCandidate));
     await this.store.update(next=>{
+      check();
       if(next.vendor.profileId!==profileId||next.vendor.secret!==state.vendor.secret)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       next.vendor.secret=encrypted;
     });
+    check();
     if(confirmClear&&!await confirmClear(encrypted))return null;
+    check();
     if(!verificationVisible&&confirmClear)
       await this.remember(profileId,setting.secret,{lastLoginVerified:true},auth.accountKey,
         {allowDisabled,expected:expectedVerification,requireIdle:true,observationEpoch});
@@ -637,7 +662,7 @@ export class LoginRecovery {
       await this.remember(profileId,setting.secret,{unconfirmedSessionVerified:true,
         unconfirmedChallengeCleared:!verificationVisible,pendingLoginVerification:verificationVisible,
         pendingLoginVerificationAt:verificationVisible?this.now():0,
-        ...(confirmClear?{loginRejected:''}:{})},auth.accountKey,
+        ...(confirmClear?{loginRejected:'',loginWaitV1:null}:{})},auth.accountKey,
         {allowDisabled,expected:expectedVerification,requireIdle:!!confirmClear,observationEpoch});
       if(!verificationVisible&&confirmClear)clearPersistenceFailure(profileId,auth.accountKey,observationEpoch);
     }else if(!closeLoginPage){
@@ -660,6 +685,7 @@ export class LoginRecovery {
       try{await this.reclaimConfirmedRedirect({port,profileId,setting,auth,candidate:savedCandidate,encrypted,observationEpoch});}catch{}
       await this.closeBitWindowAfterRecovery({port,profileId,setting,auth});
     }
+    check();
     this.logEvent({event:'login_recovered',profileId,gate:'recovery',status:verificationVisible?'verification_visible':'valid'});
     this.current=savedCandidate;this.failedSecret='';this.lastNotice='';this.rejectedProbe=null;
     const waitingAgain=!!confirmClear&&(loginObservationEpoch(profileId,auth.accountKey)!==observationEpoch||
@@ -864,7 +890,7 @@ export class LoginRecovery {
   async ensureProfilePort(context){
     this.switchingWindow=true;
     try{return await this.openProfileForLogin(context);}
-    finally{this.switchingWindow=false;}
+    finally{if(!context.signal.aborted)this.switchingWindow=false;}
   }
 
   async openProfileForLogin({bit,profileId,state,auth,setting,signal}){
@@ -1529,7 +1555,9 @@ export class LoginRecovery {
             }catch{}finally{cdp?.close();}
             if(!clean)continue;
           }
+          if(signal?.aborted||this.closed)break;
           const result=await browser.send('Target.closeTarget',{targetId:selection.id},3000).catch(()=>null);
+          if(signal?.aborted||this.closed)break;
           if(result?.success===false)continue;
           closed.push(selection);
           this.logEvent({event:'stale_tab_closed',profileId,gate:'tab_cleanup',status:selection.reason});
@@ -1550,8 +1578,9 @@ export class LoginRecovery {
     return {setting,pages:remainingPages};
   }
 
-  async run({state,auth,profileId,setting,signal}){
+  async run({state,auth,profileId,setting,signal,progress=()=>{}}){
     const check=()=>{if(signal.aborted||this.closed)throw stopped();};
+    check();
     let credentials;
     try{credentials=JSON.parse(this.credentialsStore.decrypt(setting.secret));}
     catch{throw Object.assign(new Error('自动登录账号无法读取，请重新保存'),{code:'AUTH'});}
@@ -1559,6 +1588,7 @@ export class LoginRecovery {
       throw Object.assign(new Error('自动登录账号信息不完整'),{code:'AUTH'});
     this.setStatus('正在恢复聚水潭登录');
     const bit=await this.bitService();
+    check();
     const port=await this.ensureProfilePort({bit,profileId,state,auth,setting,signal});
     if(!port)throw Object.assign(new Error('比特窗口启动结果待确认，正在检查'),{code:'AUTH'});
     check();
@@ -1633,12 +1663,14 @@ export class LoginRecovery {
     }
     const finish=async candidate=>{
       const active=await this.settings(profileId);
+      check();
       if(active?.secret!==setting.secret||active.accountKey!==auth.accountKey)throw stopped();
-      if(hasPendingLoginVerification(active,this.now()))return this.acceptCandidate({candidate,state,auth,profileId,setting:active,port,
+      if(hasPendingLoginVerification(active,this.now()))return this.acceptCandidate({candidate,state,auth,profileId,setting:active,port,signal,
         closeLoginPage:false,verificationVisible:true,preserveGeneration:true});
       let clear=false;
       try{clear=await this.challengeScopeClear(port,await this.pages(port));}catch{}
-      return this.acceptCandidate({candidate,state,auth,profileId,setting,port,...(!clear?
+      check();
+      return this.acceptCandidate({candidate,state,auth,profileId,setting,port,signal,...(!clear?
         {closeLoginPage:false,verificationVisible:true,preserveGeneration:true}:{})});
     };
     const challengeState=snapshot=>({visible:snapshot.visible,key:snapshot.key,attempted:challengeAttempted,
@@ -1658,9 +1690,12 @@ export class LoginRecovery {
       }
       return null;
     };
+    const interrupt=()=>{if(challengeObserved||riskObserved)reportChallenge('unknown');};
+    signal.addEventListener('abort',interrupt,{once:true});
     try{for(;;){
       check();
       const currentState=await this.store.read();
+      check();
       if(currentState.vendor?.profileId!==profileId||currentState.vendor.secret!==state.vendor.secret)
         throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH'});
       let candidate=null;
@@ -1703,6 +1738,7 @@ export class LoginRecovery {
       }
       if(waitingReason?.security&&!submitted)this.setStatus(waitingReason.waitReason);
       let pages=seededPages||await this.pages(port);seededPages=null;
+      check();
       let page=pages.find(item=>item.id===tabId);
       if(page&&!isLoginPage(page))page=null;
       // Once a login has a recorded tab, another pre-existing tab is not a
@@ -1714,13 +1750,13 @@ export class LoginRecovery {
         if(challengeObserved){challengeObserved=false;lastChallengeObservation=0;reportChallenge('unknown');}
         if(candidate){
           if(setting.freshLoginNonce||setting.bitOpenNonce||unconfirmedRetryUsed&&['pending','unconfirmed'].includes(challengeOutcome))
-            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,signal,closeLoginPage:false,
               verificationVisible:true,preserveGeneration:true});
           return finish(candidate);
         }
         if(!readSlot&&!waitingReason){
           const next=await freshGeneration();
-          if(next)return this.run({state,auth,profileId,setting:next,signal});
+          if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
         }
         if(++loops>=(challengePassed?60:12)&&!notified){
           notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');
@@ -1731,7 +1767,7 @@ export class LoginRecovery {
       if(!page){
         if(candidate){
           if(setting.freshLoginNonce||setting.bitOpenNonce)
-            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,signal,closeLoginPage:false,
               verificationVisible:true,preserveGeneration:true});
           return finish(candidate);
         }
@@ -1746,7 +1782,7 @@ export class LoginRecovery {
         }
         if(setting.freshLoginNonce&&setting.freshLoginIntentKind==='initial'){
           const next=await this.freshLoginPage({port,profileId,state,auth,setting,bit,signal,initial:true});
-          if(next)return this.run({state,auth,profileId,setting:next,signal});
+          if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
           throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
         }
         // An existing account page belongs to the user unless the exact tab
@@ -1757,7 +1793,7 @@ export class LoginRecovery {
           continue;
         }
         const next=await this.freshLoginPage({port,profileId,state,auth,setting,bit,signal,initial:true});
-        if(next)return this.run({state,auth,profileId,setting:next,signal});
+        if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
         const pendingPage=await this.settings(profileId);
         if(pendingPage?.freshLoginNonce||pendingPage?.bitOpenNonce&&pendingPage.bitOpenStarted)
           throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
@@ -1771,10 +1807,12 @@ export class LoginRecovery {
           const view=await cdp.evaluate('('+loginPageState.toString()+')()');
           let origin='';try{origin=new URL(page.url).origin;}catch{}
           const snapshot=await this.probeChallenge(cdp,{origin});
+          check();
           const challenge=snapshot.observed&&snapshot.visible;
+          progress(challenge?'verification':view?.kind==='loading'&&!submitted?'loading':submitted?'submitted':'form');
           if(originalPageClearlyNotLogin(page,view)&&snapshot.observed&&!challenge&&!candidate&&!waitingReason&&!readSlot){
             const next=await freshGeneration();
-            if(next)return this.run({state,auth,profileId,setting:next,signal});
+            if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
           }
           const challengeObservedAt=challenge?new Date(this.now()).toISOString():null;
           if(snapshot.observed&&challenge&&(!challengeObserved||this.now()-lastChallengeObservation>=CHALLENGE_OBSERVATION_MS)){
@@ -1816,7 +1854,7 @@ export class LoginRecovery {
           // A same-account shop read is authoritative for login even when a
           // prompt remains visible; preserve that page for further observation.
           if(candidate&&unconfirmedRetryUsed&&['pending','unconfirmed'].includes(challengeOutcome))
-            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,closeLoginPage:false,
+            return this.acceptCandidate({candidate,state,auth,profileId,setting,port,signal,closeLoginPage:false,
               verificationVisible:true,challengeObservedAt,preserveGeneration:true});
           if(candidate&&!(challenge&&(isNewChallenge(snapshot)||unresolvedPrompt||advancedPrompt)))return finish(candidate);
           // An explicitly expired challenge, or a blocked challenge that has
@@ -1869,6 +1907,7 @@ export class LoginRecovery {
               }
               this.setStatus('正在恢复聚水潭登录');
               this.logEvent({event:'login_page_reopened',profileId,gate:'recovery',status:'form_stalled_reload'});
+              check();
               try{await cdp.send('Page.reload',{},8000);}catch{
                 this.setStatus('登录页面刷新失败，需要处理');
                 await this.notifyOnce(state.vendor.profileName||'聚水潭账号',this.status);
@@ -1965,7 +2004,9 @@ export class LoginRecovery {
                   freshOwnedGeneration:true,freshOwnedFrame:setting.freshOwnedFrame,freshOwnedLoader:setting.freshOwnedLoader}});
               submitted=false;this.setStatus('验证结果待确认，正在检查登录');continue;
             }
+            check();
             const result=ready?await cdp.evaluate('('+submitLoginForm.toString()+')('+JSON.stringify(credentials)+')'):'verification_active';
+            check();
             if(result==='page_changed'||result==='verification_active'&&setting.freshOwnedGeneration===true){
               submitted=false;await this.remember(profileId,setting.secret,{submitted:false},auth.accountKey,
                 {allowDisabled:true,expected:setting.freshOwnedGeneration===true?
@@ -2037,6 +2078,7 @@ export class LoginRecovery {
               await this.remember(profileId,setting.secret,{challengeReloaded,challengeReloadedAt,submitted});
               this.setStatus('验证未通过，正在刷新页面确认');
               this.logEvent({event:'login_page_reopened',profileId,gate:'challenge',code:'blocked',status:'reload'});
+              check();
               try{await cdp.send('Page.reload',{},8000);}catch{}
               continue;
             }
@@ -2157,8 +2199,8 @@ export class LoginRecovery {
       try{await this.wait(1000,undefined,{signal});}
       catch{check();throw new Error('等待聚水潭登录失败');}
     }}catch(error){
-      if(challengeObserved||riskObserved)reportChallenge('unknown');
+      if(!signal.aborted)interrupt();
       throw error;
-    }
+    }finally{signal.removeEventListener('abort',interrupt);}
   }
 }

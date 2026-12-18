@@ -2,6 +2,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {identity} from './live-fetch.js';
 import {hasPendingLoginVerification,isInMemoryLoginPending} from './login-recovery.js';
 import {withCancellation} from './vendor-pacer.js';
+import {LOGIN_IDLE_MS} from './login-round.js';
 
 const stopped=signal=>Object.assign(new Error(signal?.reason?.name==='TimeoutError'?'等待验证超时，未发送':'已停止'),
   {code:signal?.reason?.name==='TimeoutError'?'PRE_SEND_TIMEOUT':'STOPPED',beforeRequest:true});
@@ -25,6 +26,8 @@ export function createLoginWriteGate({store,credentialsStore,requestProbe=()=>{}
     return !isInMemoryLoginPending(profileId,accountKey,state.vendor.secret,token)&&!hasPendingLoginVerification(shared.autoLogin?.[profileId]);
   };
   const wait=async({profileId,accountKey,signal,isCancelled=()=>false,background=false})=>{
+    const deadline=AbortSignal.timeout(LOGIN_IDLE_MS);
+    signal=signal?AbortSignal.any([signal,deadline]):deadline;
     for(;;){
       if(signal?.aborted||isCancelled())throw stopped(signal);
       try{await withCancellation(store.read(),signal,isCancelled);await withCancellation(credentialsStore.read(),signal,isCancelled);}

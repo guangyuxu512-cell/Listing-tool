@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {spawn} from 'node:child_process';
+import {relay,relayGreeting} from './fixtures/local-relay.js';
 import {once} from 'node:events';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
@@ -60,13 +61,6 @@ test('程序重新打开时恢复原窗口的排队任务，并先只读确认�
   }finally{globalThis.fetch=originalFetch;}
 });
 
-async function relay(db){
-  const child=spawn('python',['tests/fixtures/relay-test-server.py',db],{cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
-  const port=await new Promise((resolve,reject)=>{let buffer='';const timer=setTimeout(()=>reject(new Error('relay timeout')),10000);
-    child.stdout.on('data',chunk=>{buffer+=chunk;if(buffer.includes('\n')){clearTimeout(timer);resolve(Number(buffer.trim()));}});
-    child.once('error',reject);child.once('exit',code=>reject(new Error('relay exited '+code)));});
-  return {child,origin:'http://127.0.0.1:'+port};
-}
 async function bitService(){
   const server=http.createServer((req,res)=>{req.resume();res.setHeader('Content-Type','application/json');
     res.end(JSON.stringify({success:true,data:{}}));});
@@ -426,14 +420,7 @@ for(const packaged of [false,true])test(packaged?'真实工作区按店使用已
   const exited=once(child,'exit'),bit=await bitService();
   const originalFetch=globalThis.fetch,calls=[];let workspace;
   try{
-    const connection=await new Promise((resolve,reject)=>{
-      let text='';
-      child.stdout.setEncoding('utf8').on('data',part=>{
-        text+=part;
-        if(text.includes('\n'))try{resolve(JSON.parse(text.split('\n')[0]));}catch(error){reject(error);}
-      });
-      child.once('error',reject);child.once('exit',()=>reject(new Error('隔离中转已退出')));
-    });
+    const connection=JSON.parse(await relayGreeting(child));
     const base='http://127.0.0.1:'+connection.port+'/listing-api/v1',libraryBase='https://example.test';
     const savedRelay='https://relay.test/listing-api/v1';
     const bundle=path.join(dir,'workspace.cjs'),template=path.join(dir,'template.json');

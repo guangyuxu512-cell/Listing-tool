@@ -16,10 +16,16 @@ function toast(message,type='info'){
 }
 function handleError(error){toast(error?.message||'操作失败','error');}
 function modal(id,show){const node=$(id);node.classList.toggle('hidden',!show);node.classList.toggle('flex',show);}
+function showLogin(status){
+  const config=state.config;
+  const pending=status&&!['已启用','已停用','登录已恢复'].includes(status);
+  const label=config.hasVendor?(config.profileName||'已保存'):'未连接';
+  $('vendor-status').textContent=pending?label+' · '+(status.includes('登录失败')?'登录失败':'登录待确认'):label;
+  $('auto-login-status').textContent=status||(config.autoLogin?.enabled?'已启用':'未启用');
+}
 function applyConfig(config){
   state.config=config;
-  $('vendor-status').textContent=config.hasVendor?(config.profileName||'已连接'):'未连接';
-  $('auto-login-status').textContent=config.autoLogin?.status||(config.autoLogin?.enabled?'已启用':'未启用');
+  showLogin(config.autoLogin?.status);
   $('auto-login-user').value='';$('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'聚水潭账号';
   $('auto-login-password').value='';$('auto-login-password').placeholder=config.autoLogin?.configured?'密码已保存':'聚水潭密码';
   $('auto-login-agreed').checked=false;
@@ -292,7 +298,7 @@ publisher.onStoreFinished(event=>{
   if(state.drawerShop===shop.id)void refreshDrawer(shop).catch(handleError);
 });
 publisher.onVerification(event=>{if(event.state==='resolved')toast('验证完成，继续处理');else if(event.state==='cooldown')toast('聚水潭限频，等待后继续');else if(['waiting','automatic'].includes(event.state))toast('聚水潭安全验证处理中');});
-publisher.onLoginState(event=>{if(event?.status)$('auto-login-status').textContent=event.status;});
+publisher.onLoginState(event=>{if(typeof event?.status==='string')showLogin(event.status);});
 publisher.onFeedback(event=>{if(event.attention)toast(event.message||'结果回写需处理','error');});
 publisher.onRemoteState(event=>{if(event?.installationStatus!==undefined)$('remote-status').textContent=event.installationStatus;
   if(event?.error)toast(event.error,'error');});
