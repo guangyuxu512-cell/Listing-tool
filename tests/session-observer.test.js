@@ -24,6 +24,20 @@ function fixture(readShops=async()=>[]) {
   return {monitor,rows,set:value=>{state=value;}};
 }
 
+test('登录中慢店铺查询超时让出队列，另一窗口可用，迟到的响应不再改状态',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const started=Promise.withResolvers(),late=Promise.withResolvers();
+  const one=fixture(()=>{started.resolve();return late.promise;}),two=fixture();
+  one.monitor.queue=two.monitor.queue=new PQueue({concurrency:1});
+  one.monitor.isRecovering=()=>true;
+  let recovery=0;one.monitor.onExpired=()=>{recovery++;};
+  const checks=Promise.all([one.monitor.check(),two.monitor.check()]);
+  await started.promise;t.mock.timers.tick(25000);await checks;
+  late.reject(Object.assign(new Error('expired'),{code:'401'}));await new Promise(r=>setImmediate(r));
+  assert.equal(one.rows.get(a).status,'unknown');assert.equal(recovery,0);
+  assert.equal(two.rows.get(a).status,'valid');
+});
+
 test('only a successful authenticated read reports a window valid', async () => {
   const f=fixture(); await f.monitor.check();
   assert.equal(f.rows.get(a).status,'valid');

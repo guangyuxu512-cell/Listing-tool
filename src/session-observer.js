@@ -20,9 +20,9 @@ export class SessionObserver {
     onExpired = () => {}, onValidated = () => {}, observationEpoch = () => 0, hasPendingVerification = () => false,
     reserveExpiredObservation = () => () => {}, onExpiredObserved = () => true, onExpiredObservationUnknown = () => false,
     now = () => Date.now(), intervalMs = PROBE_INTERVAL, busyRetryMs = BUSY_RETRY, sleep = delay, observationWaitMs = 250,
-    observationDeadlineMs = 5000, loginEvents = null, failureScenes = null}) {
+    observationDeadlineMs = 5000, loginEvents = null, failureScenes = null, isRecovering = () => false}) {
     Object.assign(this, {store, vendorAuth, windows, queue, boundProfile, isBusy, readShops, onExpired,onValidated,
-      observationEpoch,hasPendingVerification,reserveExpiredObservation,onExpiredObserved,onExpiredObservationUnknown,
+      observationEpoch,hasPendingVerification,reserveExpiredObservation,onExpiredObserved,onExpiredObservationUnknown,isRecovering,
       now, intervalMs, busyRetryMs,sleep,observationWaitMs,observationDeadlineMs,loginEvents,failureScenes});
     this.forbiddenStreak = 0; this.lastSceneStatus = '';
     this.closed = false; this.timer = null; this.pending = null; this.profileId = ''; this.secret = ''; this.generation = 0;
@@ -54,13 +54,13 @@ export class SessionObserver {
     return {id, secret};
   }
 
-  async boundedObservation(operation){
+  async boundedObservation(operation,waitMs=this.observationWaitMs){
     const controller=new AbortController(),signal=this.closeController.signal;
     let timer,stop;
     const timeout=new Promise((_,reject)=>{
       stop=()=>{controller.abort();reject(new Error('session observation stopped'));};
       if(signal.aborted)stop();else signal.addEventListener('abort',stop,{once:true});
-      timer=setTimeout(()=>{controller.abort();reject(new Error('session observation timed out'));},this.observationWaitMs);
+      timer=setTimeout(()=>{controller.abort();reject(new Error('session observation timed out'));},waitMs);
     });
     try{return await Promise.race([operation(controller.signal),timeout]);}
     finally{clearTimeout(timer);signal.removeEventListener('abort',stop);controller.abort();}
@@ -92,20 +92,24 @@ export class SessionObserver {
   }
 
   async check() {
-    const before = await this.binding();
+    const before = await this.boundedObservation(signal=>this.binding({signal}),this.observationDeadlineMs);
     if (!before || this.closed) return;
     if (!before.secret) { this.windows.observe(before.id, 'unknown', null); return; }
     if (this.isBusy()) return 'busy';
-    const generation = this.generation;
+    const generation = this.generation, recovering = this.isRecovering();
     const profileGeneration=this.profileGeneration, eventGeneration=this.eventGeneration;
     let releaseExpired,unresolvedExpired=false,expiredAuth,expiredDeadline=0;
     const run = async () => {
       if (this.closed || this.isBusy()) return {busy:true};
       let auth;
       try {
-        auth = await this.vendorAuth({refresh:false});
-        const epoch=this.observationEpoch(before.id,auth.accountKey);
-        await this.readShops(auth);
+        const epoch=await this.boundedObservation(async signal=>{
+          auth=await this.vendorAuth({refresh:false});
+          if(signal.aborted)return;
+          const epoch=this.observationEpoch(before.id,auth.accountKey);
+          await this.readShops(auth);
+          return epoch;
+        },25000);
         return {status:'valid',auth,epoch,observedAt:new Date(this.now()).toISOString()};
       } catch (error) {
         let status=sessionObservation(error);
@@ -146,7 +150,7 @@ export class SessionObserver {
       // its binding before an older in-flight probe can publish its result.
       const observations=this.observationTail;
       try {
-        const bounded=fn=>unresolvedExpired?this.boundedObservation(fn):fn();
+        const bounded=fn=>this.boundedObservation(fn,unresolvedExpired?this.observationWaitMs:this.observationDeadlineMs);
         await bounded(()=>observations);
         if (this.closed) return;
         if(profileGeneration!==this.profileGeneration){unresolvedExpired=false;return;}
@@ -178,7 +182,7 @@ export class SessionObserver {
           after=stable;
         }else if(generation!==this.generation&&result?.status!=='expired')return;
         if(result?.status==='valid'){
-          try{if(this.isBusy()||this.hasPendingVerification(after.id)!==false)return 'busy';}
+          try{if(recovering||this.isRecovering()||this.isBusy()||this.hasPendingVerification(after.id)!==false)return 'busy';}
           catch{return 'busy';}
           try{this.onValidated(result.auth,{profileId:after.id,secret:after.secret},result.epoch);}catch{}
         }
@@ -226,7 +230,7 @@ export class SessionObserver {
       }
     }
     if(result?.forbiddenOnce)return 'busy';
-    if(result?.status==='expired' && result.auth) {
+    if(result?.status==='expired' && result.auth && !this.isRecovering()) {
       // Do not hold the shared probe queue while a user verifies a login.
       // The encrypted binding is rechecked again by the recovery service.
       try { Promise.resolve(this.onExpired(result.auth, {profileId:after.id, secret:after.secret})).catch(()=>{}); }

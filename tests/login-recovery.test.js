@@ -9,6 +9,7 @@ import {createVendorFetcher} from '../src/vendor-transport.js';
 import {createVendorAuth} from '../src/vendor-auth.js';
 import {SessionObserver} from '../src/session-observer.js';
 import {verifyLoginChallenge} from '../src/login-verification.js';
+import {runLoginRound,loginWait} from '../src/login-round.js';
 
 const profile='a'.repeat(32);
 const jwt=(uid,exp)=>'x.'+Buffer.from(JSON.stringify({uid,coId:'company',exp})).toString('base64url')+'.x';
@@ -50,6 +51,109 @@ function fixture(profileId=profile,uid='user'){
   return {service,store,credentialsStore,oldToken,newToken,gate,entered,events,
     setReady:()=>{ready=true;},counts:()=>({submits,opens,reads})};
 }
+
+async function stuckWindow(id=profile){
+  const f=fixture(id);
+  await f.service.configure({username:'synthetic',password:'synthetic',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[id],{
+    tabId:'tab',owned:true,submitted:true,loginSubmissionVersion:1,challengeAt:Date.now(),
+    challengeAttempted:true,challengeAttempts:3,challengeRounds:1,challengeOutcome:'not_attempted',
+    challengeReason:'验证图片或窗口无法可靠识别',challengeKey:'unchanged'}));
+  f.auth={accountKey:identity(f.oldToken).key,token:f.oldToken};
+  f.service.probeChallenge=async()=>({observed:true,visible:true,key:'unchanged'});
+  f.service.readCandidate=async()=>null;
+  f.service.activity={begin(){f.active=(f.active||0)+1;return ()=>f.active--;}};
+  return f;
+}
+
+test('15 号同一进程持续等验证，120 秒退出，108 小时后没有残留等待或重放',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const f=await stuckWindow();
+  t.after(()=>{f.service.close();f.gate.resolve();});
+  let error;
+  const result=f.service.recover(f.auth).catch(e=>{error=e;});
+  await f.entered.promise;
+  t.mock.timers.tick(119999);await tick();
+  assert.equal(f.active,1);
+  t.mock.timers.tick(1);await tick();
+  assert.equal(f.active,0);
+  await result;
+  assert.equal(error?.code,'AUTH');
+  assert.equal(error?.beforeRequest,true);
+  assert.equal(f.service.pending,null);
+  const saved=await f.service.settings(profile);
+  assert.equal(saved.submitted,true);
+  assert.equal(saved.challengeAttempts,3);
+  assert.equal(saved.loginWaitV1.until,Date.now()+300000);
+  t.mock.timers.tick(108*3600000);f.gate.resolve();await tick();await tick();
+  assert.equal(f.counts().submits,0);
+  assert.equal(f.service.pending,null);
+});
+
+test('15 号卡在启动，50 店共用一次等待，41 号正常恢复，迟到的窗口响应不打开页面',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const f=await stuckWindow(),other=fixture('c'.repeat(32),'other');
+  t.after(()=>{f.service.close();other.service.close();});
+  const blocked=deferred(),started=deferred();let opens=0,late=0;
+  f.service.bitService=async()=>{opens++;started.resolve();return blocked.promise;};
+  const pending=Array.from({length:50},()=>f.service.recover(f.auth).catch(e=>e));
+  await started.promise;
+  await other.service.configure({username:'other',password:'synthetic',agreed:true});
+  other.setReady();other.service.wait=async()=>tick();
+  const saved=await other.service.recover({accountKey:identity(other.oldToken).key,token:other.oldToken});
+  assert.equal(saved.token,other.newToken);assert.equal(other.counts().submits,0);
+  t.mock.timers.tick(30000);await tick();
+  assert.equal(f.active,0);
+  assert.equal(opens,1);
+  assert.ok((await Promise.all(pending)).every(e=>e.loginTimeout==='loading'&&e.beforeRequest));
+  blocked.resolve({ports:async()=>{late++;return {};}});await tick();
+  assert.equal(late,0);assert.equal(f.counts().submits,0);
+});
+
+test('旧版记录升级，冷却跨重启，原窗口迟到的店铺认证成功后解除等待，不再次提交',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  const f=await stuckWindow();
+  assert.equal(loginWait(await f.service.settings(profile),Date.now()),null);
+  const result=f.service.recover(f.auth).catch(e=>e);
+  await f.entered.promise;t.mock.timers.tick(120000);await tick();
+  assert.equal((await result).loginTimeout,'verification');
+  f.service.close();f.gate.resolve();
+  const next=fixture();
+  next.service.store=f.store;next.service.credentialsStore=f.credentialsStore;
+  t.after(()=>next.service.close());
+  await assert.rejects(next.service.recover(f.auth),e=>e.beforeRequest&&e.code==='AUTH');
+  assert.equal(next.counts().opens,0);
+  next.service.readCandidate=async()=>({accountKey:f.auth.accountKey,token:f.newToken,gwfp:'new',observedAt:new Date().toISOString()});
+  next.service.wait=async()=>tick();
+  next.service.windowChallengesClear=async()=>true;next.service.frameScopeClear=async()=>true;
+  await next.service.checkExpired();await next.service.verificationProbe;
+  const after=await next.service.settings(profile);
+  assert.equal(after.pendingLoginVerification,false);
+  assert.equal(after.loginWaitV1,null);
+  assert.equal(JSON.parse(f.store.decrypt((await f.store.read()).vendor.secret)).token,f.newToken);
+  assert.equal(next.counts().submits,0);
+});
+
+test('页面反复切换仍有整轮上限，过期和异常的等待时间不阻止下一轮',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+  let change;const control=new AbortController();
+  const outcome=runLoginRound(control,progress=>{change=progress;return new Promise(()=>{});}).catch(e=>e);
+  for(let i=0;i<30;i++){
+    change(i%2?'submitted':'verification');t.mock.timers.tick(60000);
+  }
+  assert.equal(control.signal.aborted,true);assert.equal((await outcome).loginTimeout,'total');
+  const wait=until=>loginWait({loginWaitV1:{kind:'idle',until}},Date.now());
+  assert.equal(wait(Date.now()),null);assert.equal(wait(Date.now()+300001),null);
+  assert.ok(wait(Date.now()+300000));
+});
+
+test('停用正在挂起的登录不会等到超时，也不会留下冷却或占用',async t=>{
+  const f=await stuckWindow();t.after(()=>f.gate.resolve());
+  const attempt=f.service.recover(f.auth).catch(e=>e);
+  await f.entered.promise;f.service.close();await tick();
+  assert.equal(f.active,0);assert.equal((await attempt).code,'STOPPED');
+  assert.equal(f.service.pending,null);assert.equal((await f.service.settings(profile)).loginWaitV1??null,null);
+});
 
 async function confirmFixture(f){
   const state=await f.store.read(),saved=JSON.parse(f.store.decrypt(state.vendor.secret));

@@ -149,7 +149,16 @@ test('刷新货源跨过多个周期时，两窗口照常查店铺，仅刷新�
     assert.equal(b.recovery.windowBusy(),false);
   }
   a.recovery.pending=Promise.resolve();
+  let probes=0,duplicateLogins=0;
+  a.observer.readShops=async()=>{probes++;return [];};
   assert.equal(await a.observer.check(),'busy');
+  assert.equal(probes,1);
+  a.recovery.recover=async()=>{duplicateLogins++;};
+  a.observer.readShops=async()=>{throw Object.assign(Error('expired'),{code:'1006'});};
+  await a.observer.check();
+  assert.equal(a.rows.at(-1),'expired');
+  assert.equal(duplicateLogins,0);
+  assert.equal(b.rows.at(-1),'valid');
   a.recovery.pending=null;
   a.observer.readShops=async()=>{throw Error('timeout');};
   await a.observer.check();
