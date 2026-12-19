@@ -1,3 +1,4 @@
+import {executionLog} from './execution-log.js';
 import path from 'node:path';
 import writeFileAtomic from 'write-file-atomic';
 
@@ -45,6 +46,11 @@ export class WatchdogWindows {
     if (previous.observedAt && observedAt && Date.parse(observedAt) < Date.parse(previous.observedAt)) return false;
     this.windows.set(profileId, {...previous, status, observedAt});
     this.persist();
+    if(previous.status!==status){
+      const outcome={valid:'ok',expired:'expired',needs_verification:'verify',unknown:'pending'}[status];
+      executionLog('listing-tool','session',outcome,{windowId:profileId},outcome==='ok'?undefined:
+        outcome==='pending'?'unconfirmed':outcome);
+    }
     return true;
   }
 

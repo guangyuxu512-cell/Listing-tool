@@ -1,3 +1,4 @@
+import {logReceipt} from './listing-log.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {RemoteClient,normalizeRemoteBase,DEFAULT_REMOTE_BASE} from './remote-client.js';
@@ -30,14 +31,24 @@ export class ReceiptDelivery {
   async deliver(client,token,profileId,entries){
     const finishActivity=this.activity?.begin();
     try {
-    const response=await client.listingReceipts(token,{profileId,receipts:entries.map(entry=>entry.data)});
-    if(!Array.isArray(response?.items))return false;
-    const sent=new Map(entries.map(entry=>[entry.key,entry.file]));
+    let response;
+    try{response=await client.listingReceipts(token,{profileId,receipts:entries.map(entry=>entry.data)});}
+    catch(error){
+      for(const entry of entries)logReceipt(profileId,entry.data,'unconfirmed');
+      throw error;
+    }
+    if(!Array.isArray(response?.items)){
+      for(const entry of entries)logReceipt(profileId,entry.data,'unconfirmed');
+      return false;
+    }
+    const sent=new Map(entries.map(entry=>[entry.key,entry]));
     const completed=[];
     for(const result of response.items){
       if(!result||typeof result.receiptId!=='string'||!Number.isInteger(result.revision))continue;
-      const key=itemKey(result),file=sent.get(key);
-      if(!file)continue;
+      const key=itemKey(result),entry=sent.get(key);
+      if(!entry?.file)continue;
+      const {file,data}=entry;
+      if(['saved','duplicate','stale','conflict','invalid'].includes(result.status))logReceipt(profileId,data,result.status);
       if(['saved','duplicate','stale'].includes(result.status)){
         sent.delete(key);
         completed.push(fs.unlink(file));
@@ -47,6 +58,7 @@ export class ReceiptDelivery {
         completed.push(fs.rename(file,file+'.'+result.status));
       }
     }
+    for(const entry of sent.values())logReceipt(profileId,entry.data,'unconfirmed');
     await Promise.allSettled(completed);
     return completed.length>0;
     } finally {finishActivity?.();}

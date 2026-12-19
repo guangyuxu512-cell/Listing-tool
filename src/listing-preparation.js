@@ -28,7 +28,7 @@ function brandName(detail){
 
 // Resolve shop-specific metadata and build a checked payload. This module does
 // not submit a product or write to the product library.
-export async function prepareListing({cloud,api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
+export async function prepareListing({log,cloud,api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
   target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool}){
   const [store,freightData,channel]=await Promise.all([api.store(carrier,target.shop.id),
     metadataCache.get(['freight',target.shop.id],()=>listFreight(auth,target.shop.id,fetcher)),
@@ -77,8 +77,15 @@ export async function prepareListing({cloud,api,auth,fetcher,engine,template,met
   const mainImageUrls=target.listingPackages?.[report.id]?.mainImageUrls;
   if(mainImageUrls)await checkPackageImageHosts(mainImageUrls,metadataCache);
   let threeFourImages;
-  ({detail,snapshot,threeFourImages}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal,shopId:target.shop.id,
-    requireThreeFour:rule?.mainImageThreeFourRule?.required===true,mainImageUrls}));
+  log?.('image','start');
+  try{
+    ({detail,snapshot,threeFourImages}=await prepareProductMedia({detail,snapshot,api,cache:mediaCache,signal,shopId:target.shop.id,
+      requireThreeFour:rule?.mainImageThreeFourRule?.required===true,mainImageUrls}));
+    log?.('image','ok');
+  }catch(error){
+    log?.('image','failed',['VENDOR_NETWORK','CLOUD_NETWORK'].includes(error?.code)?'network':'system');
+    throw error;
+  }
   if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
   const firstImage=(detail.images||[]).filter(item=>item.image_type==='main'&&item.source_url)
     .sort((a,b)=>a.sort_order-b.sort_order)[0]?.source_url;
