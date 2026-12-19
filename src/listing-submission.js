@@ -9,7 +9,7 @@ const text=value=>String(value??'').trim();
 
 // Owns the platform write boundary: snapshot, update, verify and submit once.
 // A response that cannot be confirmed stays uncertain and is never replayed.
-export async function submitListing({api,directory,target,record,carrier,lease,sourceBase,payload,category,brand,receiptSku,
+export async function submitListing({log,api,directory,target,record,carrier,lease,sourceBase,payload,category,brand,receiptSku,
   save,isStopped,now,sleep,onProgress}){
   const backupDir=path.join(directory,'backups');fs.mkdirSync(backupDir,{recursive:true});
   fs.writeFileSync(path.join(backupDir,randomUUID()+'.json'),JSON.stringify({carrier,source:clone(sourceBase)},null,2),
@@ -35,10 +35,12 @@ export async function submitListing({api,directory,target,record,carrier,lease,s
   record.receiptSubmittedAt=new Date(now()).toISOString();
   record.status='submitting';
   try{save();}catch(error){throw uncertainResult('商品资料已更新，但上架记录保存失败，请检查聚水潭',error);}
+  log?.('submit','start');
   const response=await api.submit(payload),rawProgressId=response?.progressId;
   const progressId=typeof rawProgressId==='number'&&!Number.isSafeInteger(rawProgressId)?'':text(rawProgressId);
   if(!progressId)throw uncertainResult('上架请求已提交，但未返回进度编号，请检查店铺');
   record.status='watching';record.progressId=progressId;
   try{save();}catch(error){throw uncertainResult('上架已提交，但进度记录保存失败，请检查店铺',error);}
+  log?.('submit','ack');
   return waitForListingResult({api,progressId,shopId:target.shop.id,now,sleep,onProgress});
 }

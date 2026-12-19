@@ -1,3 +1,4 @@
+import {listingLog,logSavedItem} from './listing-log.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -72,6 +73,7 @@ export class PublisherRunner {
       task.status=result.state;task.message=result.state==='failed'?String(result.message||'平台返回失败').slice(0,240):'';
       if(result.state==='success')task.result=result.result||{verifiedByLog:true};
       task.recoveredFromUnknown=true;this.save();
+      logSavedItem(listingLog(this.job,task),task);
       if(await this.onRecover({...task})===true){delete task.carrierLeaseId;delete task.carrierReleasePending;this.save();}
     }
     const stillWaiting=[...(this.job?.pendingTasks||[]),...(this.job?.tasks||[])].some(task=>
@@ -142,11 +144,12 @@ export class PublisherRunner {
     record.carrier={spu:carrier.spu,co:carrier.co};
     if(lease?.release?.remoteLeaseId)record.carrierLeaseId=lease.release.remoteLeaseId;
     this.save();
-    const prepared=await prepareListing({cloud:this.cloud,api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
+    const log=listingLog(this.job,record);
+    const prepared=await prepareListing({log,cloud:this.cloud,api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
       template:this.template,metadataCache:this.metadataCache,mediaCache:this.mediaCache,signal:this.stopSignal.signal,
       isStopped:()=>this.stopRequested,target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
     await confirmListingSource({cloud:this.cloud,target,record,signal:this.stopSignal.signal});
-    return submitListing({api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
+    return submitListing({log,api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
       save:()=>this.save(),isStopped:()=>this.stopRequested,now:()=>this.now(),sleep:ms=>this.sleep(ms),
       onProgress:message=>{if(message!==record.progressMessage){record.progressMessage=message;this.save();this.update(target);}}});
   }
@@ -209,6 +212,7 @@ export class PublisherRunner {
       }
       let {target,report}=entries[index];
       const record=this.job.tasks.find(x=>x.shopId===target.shop.id&&x.productId===report.id);
+      const log=listingLog(this.job,record);
       const rejected=record.itemRetry?.rejected;
       const originalVersion=target.expectedVersions?.[report.id];
       if(rejected){
@@ -217,7 +221,7 @@ export class PublisherRunner {
       if(target.blockedProductIds?.includes(report.id)){
         record.status='deferred';record.message='已有上架记录，结果待核对';
         record.receiptProblemCode='existing_listing_pending';
-        this.save();this.update(target);batch.release(report.id);continue;
+        this.save();logSavedItem(log,record);this.update(target);batch.release(report.id);continue;
       }
       if(report.pendingCheck){
         record.status='checking';this.save();this.update(target);
@@ -227,7 +231,7 @@ export class PublisherRunner {
           record.issueDetails=report.issueDetails||[];
         }catch(error){
           if(!this.stopRequested&&scheduleItemRetry(record,error,this.now())){
-            this.save();this.update(target);batch.release(report.id);continue;
+            this.save();logSavedItem(log,record);this.update(target);batch.release(report.id);continue;
           }
           record.status=isVendorFatal(error)?'queued':'failed';
           if(error?.code)record.receiptProblemCode=error.code;
@@ -235,7 +239,7 @@ export class PublisherRunner {
           if(isVendorFatal(error)||error?.code==='VENDOR_PAUSE'){
             if(!this.stopRequested)this.stop(error);
             if(error?.code!=='STOPPED')try{this.onAccountFatal(error);}catch{}}
-          this.save();this.update(target);batch.release(report.id);if(this.stopRequested)break;continue;
+          this.save();logSavedItem(log,record);this.update(target);batch.release(report.id);if(this.stopRequested)break;continue;
         }
       }
       const expectedVersion=target.expectedVersions?.[report.id];
@@ -243,11 +247,11 @@ export class PublisherRunner {
           (expectedVersion&&report.version&&report.version!==expectedVersion)){
         record.status='failed';record.message='商品资料已改变，请按当前版本重新派发';
         record.receiptProblemCode='product_version_changed';record.issueDetails=[];
-        this.save();this.update(target);batch.release(report.id);continue;
+        this.save();logSavedItem(log,record);this.update(target);batch.release(report.id);continue;
       }
       if(report.issues.length){
         record.status='failed';record.message=report.issues.join('；');record.issueDetails=report.issueDetails||[];
-        this.save();this.update(target);batch.release(report.id);continue;
+        this.save();logSavedItem(log,record);this.update(target);batch.release(report.id);continue;
       }
       const shopAttempt=this.lastAttemptByShop.get(String(target.shop.id));
       const lastAttempt=Math.max(this.lastAttemptAt??-Infinity,shopAttempt??-Infinity);
@@ -259,6 +263,7 @@ export class PublisherRunner {
       if(this.stopRequested)break;
       this.lastAttemptAt=this.now();this.lastAttemptByShop.set(String(target.shop.id),this.lastAttemptAt);
       record.status='preparing';record.attempted=true;this.save();
+      log('listing','start');
       const lease={};
       try{
         if(rejected){
@@ -312,6 +317,7 @@ export class PublisherRunner {
           } catch {record.carrierReleasePending=true;deferUnreleased(record);}
           this.save();
         }
+        logSavedItem(log,record);
         this.update(target);batch.release(report.id);
       }
     }
