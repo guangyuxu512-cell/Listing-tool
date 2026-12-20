@@ -94,7 +94,19 @@ export class WatchdogActivity {
     if ((this.uncertain||this.cachedPending)!==this.lastUncertain) this.persist();
   }
 
+  // Synchronous with begin(). No claim, login or new work can slip between
+  // the last evidence scan and the normal workspace shutdown.
+  prepareUpdate() {
+    if (this.active || this.uncertain || this.updating) return false;
+    this.needsScan = true;
+    this.persist();
+    if (this.lastUncertain) return false;
+    this.updating = true;
+    return true;
+  }
+
   begin({probe=false} = {}) {
+    if (this.updating) throw Object.assign(new Error('等待更新，暂不接收新任务'), {code:'WATCHDOG_UPDATING'});
     if (!probe) this.needsScan=true;
     ++this.active;
     try { if (this.active === 1) this.persist(); }

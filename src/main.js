@@ -17,6 +17,7 @@ import {AutoEnrollment} from './auto-enrollment.js';
 import PQueue from 'p-queue';
 import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.js';
 import {WatchdogWindows} from './watchdog-windows.js';
+import {requestUpdateExit,waitForUpdateCommit} from './watchdog-update.js';
 import {writeDiagnosticMarker} from './watchdog-diagnostic.js';
 import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
 import {legacyRenderRetryProfile,loginMaintenanceRequested} from './login-retry-option.js';
@@ -30,6 +31,7 @@ app.setName('jushuitan-douyin-publisher');
 // existing userData path and never inherit test accounts or settings.
 if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
   app.setPath('userData',path.resolve(process.env.JST_TEST_USER_DATA));
+const updateArg=process.argv.find(arg=>arg.startsWith('--watchdog-update='));
 const singleInstance=app.requestSingleInstanceLock();
 if(!singleInstance)app.exit(0);
 const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
@@ -169,9 +171,10 @@ function createWindow(){
           message:'仍有店铺任务运行，停止任务后可关闭软件。'});
         return result.response===1;
       }});
-      if(!closed)return;
+      if(!closed){if(watchdogActivity?.updating)watchdogActivity.updating=false;return;}
       confirmed=true;win.close();
     }).catch(async error=>{
+      if(watchdogActivity?.updating)watchdogActivity.updating=false;
       if(error?.code==='FEEDBACK_UNSAVED')await dialog.showMessageBox(win,{type:'warning',buttons:['知道了'],
         message:'上架反馈尚未保存，请恢复存储后再关闭软件。'});
       else console.error(safeMessage(error));
@@ -196,6 +199,13 @@ app.on('second-instance',()=>{
 app.whenReady().then(async()=>{
   if(!singleInstance)return;
   Menu.setApplicationMenu(null);
+  if(updateArg){
+    if(diagnosticOnly||loginMaintenance||!await waitForUpdateCommit({directory:app.getPath('userData'),
+      appRoot:app.getAppPath(),appVersion:app.getVersion(),executablePath:process.execPath,
+      id:updateArg.slice('--watchdog-update='.length)})){
+      app.exit(1);return;
+    }
+  }
   if(diagnosticOnly){
     // This branch deliberately does not instantiate the normal application.
     // No task recovery, remote claim, login or platform request can run here.
@@ -276,5 +286,11 @@ app.whenReady().then(async()=>{
   if(Array.isArray(old.tabLayout?.tabs)){
     tabs.restore(old.tabLayout);if(tabs.activeId)selectTab(tabs.activeId);
   }
+  const updateTimer=setInterval(()=>{
+    if(!rootWindow||rootWindow.isDestroyed())return;
+    requestUpdateExit({directory:dataRoot,activity:watchdogActivity,
+      workspaces:()=>[...tabs.items.values()].map(item=>item.workspace),close:()=>rootWindow.close()});
+  },2000);
+  updateTimer.unref?.();
 }).catch(error=>{console.error(safeMessage(error));app.exit(1);});
 app.on('window-all-closed',()=>app.quit());
