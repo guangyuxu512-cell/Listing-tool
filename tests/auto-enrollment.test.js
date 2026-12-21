@@ -24,6 +24,21 @@ function setup(){
   return {anchor,other,third,manager,client,windows,stats:()=>({bootstraps,registers})};
 }
 
+test('自动接入等待安装授权或窗口回执时换号再换回，不沿用旧响应',async()=>{
+  for(const phase of ['bootstrapInstallation','registerInstallationWindow']){
+    const f=setup(),original=f.client[phase];
+    f.client[phase]=async(...args)=>{
+      const result=await original(...args);
+      f.other.data.vendor.revision='different';
+      return result;
+    };
+    assert.equal(await f.manager.enroll(f.other),false);
+    assert.equal(f.stats().registers,phase==='bootstrapInstallation'?0:1);
+    assert.equal(f.other.data.remote,undefined);
+    assert.equal(await f.manager.enroll(f.other),true);
+  }
+});
+
 test('已有可信窗口自动接入多个新窗口，不修改原凭据或在途任务',async()=>{
   const f=setup(),original=structuredClone(f.anchor.data.remote);
   assert.deepEqual(await Promise.all([f.manager.enroll(f.other),f.manager.enroll(f.third)]),[true,true]);

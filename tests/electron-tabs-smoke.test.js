@@ -74,7 +74,8 @@ test('Electron 单窗口承载多个独立比特标签，切换不替换原工�
     const first=await until(async()=>{const list=await pages();return list.find(item=>item.url.includes('/ui/index.html'));});
     const cdp=await socket(first.webSocketDebuggerUrl);connections.push(cdp);
     await until(async()=>evaluate(cdp,'typeof window.publisher?.openProfile === "function"'));
-    const addA=await evaluate(cdp,`window.publisher.openProfile({profileId:'${profileA}'})`);assert.equal(addA.ok,true,addA.error);
+    const addA=await evaluate(cdp,`Promise.all([1,2].map(()=>window.publisher.openProfile({profileId:'${profileA}'})))`);
+    for(const response of addA)assert.equal(response.ok,true,response.error);
     const addB=await evaluate(cdp,`window.publisher.openProfile({profileId:'${profileB}'})`);assert.equal(addB.ok,true,addB.error);
     const three=await until(async()=>{const list=(await pages()).filter(item=>item.url.includes('/ui/index.html'));return list.length===3&&list;});
     const ids=[];
@@ -99,6 +100,12 @@ test('Electron 单窗口承载多个独立比特标签，切换不替换原工�
       }
     }
     assert.deepEqual(new Set(ids),new Set(['primary',profileA,profileB]));
+    assert.equal((await evaluate(cdp,`window.publisher.tabHide({id:'${profileB}'})`)).ok,true);
+    assert.equal((await evaluate(cdp,`window.publisher.openProfile({profileId:'${profileB}'})`)).ok,true);
+    const reopened=await evaluate(cdp,'window.publisher.tabList()');
+    assert.equal(reopened.data.tabs.filter(tab=>tab.id===profileB).length,1);
+    assert.equal(reopened.data.activeId,profileB);
+    assert.deepEqual(new Set((await pages()).filter(p=>p.url.includes('/ui/index.html')).map(p=>p.id)),new Set(three.map(p=>p.id)));
     const switched=await evaluate(cdp,`window.publisher.tabSwitch({id:'${profileA}'})`);assert.equal(switched.ok,true);
     const restored=await evaluate(cdp,'window.publisher.tabList()');assert.equal(restored.data.activeId,profileA);
     const stillOriginal=await evaluate(cdp,'window.publisher.config()');assert.equal(stillOriginal.data.boundProfileId,'');

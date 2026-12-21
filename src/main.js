@@ -39,7 +39,7 @@ const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
 const legacyRetryPermit={profileId:legacyRenderRetryProfile(process.argv),consumed:false};
 const loginMaintenance=loginMaintenanceRequested(process.argv);
 
-const workspaces=new Map(),profileClaims=new Set();
+const workspaces=new Map(),profileClaims=new Set(),openingProfiles=new Map();
 let publishCoordinator,watchdogActivity,watchdogWindows;
 const sessionProbeQueue=new PQueue({concurrency:1,interval:1000,intervalCap:1});
 const tabs=new WorkspaceTabs(snapshot=>{
@@ -74,7 +74,14 @@ async function saveTabLayout(){
     tabs:snapshot.tabs.map(({id,title})=>({id,title}))};});
 }
 
-async function openProfile(profile,connections,{background=false,persist=true}={}){
+async function openProfile(profile,connections,options={}){
+  const key=profileKey(profile.id);
+  if(openingProfiles.has(key))return openingProfiles.get(key);
+  const pending=openSingleProfile(profile,connections,options);
+  openingProfiles.set(key,pending);
+  try{await pending;}finally{openingProfiles.delete(key);}
+}
+async function openSingleProfile(profile,connections,{background=false,persist=true}={}){
   const key=profileKey(profile.id),existing=tabs.forProfile(key);
   if(existing){if(!background){selectTab(existing.id);if(persist)await saveTabLayout();showWindow();}return;}
   if(profileClaims.has(key))throw new Error('该比特窗口正在读取登录');
@@ -89,7 +96,7 @@ async function openProfile(profile,connections,{background=false,persist=true}={
 }
 async function claimProfile(id,tabId){
   const key=profileKey(id),owner=tabs.forProfile(key);
-  if((owner&&owner.id!==tabId)||profileClaims.has(key))throw new Error('这个比特配置已在另一个标签使用');
+  if((owner&&owner.id!==tabId)||profileClaims.has(key)||openingProfiles.has(key))throw new Error('这个比特配置已在另一个标签使用');
   profileClaims.add(key);return ()=>profileClaims.delete(key);
 }
 

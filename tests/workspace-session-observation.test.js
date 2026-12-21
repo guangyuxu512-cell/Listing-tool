@@ -50,6 +50,22 @@ function memory(initial){let value=structuredClone(initial),tail=Promise.resolve
     const copy=structuredClone(value);fn(copy);value=copy;});tail=next.catch(()=>{});return next;},
   encrypt:value=>Buffer.from(String(value)).toString('base64'),decrypt:value=>Buffer.from(value,'base64').toString()};}
 
+test('旧窗口或已换账号的请求不能写入同店号的选择和设置',async t=>{
+  const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+    vendor:{profileId:profile,profileName:'fixture',revision:'current',secret},selected:{shopIds:[]}});
+  const ws=createWorkspace({store,notificationStore:store,directoryFor:()=>{throw new Error('no jobs');}});
+  t.after(()=>ws.closeRemote());
+  const call=(name,input)=>ws.handlers.get(name)(input,{sender:{isDestroyed:()=>false,send(){}}});
+  for(const windowBinding of [{profileId:profile,accountVersion:'previous'},{profileId:other,accountVersion:'current'},
+    {profileId:profile,accountVersion:'current',cloudBase:'https://old.example.test'}]){
+    await assert.rejects(call('select',{windowBinding,shopIds:['1002']}),/已变化/);
+    await assert.rejects(call('shop-settings',{windowBinding,shopId:'1002',count:4}),/已变化/);
+  }
+  assert.deepEqual(store.readCurrent().selected,{shopIds:[]});
+  await call('select',{windowBinding:{profileId:profile,accountVersion:'current'},shopIds:['1002']});
+  assert.deepEqual(store.readCurrent().selected.shopIds,['1002']);
+});
+
 test('两窗口交接互不启用，设置可读写，旧任务、补报和自动领取不随换包启动',async t=>{
   const sender={isDestroyed:()=>false,send(){}},calls=[];
   const make=(id,confirmed=new Set(),revision='r1')=>{

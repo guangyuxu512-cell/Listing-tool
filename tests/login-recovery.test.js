@@ -52,6 +52,20 @@ function fixture(profileId=profile,uid='user'){
     setReady:()=>{ready=true;},counts:()=>({submits,opens,reads})};
 }
 
+test('账号保存和停用在共享设置实际写入时仍需核对窗口与账号版本',async()=>{
+  for(const disable of [true,false]){
+    const f=fixture(),save=f.credentialsStore.update;
+    await save(state=>{state.autoLogin={[profile]:{enabled:true,secret:'unchanged'}};});
+    f.credentialsStore.update=async fn=>{
+      await f.store.update(state=>{state.vendor.revision='new';});
+      return save(fn);
+    };
+    await assert.rejects(f.service.configure({profileId:profile,accountVersion:'',disable,
+      username:'synthetic',password:'synthetic',agreed:true}),/已变化/);
+    assert.deepEqual(f.credentialsStore.readCurrent().autoLogin[profile],{enabled:true,secret:'unchanged'});
+  }
+});
+
 async function stuckWindow(id=profile){
   const f=fixture(id);
   await f.service.configure({username:'synthetic',password:'synthetic',agreed:true});

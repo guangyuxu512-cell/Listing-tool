@@ -40,6 +40,7 @@ import {remoteListingHistory} from './remote-listing-history.js';
 import {ShopDirectory} from './shop-directory.js';
 import {identity} from './live-fetch.js';
 import {LocalStoreTasks} from './local-store-tasks.js';
+import {assertWindow,windowBinding,vendorAccountKey} from './window-binding.js';
 import {RemoteTaskView} from './remote-task-view.js';
 import {selectionCloud} from './selection-cache.js';
 import {restoreResumePlan} from './resume-plan.js';
@@ -120,6 +121,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   function requireConnectionIdle(){
     requireIdle();
     if(feedbackDelivery.pendingDeliveries)throw new Error('上架反馈同步中，请稍后');
+    if(remoteAgent?.claiming)throw new Error('正在领取当前窗口的任务，请稍后');
     if(localTasks.busy||remoteAgent?.executions?.size)throw new Error('任务进行中，请先停止或等待完成');
   }
   async function config() {
@@ -434,7 +436,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     withVendorFetcher,resumeSavedJob,resumeRetryMs});
 
   const taskIdentity=async()=>{const [auth,state]=await Promise.all([vendorAuth({refresh:false}),store.read()]);
-    return {accountKey:auth.accountKey,profileId:String(state.vendor.profileId||'')};};
+    if(!auth.accountKey||vendorAccountKey(store,state)!==auth.accountKey)throw new Error('聚水潭账号已变化');
+    return {accountKey:auth.accountKey,...windowBinding(state)};};
   const remoteTaskView=new RemoteTaskView({store,identity:taskIdentity,
     send:(channel,value)=>{if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);}});
   const localTasks=new LocalStoreTasks({store,identity:taskIdentity,
@@ -672,14 +675,15 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       await shopDirectory.seed(auth,shops);
       const encrypted = store.encrypt(JSON.stringify(auth));
       const name = profileName(win);
-      let oldAccount='';
-      try { if(before.vendor.secret)oldAccount=JSON.parse(store.decrypt(before.vendor.secret)).accountKey || ''; } catch {}
+      const oldAccount=vendorAccountKey(store,before);
       await store.update(state => {
+        assertWindow(state,windowBinding(before));
         const old = state.vendor.secret ? state.vendor.profileId : '';
         state.vendor = {profileId:id,profileName:name,secret:encrypted,
           revision:old!==id || oldAccount!==auth.accountKey ? randomUUID() : (state.vendor.revision||randomUUID())};
-        if (oldAccount && oldAccount !== auth.accountKey) {state.selected.freightByShop={};state.selected.shopSettings={};}
-        if (old !== id || oldAccount !== auth.accountKey) state.selected.shopIds=[];
+        if (old !== id || oldAccount !== auth.accountKey) {
+          state.selected={shopIds:[],groupId:'',freightByShop:{},shopSettings:{}};
+        }
         else state.selected.shopIds=(state.selected.shopIds || []).filter(id=>shops.some(shop=>shop.enabled && shop.id===id));
         delete state.selected.shopId;
       });
@@ -693,7 +697,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('auto-login',async input=>{
     if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
-    await loginRecovery.configure(input||{});
+    connecting=true;
+    try{await loginRecovery.configure(input||{});}finally{connecting=false;}
     if(!awaitingActivation)void loginRecovery.checkExpired();
     return config();
   });
@@ -738,7 +743,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const groups = await cloud.groups();
       const secret = store.encrypt(token);
       await store.update(state => {
-        if (state.cloud.base !== cloud.base || !groups.some(g=>g.id===state.selected.groupId)) state.selected.groupId='';
+        if(state.cloud.base!==cloud.base){
+          for(const settings of Object.values(state.selected.shopSettings||{}))settings.groupId='';
+          state.selected.groupId='';
+        }else if(!groups.some(g=>g.id===state.selected.groupId))state.selected.groupId='';
         state.cloud={base:cloud.base,secret};
       });
       prepared=null;
@@ -753,7 +761,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const groupId = String(input.groupId || '');
     if (shopIds.length>100 || shopIds.some(id=>!/^\d+$/.test(id))) throw new Error('店铺无效');
     if (groupId && !/^[a-f0-9-]{36}$/i.test(groupId)) throw new Error('分组无效');
-    await store.update(state => {state.selected={...state.selected,shopIds,groupId};delete state.selected.shopId;});
+    await store.update(state => {
+      assertWindow(state,input.windowBinding);
+      state.selected={...state.selected,shopIds,groupId};delete state.selected.shopId;
+    });
     if(!preflightRunning&&!starting)prepared=null;
     return true;
   });
@@ -766,6 +777,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if (count && (!/^\d+$/.test(count) || Number(count)<1 || !Number.isSafeInteger(Number(count)))) throw new Error('发布数量无效');
     if(saleType&&!['0','1','2'].includes(saleType))throw new Error('请选择上架方式');
     await store.update(state => {
+      assertWindow(state,input.windowBinding);
       state.selected.shopSettings ||= {};
       state.selected.shopSettings[shopId]={groupId,freightId,count,saleType};
     });
@@ -965,6 +977,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
 
   register('store-tasks',async()=>{const [local,remote]=await Promise.all([localTasks.list(),remoteTaskView.list()]);return [...local,...remote];});
   register('store-start',async(input,event)=>{
+    if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     const targets=Array.isArray(input.targets)?input.targets:[];
     validateListingTargets(targets,{freight:true});
     if(input.allowRepeat!==undefined&&typeof input.allowRepeat!=='boolean')throw new Error('重复上架设置无效');
@@ -974,10 +987,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const count=String(target.count??'');
       if(count&&(!/^\d+$/.test(count)||!Number.isSafeInteger(Number(count))||Number(count)<1))throw new Error('发布数量无效');
     }
-    return localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true},event.sender);
+    return localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
   });
   register('store-stop',async(input,event)=>{
     const taskId=String(input.taskId||''),state=await store.read();
+    assertWindow(state,input.windowBinding);
     if(state.localStoreTasks?.[taskId])return localTasks.stop(taskId,event.sender);
     const remote=await remoteTaskView.item(taskId);
     if(!remote)throw new Error('找不到当前窗口的店铺任务');
@@ -1022,7 +1036,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('remote-enable',async input=>{
     requireConnectionIdle();if(typeof input.enabled!=='boolean')throw new Error('远程设置无效');
-    await remoteAgent.setEnabled(input.enabled);return config();
+    await remoteAgent.setEnabled(input.enabled,input.windowBinding);return config();
   });
   register('remote-status',config);
   register('enable-new',async input=>{

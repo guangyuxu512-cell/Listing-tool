@@ -3,7 +3,17 @@ const C=window.ListingComponents;
 const state={config:{},shops:new Map(),groups:[],filter:'all',search:'',tabs:{tabs:[],activeId:''},
   saves:Promise.resolve(),drawerShop:'',drawerRows:[],drawerTimer:null,freightRequests:new Map(),startingShops:new Set(),metaKey:''};
 const call=async(fn,input)=>{const result=await fn(input);if(!result?.ok)throw new Error(result?.error||'操作失败');return result.data;};
-const persist=fn=>{const run=state.saves.then(fn);state.saves=run.catch(()=>{});return run;};
+// Each view owns a generation. Even a switch back to the same profile cancels the old work.
+let generation=0,vendorRead;
+const binding=()=>({profileId:state.config.profileId||'',accountVersion:state.config.accountVersion||'',cloudBase:state.config.cloudBase||''});
+function checkCurrent(expected){
+  if(expected!==generation||vendorRead)throw new Error('连接已更新，请在当前窗口重新操作');
+}
+function persist(method,input){
+  const expected=generation,windowBinding=binding();
+  const run=state.saves.then(()=>{checkCurrent(expected);return call(method,{...input,windowBinding});});
+  state.saves=run.catch(()=>{});return run;
+}
 const active=store=>!!store.task&&C.active.has(store.task.status);
 const selected=()=>[...state.shops.values()].filter(store=>store.checked&&store.enabled&&!active(store));
 const icons=()=>window.renderIcons();
@@ -23,12 +33,13 @@ function showLogin(status){
   $('vendor-status').textContent=pending?label+' · '+(status.includes('登录失败')?'登录失败':'登录待确认'):label;
   $('auto-login-status').textContent=status||(config.autoLogin?.enabled?'已启用':'未启用');
 }
-function applyConfig(config){
+function applyConfig(config,clearLogin=false){
+  const changed=config.profileId!==state.config.profileId||config.accountVersion!==state.config.accountVersion;
   const firstRead=config.boundProfileId&&config.boundProfileId===state.config.boundProfileId&&
     !state.config.hasVendor&&config.hasVendor&&config.profileId===config.boundProfileId;
   state.config=config;
   showLogin(config.autoLogin?.status);
-  if(!firstRead){
+  if(clearLogin||changed&&!firstRead){
     $('auto-login-user').value='';$('auto-login-password').value='';$('auto-login-agreed').checked=false;
   }
   $('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'聚水潭账号';
@@ -53,11 +64,18 @@ function applyConfig(config){
   $('refresh-profiles').hidden=!!bound;
   if(bound)$('bit-profile').innerHTML=C.option(bound,config.profileName||'当前比特窗口',bound);
 }
+const profileRequests=new WeakMap();
 async function profiles(select){
   if(select.disabled)return;
-  const list=await call(publisher.windows),current=select.id==='bit-profile'?state.config.profileId:'';
-  if(select.disabled)return;
-  select.innerHTML=C.option('','选择比特窗口','')+list.map(w=>C.option(w.id,(w.seq!=null?w.seq+' 号':'比特窗口')+(w.name?' · '+w.name:'')+(w.running?'（已打开）':''),current)).join('');
+  const request=call(publisher.windows);
+  profileRequests.set(select,request);
+  const list=await request;
+  if(select.disabled||profileRequests.get(select)!==request)return;
+  const primary=select.id==='bit-profile';
+  const current=select.value||(primary?state.config.profileId:'');
+  const saved=primary&&state.config.profileId&&!list.some(w=>w.id===state.config.profileId)
+    ?C.option(state.config.profileId,state.config.profileName||'当前比特窗口',current):'';
+  select.innerHTML=C.option('','选择比特窗口','')+saved+list.map(w=>C.option(w.id,(w.seq!=null?w.seq+' 号':'比特窗口')+(w.name?' · '+w.name:'')+(w.running?'（已打开）':''),current)).join('');
 }
 function mergeShops(items,config=state.config){
   const old=state.shops,next=new Map(),chosen=new Set(config.shopIds||[]);
@@ -70,58 +88,75 @@ function mergeShops(items,config=state.config){
   for(const [id,prior] of old)if(!next.has(id)&&active(prior))next.set(id,{...prior,enabled:false});
   state.shops=next;renderAll();
 }
-let refreshingShops=false;
+let refreshingShops;
 async function refreshShopsInBackground(){
-  if(refreshingShops||!state.config.hasVendor||state.config.awaitingActivation)return;
-  refreshingShops=true;
+  if(refreshingShops===generation||vendorRead||!state.config.hasVendor||state.config.awaitingActivation)return;
+  const expected=refreshingShops=generation;
   try{
     const rows=await call(publisher.shops,{force:true}),ids=new Set(rows.map(row=>String(row.id)));
+    if(expected!==generation)return;
     const changed=rows.some(row=>{const prior=state.shops.get(String(row.id));
       return !prior||prior.name!==String(row.name||row.id)||prior.enabled!==!!row.enabled;})||
       [...state.shops].some(([id,shop])=>!ids.has(id)&&!active(shop));
     if(changed)mergeShops(rows);
-  }catch{}finally{refreshingShops=false;}
+  }catch{}finally{if(refreshingShops===expected)refreshingShops=undefined;}
 }
 async function loadShops(force=false){
+  const expected=generation;
   const [shops,config]=await Promise.all([call(publisher.shops,{force}),call(publisher.config)]);
-  if(state.config.accountVersion&&config.accountVersion!==state.config.accountVersion)state.shops.clear();
+  if(expected!==generation||vendorRead||config.profileId!==state.config.profileId||config.accountVersion!==state.config.accountVersion)return;
   applyConfig(config);mergeShops(shops,config);
 }
-async function loadGroups(){state.groups=await call(publisher.groups);renderAll();}
+let groupRead=0;
+async function loadGroups(){
+  const id=++groupRead,groups=await call(publisher.groups);
+  if(groupRead===id){state.groups=groups;renderAll();}
+}
 async function loadFreight(shop){
   if(shop.freight)return shop.freight;
   if(state.freightRequests.has(shop.id))return state.freightRequests.get(shop.id);
+  const expected=generation;
   const request=(async()=>{
     const result=await call(publisher.freight,{shopId:shop.id});
+    checkCurrent(expected);
+    const current=state.shops.get(shop.id);
+    if(current&&current.settings===shop.settings)current.freight=result;
     shop.freight=result;
     const valid=result.items.some(item=>String(item.id)===String(shop.settings.freightId));
     if(!valid)shop.settings.freightId=result.defaultId&&result.items.some(item=>String(item.id)===String(result.defaultId))?String(result.defaultId):'';
     return result;
-  })().finally(()=>state.freightRequests.delete(shop.id));
+  })().finally(()=>{if(state.freightRequests.get(shop.id)===request)state.freightRequests.delete(shop.id);});
   state.freightRequests.set(shop.id,request);return request;
 }
 async function loadTaskState(){
   if(!state.config.hasVendor||state.config.awaitingActivation)return;
-  const jobs=await call(publisher.storeTasks);
+  const expected=generation,jobs=await call(publisher.storeTasks);
+  if(expected!==generation)return;
   for(const item of jobs.sort((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt)))){
     const shop=state.shops.get(String(item.shopId));if(shop){shop.task=item;const n=item.counts||{};
       shop.progress={completed:['success','failed','uncertain','deferred'].reduce((sum,key)=>sum+(Number(n[key])||0),0),
         total:Object.values(n).reduce((sum,value)=>sum+(Number(value)||0),0),...n};}
   }
   await Promise.allSettled([...state.shops.values()].filter(shop=>shop.task).map(async shop=>{
-    const job=await call(publisher.storeResult,{taskId:shop.task.id}),rows=(job.tasks||[]).filter(row=>String(row.shopId)===shop.id);
+    const taskId=shop.task.id,job=await call(publisher.storeResult,{taskId});
+    if(expected!==generation||shop.task?.id!==taskId)return;
+    const rows=(job.tasks||[]).filter(row=>String(row.shopId)===shop.id);
     if(rows.length)shop.progress={total:rows.length,completed:rows.filter(row=>['success','failed','uncertain','deferred'].includes(row.status)).length};
   }));
   renderAll();
 }
-let vendorRead;
 async function connectVendor(profileId){
   if(vendorRead){
     if(vendorRead.profileId!==profileId)throw new Error('正在读取聚水潭登录，请稍后');
     return vendorRead.promise;
   }
+  generation++;
+  state.freightRequests.clear();
+  $('batch-fill-popover').classList.add('hidden');
+  if(state.drawerShop)closeDrawer();
   const promise=call(publisher.vendorConnect,{profileId}).then(async result=>{
-    state.shops.clear();state.freightRequests.clear();
+    state.shops.clear();state.startingShops=new Set();state.drawerRows=[];
+    $('allow-repeat').checked=false;
     applyConfig(result.config);mergeShops(result.shops,result.config);await loadTaskState();
   });
   vendorRead={profileId,promise};
@@ -129,7 +164,7 @@ async function connectVendor(profileId){
 }
 async function saveAutoLogin(disable=false){
   const bound=state.config.boundProfileId;
-  const profileId=bound||$('bit-profile').value||state.config.profileId;
+  const profileId=bound||(profileRequests.has($('bit-profile'))?$('bit-profile').value:state.config.profileId);
   if(!bound&&profileId!==state.config.profileId)throw new Error('请先读取所选窗口的登录');
   $('save-auto-login').disabled=$('disable-auto-login').disabled=true;
   try{
@@ -137,12 +172,16 @@ async function saveAutoLogin(disable=false){
     if(profileId!==state.config.profileId||!state.config.hasVendor)throw new Error('请先连接当前比特窗口的聚水潭账号');
     const action=disable?{disable:true}:{username:$('auto-login-user').value,password:$('auto-login-password').value,
       agreed:$('auto-login-agreed').checked};
-    applyConfig(await call(publisher.autoLogin,{...action,profileId,accountVersion:state.config.accountVersion}));
+    const expected=generation;
+    checkCurrent(expected);
+    const config=await call(publisher.autoLogin,{...action,profileId,accountVersion:state.config.accountVersion});
+    if(expected!==generation)return;
+    applyConfig(config,true);
     toast(disable?'自动登录已停用':'自动登录已启用');
   }finally{$('save-auto-login').disabled=$('disable-auto-login').disabled=false;}
 }
-function saveSelection(){return persist(()=>call(publisher.select,{shopIds:[...state.shops.values()].filter(s=>s.checked).map(s=>s.id),groupId:''}));}
-function saveShop(shop){return persist(()=>call(publisher.shopSettings,{shopId:shop.id,...shop.settings}));}
+function saveSelection(){return persist(publisher.select,{shopIds:[...state.shops.values()].filter(s=>s.checked).map(s=>s.id),groupId:''});}
+function saveShop(shop){return persist(publisher.shopSettings,{shopId:shop.id,...shop.settings});}
 
 function renderTabs(){
   $('account-tabs-list').innerHTML=state.tabs.tabs.map(tab=>C.tab(tab,tab.id===state.tabs.activeId)).join('')+
@@ -192,10 +231,14 @@ async function startStores(stores){
   if(!stores.length)throw new Error('请选择店铺');
   if(!state.config.hasVendor||!state.config.hasCloudToken){modal('settings-modal',true);throw new Error('请先连接聚水潭和商品库');}
   if(stores.some(shop=>state.startingShops.has(shop.id)))throw new Error('店铺任务正在启动');
-  for(const shop of stores)state.startingShops.add(shop.id);
+  const expected=generation,starting=state.startingShops,windowBinding=binding();
+  checkCurrent(expected);
+  for(const shop of stores)starting.add(shop.id);
   try{
   await state.saves;
+  checkCurrent(expected);
   const needsFreight=stores.filter(shop=>!shop.freight),loaded=await Promise.allSettled(needsFreight.map(loadFreight));
+  checkCurrent(expected);
   const failure=loaded.findIndex(value=>value.status==='rejected');
   if(failure>=0)throw new Error(needsFreight[failure].name+'：'+(loaded[failure].reason?.message||'运费模板读取失败'));
   for(const shop of stores){
@@ -204,12 +247,14 @@ async function startStores(stores){
     if(!['0','1','2'].includes(String(shop.settings.saleType)))throw new Error(shop.name+'：请选择上架方式');
     if(shop.settings.count&&(!/^\d+$/.test(shop.settings.count)||Number(shop.settings.count)<1))throw new Error(shop.name+'：上架数量无效');
     await saveShop(shop);
+    checkCurrent(expected);
   }
-  const result=await call(publisher.storeStart,{targets:stores.map(shop=>({shopId:shop.id,shopName:shop.name,...shop.settings})),allowRepeat:$('allow-repeat').checked});
+  const result=await call(publisher.storeStart,{windowBinding,targets:stores.map(shop=>({shopId:shop.id,shopName:shop.name,...shop.settings})),allowRepeat:$('allow-repeat').checked});
+  if(expected!==generation)return;
   for(const task of result.tasks||[]){const shop=state.shops.get(String(task.shopId));if(shop&&(!shop.task||shop.task.id===task.id||!active(shop)))shop.task=task;}
   for(const failure of result.rejected||[])toast((state.shops.get(String(failure.shopId))?.name||'店铺')+'：'+failure.error,'error');
   $('allow-repeat').checked=false;renderAll();
-  }finally{for(const shop of stores)state.startingShops.delete(shop.id);}
+  }finally{for(const shop of stores)starting.delete(shop.id);}
 }
 
 function openDrawer(store){
@@ -230,8 +275,8 @@ function updateDuration(store){
 }
 async function refreshDrawer(store){
   if(!store.task)return;
-  const job=await call(publisher.storeResult,{taskId:store.task.id});
-  if(state.drawerShop!==store.id)return;
+  const expected=generation,taskId=store.task.id,job=await call(publisher.storeResult,{taskId});
+  if(expected!==generation||state.drawerShop!==store.id||state.shops.get(store.id)?.task?.id!==taskId)return;
   const rows=Array.isArray(job.tasks)?job.tasks.filter(row=>String(row.shopId)===store.id):[];
   const review=row=>row.status==='uncertain'||row.status==='deferred';
   rows.sort((a,b)=>Number(review(b))-Number(review(a)));state.drawerRows=rows;
@@ -249,7 +294,7 @@ $('account-tabs-list').onclick=event=>{
   const close=event.target.closest('[data-action="hide-tab"]');
   if(close){void call(publisher.tabHide,{id:close.dataset.tabId}).then(result=>{if(result.running)toast('标签已关闭，任务继续运行');}).catch(handleError);return;}
   const tab=event.target.closest('[data-tab]');if(tab){void call(publisher.tabSwitch,{id:tab.dataset.tab}).catch(handleError);return;}
-  if(event.target.closest('[data-action="add-tab"]')){modal('add-account-modal',true);void profiles($('new-account-profile')).catch(handleError);}
+  if(event.target.closest('[data-action="add-tab"]')){$('new-account-profile').value='';modal('add-account-modal',true);void profiles($('new-account-profile')).catch(handleError);}
 };
 $('status-filter-pills').onclick=event=>{const button=event.target.closest('[data-filter]');if(button){state.filter=button.dataset.filter;renderAll();}};
 $('search-store-input').oninput=event=>{state.search=event.target.value;$('btn-clear-search').classList.toggle('hidden',!state.search);renderAll();};
@@ -270,14 +315,15 @@ $('store-table-body').onchange=event=>{
 $('store-table-body').onclick=event=>{
   const button=event.target.closest('[data-action]'),shop=state.shops.get(button?.closest('[data-shop]')?.dataset.shop);if(!button||!shop)return;
   if(button.dataset.action==='start')void startStores([shop]).catch(handleError);
-  if(button.dataset.action==='stop'&&shop.task)void call(publisher.storeStop,{taskId:shop.task.id}).catch(handleError);
+  if(button.dataset.action==='stop'&&shop.task)void call(publisher.storeStop,{taskId:shop.task.id,windowBinding:binding()}).catch(handleError);
   if(button.dataset.action==='result'&&shop.task)openDrawer(shop);
 };
 $('btn-start-selected').onclick=()=>void startStores(selected()).catch(handleError);
 $('btn-batch-fill').onclick=async()=>{
   try{
     $('batch-group').innerHTML=C.option('','保持原分组不变','')+state.groups.map(g=>C.option(g.id,g.name,'')).join('');
-    const stores=selected();await Promise.all(stores.map(loadFreight));
+    const expected=generation,stores=selected();await Promise.all(stores.map(loadFreight));
+    checkCurrent(expected);
     let common=stores.length?stores[0].freight.items.map(item=>item.name):[];
     for(const shop of stores.slice(1))common=common.filter(name=>shop.freight.items.some(item=>item.name===name));
     $('batch-template').innerHTML=C.option('','保持原模板不变','')+[...new Set(common)].map(name=>C.option(name,name,'')).join('');
@@ -286,7 +332,9 @@ $('btn-batch-fill').onclick=async()=>{
 };
 $('btn-cancel-batch').onclick=()=>$('batch-fill-popover').classList.add('hidden');
 $('btn-apply-batch').onclick=async()=>{
+  const expected=generation;
   try{for(const shop of selected()){
+    checkCurrent(expected);
     if($('batch-group').value)shop.settings.groupId=$('batch-group').value;
     if($('batch-template').value){const matches=shop.freight.items.filter(item=>item.name===$('batch-template').value);if(matches.length!==1)throw new Error(shop.name+'的同名运费模板不唯一');shop.settings.freightId=String(matches[0].id);}
     if($('batch-qty').value)shop.settings.count=$('batch-qty').value==='__all__'?'':$('batch-qty').value;
@@ -301,14 +349,31 @@ $('btn-copy-logs').onclick=()=>void navigator.clipboard.writeText(state.drawerRo
 $('btn-open-settings').onclick=()=>{modal('settings-modal',true);void profiles($('bit-profile')).catch(handleError);};
 $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settings-modal',false);
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
-$('bit-save').onclick=()=>void call(publisher.bit,{port:$('bit-port').value,key:$('bit-key').value}).then(applyConfig).then(()=>profiles($('bit-profile'))).then(()=>toast('比特设置已保存')).catch(handleError);
+async function saveConfig(method,input){
+  const expected=generation,config=await call(method,input);
+  if(expected===generation)applyConfig(config);
+}
+$('bit-save').onclick=()=>void saveConfig(publisher.bit,{port:$('bit-port').value,key:$('bit-key').value}).then(()=>profiles($('bit-profile'))).then(()=>toast('比特设置已保存')).catch(handleError);
 $('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>toast('聚水潭已连接')).catch(handleError);
 $('save-auto-login').onclick=()=>void saveAutoLogin().catch(handleError);
 $('disable-auto-login').onclick=()=>void saveAutoLogin(true).catch(handleError);
-$('cloud-connect').onclick=()=>void call(publisher.cloudConnect,{base:$('cloud-base').value,token:$('cloud-token').value}).then(result=>{applyConfig(result.config);state.groups=result.groups;renderAll();toast('商品库已连接');}).catch(handleError);
-$('save-concurrency').onclick=()=>void call(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(applyConfig).then(()=>toast('并发设置已保存')).catch(handleError);
-$('save-feishu').onclick=()=>void call(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(applyConfig).then(()=>toast('飞书通知已保存')).catch(handleError);
-$('disable-feishu').onclick=()=>void call(publisher.feishu,{disable:true}).then(applyConfig).then(()=>toast('飞书通知已停用')).catch(handleError);
+$('cloud-connect').onclick=async()=>{
+  try{
+    const expected=generation;
+    const result=await call(publisher.cloudConnect,{base:$('cloud-base').value,token:$('cloud-token').value});
+    if(expected!==generation)return;
+    if(result.config.cloudBase!==state.config.cloudBase){
+      generation++;state.freightRequests.clear();$('allow-repeat').checked=false;
+      $('batch-fill-popover').classList.add('hidden');
+      if(state.drawerShop)closeDrawer();
+      for(const shop of state.shops.values())shop.settings.groupId='';
+    }
+    groupRead++;applyConfig(result.config);state.groups=result.groups;renderAll();toast('商品库已连接');
+  }catch(error){handleError(error);}
+};
+$('save-concurrency').onclick=()=>void saveConfig(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(()=>toast('并发设置已保存')).catch(handleError);
+$('save-feishu').onclick=()=>void saveConfig(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(()=>toast('飞书通知已保存')).catch(handleError);
+$('disable-feishu').onclick=()=>void saveConfig(publisher.feishu,{disable:true}).then(()=>toast('飞书通知已停用')).catch(handleError);
 $('remote-toggle').onclick=async()=>{
   try{
     const {awaitingActivation,profileId,accountVersion,remote}=state.config;
@@ -317,14 +382,19 @@ $('remote-toggle').onclick=async()=>{
       toast('当前窗口仅接新任务');
       await loadConnections();
     }else{
-      applyConfig(await call(publisher.remoteEnable,{enabled:!remote?.enabled}));
+      await saveConfig(publisher.remoteEnable,{enabled:!remote?.enabled,windowBinding:binding()});
       toast('远程调用设置已更新');
     }
   }catch(error){handleError(error);}
 };
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
-$('btn-confirm-add-account').onclick=()=>void call(publisher.openProfile,{profileId:$('new-account-profile').value}).then(()=>modal('add-account-modal',false)).catch(handleError);
+$('btn-confirm-add-account').onclick=async function(){
+  if(this.disabled)return;
+  this.disabled=true;
+  try{await call(publisher.openProfile,{profileId:$('new-account-profile').value});modal('add-account-modal',false);}
+  catch(error){handleError(error);}finally{this.disabled=false;}
+};
 for(const [id,action] of [['btn-minimize','minimize'],['btn-toggle-maximize','maximize'],['btn-close-window','close']])$(id).onclick=()=>void call(publisher.windowControl,{action}).catch(handleError);
 
 publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();icons();});

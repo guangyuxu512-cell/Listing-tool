@@ -1,14 +1,12 @@
 import {RemoteClient,normalizeRemoteBase} from './remote-client.js';
-import {identity} from './live-fetch.js';
+import {assertWindow,sameWindow,windowBinding,vendorAccountKey as accountKey} from './window-binding.js';
 
 const idPattern=/^[a-f0-9]{32}$/;
 const text=(value,max=500)=>String(value??'').replace(/pdc_[A-Za-z0-9_-]+/g,'[隐藏]')
   .replace(/Bearer\s+\S+/gi,'[隐藏]').replace(/(?:set-)?cookie\s*[:=][^\r\n]*/gi,'[隐藏]')
   .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,'[隐藏]').slice(0,max);
-function accountKey(store,state){
-  try{return identity(JSON.parse(store.decrypt(state.vendor.secret)).token).key;}
-  catch{return '';}
-}
+const sameWorker=(a,b)=>['profileId','workerId','accountKey','base','workerToken','enabled']
+  .every(key=>a?.[key]===b?.[key]);
 
 export function safeProgress(input={}){
   const out={};
@@ -56,13 +54,13 @@ export class RemoteAgent {
       !/^lst_worker_[A-Za-z0-9_-]{32,100}$/.test(String(paired.workerToken||'')))throw new Error('配对返回信息无效');
     const encrypted=this.store.encrypt(paired.workerToken);
     await this.store.update(next=>{
-      if(next.vendor?.profileId!==profileId||accountKey(this.store,next)!==owner||next.remote?.active||Object.keys(next.remote?.activeTasks||{}).length)
+      if(!sameWindow(next,windowBinding(state))||!sameWorker(next.remote,state.remote)||accountKey(this.store,next)!==owner||next.remote?.active||Object.keys(next.remote?.activeTasks||{}).length)
         throw new Error('浏览器账号已变化，请重新配对');
       next.remote={base:normalized,workerId:paired.workerId,profileId,accountKey:owner,workerToken:encrypted,enabled:true,active:null};
     });
     this.status='已配对';this.lastCatalog=0;this.start();return {workerId:paired.workerId};
   }
-  async setEnabled(enabled){
+  async setEnabled(enabled,expected){
     if(this.busy()||this.execution||this.executions?.size||this.ticking)throw new Error('任务进行中，请稍后操作');
     const state=await this.store.read(),remote=state.remote;
     if(!remote?.workerToken)throw new Error('请先配对');
@@ -70,6 +68,9 @@ export class RemoteAgent {
     if(enabled&&(remote.profileId!==state.vendor?.profileId||accountKey(this.store,state)!==remote.accountKey))
       throw new Error('浏览器账号已变化，请重新配对');
     await this.store.update(next=>{
+      assertWindow(next,expected);
+      if(!sameWindow(next,windowBinding(state))||!sameWorker(next.remote,remote)||
+        enabled&&accountKey(this.store,next)!==remote.accountKey)throw new Error('浏览器账号已变化，请重新配对');
       if(next.remote?.active||Object.keys(next.remote?.activeTasks||{}).length)throw new Error('有远程任务待同步或核对');
       next.remote.enabled=!!enabled;
     });
@@ -87,7 +88,11 @@ export class RemoteAgent {
     if(remote.profileId!==state.vendor?.profileId||!remote.accountKey||accountKey(this.store,state)!==remote.accountKey){
       this.status='浏览器账号已变化，请重新配对';return null;
     }
-    return {remote,token:this.store.decrypt(remote.workerToken),client:this.clientFactory(remote.base)};
+    return {remote,binding:windowBinding(state),token:this.store.decrypt(remote.workerToken),client:this.clientFactory(remote.base)};
+  }
+  stillBound(snapshot,current){
+    return sameWindow(current,snapshot.binding)&&sameWorker(current.remote,snapshot.remote)&&
+      accountKey(this.store,current)===snapshot.remote.accountKey;
   }
   async saveActive(taskId,change){
     await this.store.update(state=>{
@@ -155,6 +160,7 @@ export class RemoteAgent {
       }
       if(this.busy()||this.execution||this.catalogInFlight)return;
       if(!await this.isReady()){this.status='比特窗口未打开';return;}
+      if(!this.stillBound(state,await this.store.read())||this.closed||this.busy())return;
       const claimed=await state.client.claim(state.token,state.remote.profileId);
       const task=claimed?.task;
       if(task){
@@ -163,7 +169,7 @@ export class RemoteAgent {
         const encrypted=this.store.encrypt(task.lease);
         let saved=false;
         await this.store.update(next=>{
-          if(next.remote?.enabled&&next.remote.profileId===state.remote.profileId&&!next.remote.active){
+          if(this.stillBound(state,next)&&!next.remote.active){
             next.remote.active={taskId:task.taskId,lease:encrypted};saved=true;
           }
         });
@@ -174,8 +180,7 @@ export class RemoteAgent {
       if(this.catalog&&this.now()-this.lastCatalog>=this.catalogMs){
         this.lastCatalog=this.now();
         this.catalogInFlight=Promise.resolve().then(()=>this.catalog()).then(async value=>{
-          const current=await this.state();
-          if(!current||current.remote.workerId!==state.remote.workerId||current.remote.accountKey!==state.remote.accountKey)
+          if(!this.stillBound(state,await this.store.read()))
             throw new Error('浏览器账号已变化');
           return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog:value});
         })

@@ -35,6 +35,78 @@ test('换包恢复页不自动读平台，当前窗口明确启用后才加载�
   assert.equal(button.textContent,'停用');
 });
 
+function switchingTab(t,setup){
+  const first='a'.repeat(32),next='b'.repeat(32);
+  const w=fixture(t,api=>{
+    api.vendorConnect=async()=>({ok:true,data:{config:{profileId:next,profileName:'41 号',hasVendor:true,
+      hasCloudToken:true,accountVersion:'v2'},shops:[{id:'1002',name:'新账号店铺',enabled:true}]}});
+    setup(api);
+  });
+  const el=id=>w.document.getElementById(id);
+  async function select(){
+    await until(()=>w.document.querySelector('[data-shop="1002"]'));
+    el('btn-open-settings').click();await until(()=>el('bit-profile').options.length>1);
+    el('bit-profile').value=next;
+    el('bit-profile').dispatchEvent(new w.Event('change'));
+  }
+  const connect=async()=>{el('vendor-connect').click();await until(()=>el('store-table-body').textContent.includes('新账号店铺'));};
+  return {w,el,first,next,select,connect};
+}
+
+test('窗口列表慢回复不得覆盖手选的窗口，刷新后仍选同一窗口',async t=>{
+  let finish,round=0;
+  const {el,select,next}=switchingTab(t,api=>{
+    const list=api.windows;
+    api.windows=()=>++round===2?new Promise(resolve=>{finish=()=>resolve(list());}):list();
+  });
+  await select();el('refresh-profiles').click();await until(()=>!!finish);
+  finish();await delay();assert.equal(el('bit-profile').value,next);
+});
+
+test('刷新窗口列表乱序时只用最后一份，旧设置回包不能恢复旧的窗口绑定',async t=>{
+  let complete,slow;
+  const {w,el,next,select,connect}=switchingTab(t,api=>{
+    const config=api.config;
+    api.vendorConcurrency=()=>new Promise(resolve=>{complete=()=>resolve(config());});
+  });
+  await select();
+  w.publisher.windows=()=>new Promise(resolve=>{slow=()=>resolve({ok:true,data:[]});});
+  el('refresh-profiles').click();await until(()=>!!slow);
+  w.publisher.windows=async()=>({ok:true,data:[{id:next,seq:41}]});
+  el('refresh-profiles').click();await delay();slow();await delay();
+  assert.equal(el('bit-profile').value,next);
+  el('save-concurrency').click();await until(()=>!!complete);await connect();complete();await delay();
+  el('auto-login-user').value='test';el('auto-login-password').value='test';el('auto-login-agreed').checked=true;
+  el('save-auto-login').click();
+  await until(()=>w.mockUI.calls.some(([name])=>name==='autoLogin'));
+  const args=w.mockUI.calls.find(([name])=>name==='autoLogin')[1];
+  assert.equal(args.profileId,next);assert.equal(args.accountVersion,'v2');
+});
+
+test('切换窗口后旧账号迟到的店铺列表不得覆盖当前店铺',async t=>{
+  let finish;
+  const {w,el,select,connect}=switchingTab(t,api=>{
+    const original=api.shops;
+    api.shops=input=>input.force?new Promise(resolve=>{finish=()=>resolve(original(input));}):original(input);
+  });
+  await select();w.mockRefreshShops();await until(()=>!!finish);await connect();
+  finish();await delay();
+  assert.match(el('store-table-body').textContent,/新账号店铺/);
+  assert.doesNotMatch(el('store-table-body').textContent,/海洋智选/);
+});
+
+test('旧窗口等待运费时切换到同店号的新账号，不得保存旧设置或发起上架',async t=>{
+  let finish;
+  const {w,select,connect}=switchingTab(t,api=>{
+    const original=api.freight;
+    api.freight=input=>input.shopId==='1002'?new Promise(resolve=>{finish=()=>resolve(original(input));}):original(input);
+  });
+  await select();
+  w.document.querySelector('[data-shop="1002"] [data-action="start"]').click();
+  await delay();await connect();finish();await delay();
+  assert.equal(w.mockUI.calls.some(([name])=>['shopSettings','storeStart'].includes(name)),false);
+});
+
 function newTab(t,connect){
   const id='c'.repeat(32),reads=[],saved=[],config={boundProfileId:id,profileId:'',profileName:'69 号',hasVendor:false};
   const w=fixture(t,api=>{
