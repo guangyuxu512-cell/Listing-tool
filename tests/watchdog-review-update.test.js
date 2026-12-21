@@ -9,7 +9,7 @@ import {WatchdogActivity} from '../src/watchdog-activity.js';
 import {hasUnresolvedWork,reviewEvidence} from '../src/watchdog-recovery-scan.js';
 import {installedReviewMode,updateMode,requestUpdateExit,waitForUpdateCommit,rememberReviewExit} from '../src/watchdog-update.js';
 
-const id='e'.repeat(32),appVersion='0.3.64';
+const id='e'.repeat(32),appVersion='0.3.65';
 const write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value));
 const read=file=>JSON.parse(fs.readFileSync(file));
 const change=(file,fn)=>{const value=read(file);fn(value);write(file,value);};
@@ -43,6 +43,68 @@ test('review scan accepts retained history and a never-connected tab only for re
   assert.match(reviewEvidence(f.directory),/^[a-f0-9]{64}$/);
   assert.equal(hasUnresolvedWork(f.directory),true);
   assert.equal(read(f.activity.file).uncertain,true);
+});
+
+
+function retryFixture(total=3,last=1,perItem=false){
+  const f=fixture(),job=read(f.journal),worker=read(f.child);
+  const shopId='1001',groupId=job.id,profileId='1'.repeat(32);
+  const tasks=Array.from({length:total},(_,i)=>({
+    shopId,groupId,productId:String(100000000+i),productVersion:'a'.repeat(64),
+    status:'success',attempted:true,progressId:String(1000+i),result:{ok:true},
+    carrier:{co:'test',spu:'item-'+i},receipt:{staged:2}
+  }));
+  const target={shopId,groupId,freightId:'11',productIds:tasks.map(row=>row.productId),
+    expectedVersions:Object.fromEntries(tasks.map(row=>[row.productId,row.productVersion]))};
+  job.resumePlan={version:1,profileId,targets:[target]};
+  job.tasks=tasks;
+  job.remoteTaskId=worker.remoteTaskId='5'.repeat(32);
+  job.saleType=worker.saleType='warehouse';
+  if(perItem)tasks.at(-1).lastRetry={version:1,attempts:7,phase:'preparing',reason:{kind:'network'},history:[],nextAt:'2026-12-21T01:00:00Z'};
+  else job.retryCount=1;
+  worker.tasks=tasks.slice(-last);
+  write(f.journal,job);write(f.child,worker);
+  return f;
+}
+
+test('保留疑点换包允许最后一轮只含重试商品，原任务和普通重启条件不变',async()=>{
+  for(const [total,last] of [[3,1],[10,1],[50,30],[19,15],[100,79],[100,81]]){
+    const f=retryFixture(total,last,total===10);
+    change(f.journal,job=>{
+      job.tasks[0].status='failed';job.tasks[0].message='平台拒绝';delete job.tasks[0].result;
+      if(total>3){
+        const row=job.tasks[1];
+        Object.assign(row,{status:'failed',message:'预检不通过',issueDetails:[{kind:'shop',code:'size_template'}]});
+        for(const k of ['attempted','progressId','result','carrier'])delete row[k];
+      }
+      if(total===19)delete job.resumePlan.targets[0].expectedVersions;
+    });
+    const bytes=[f.journal,f.child].map(p=>fs.readFileSync(p));
+    assert.match(reviewEvidence(f.directory),/^[a-f0-9]{64}$/,total+' / '+last);
+    assert.equal(await f.start(null,{check:true}),true);
+    assert.equal(await f.start(),true);
+    assert.equal(hasUnresolvedWork(f.directory),true);
+    assert.deepEqual([f.journal,f.child].map(p=>fs.readFileSync(p)),bytes);
+  }
+});
+
+test('换包不能把缺失或冲突的子店记录当成最后一轮重试',()=>{
+  for(const mutate of [
+    (j,w)=>w.tasks=[],(j,w)=>w.status='stopped',j=>delete j.retryCount,
+    j=>delete j.resumePlan,j=>j.resumePlan.targets[0].productIds.pop(),
+    j=>j.tasks[0].groupId='wrong',j=>j.tasks[0].productVersion='b'.repeat(64),
+    j=>j.tasks[0].status='uncertain',j=>j.tasks[0].carrierLeaseId='held',
+    j=>delete j.tasks[0].progressId,j=>delete j.tasks[0].result,
+    j=>{j.tasks[0].status='failed';delete j.tasks[0].progressId;},
+    j=>j.tasks[0].receipt.staged=1,(j,w)=>w.tasks[0].progressId='different',
+    (j,w)=>w.remoteTaskId='other',(j,w)=>w.receiptScope={workerId:'other'},
+    (j,w)=>w.tasks.push(w.tasks[0]),(j,w)=>w.tasks[0].productVersion='f'.repeat(64),
+    (j,w)=>{delete j.retryCount;w.tasks[0].lastRetry=j.tasks[2].lastRetry={attempts:1};}
+  ]){
+    const f=retryFixture(),j=read(f.journal),w=read(f.child);
+    mutate(j,w);write(f.journal,j);write(f.child,w);
+    assert.equal(reviewEvidence(f.directory),null,String(mutate));
+  }
 });
 
 test('active leases, uncertain attribution, missing evidence and delivery work all veto replacement',()=>{
@@ -101,7 +163,7 @@ test('staging only writes check, a cold start between swap and commit fails clos
   assert.deepEqual(fs.readFileSync(f.activity.file),old);
   assert.equal(reviewEvidence(f.directory),digest);
   assert.deepEqual(installedReviewMode(f.directory,appVersion),{nonce:'b'.repeat(32),confirmed:new Set()});
-  assert.throws(()=>installedReviewMode(f.directory,'0.3.65'));
+  assert.throws(()=>installedReviewMode(f.directory,'0.3.64'));
 });
 
 test('normal exit remembers confirmed bindings once, an interrupted or changed exit never reuses them',async()=>{

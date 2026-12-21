@@ -3,9 +3,12 @@ import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import {unattributedLegacyRisk} from './legacy-identity.js';
+import {restoreResumePlan} from './resume-plan.js';
+import {retryAt} from './item-retry.js';
+import {validListingProductId} from './listing-identifiers.js';
 
 const profile = /^[a-f0-9]{32}$/;
-const account = /^[a-f0-9]{64}$/;
+const digest = /^[a-f0-9]{64}$/;
 // A rejected/conflicting receipt is still evidence requiring review, not an
 // acknowledged delivery. Atomic-write remnants are conservative as well.
 const receipt = /^[a-f0-9]{64}-[12]\.json(?:\..+)?$/;
@@ -53,7 +56,7 @@ export function unresolvedState(state) {
 // This exception applies only to a fenced replacement. It never acknowledges
 // a receipt, releases a lease or changes the normal restart decision.
 function historicalRow(job,row) {
-  return job.status==='finished' && !!job.id && account.test(job.accountKey) &&
+  return job.status==='finished' && !!job.id && digest.test(job.accountKey) &&
     (!row.accountKey || row.accountKey===job.accountKey) && row.status==='uncertain' &&
     row.attempted===true && !!row.productId && !!row.shopId && !!row.carrier?.co && !!row.carrier.spu &&
     !job.receiptScope && !row.receipt && !row.carrierReleasePending &&
@@ -67,7 +70,7 @@ export function unresolvedJob(job,review=null) {
   if (['running','waiting'].includes(job.status)) return true;
   if (!['finished','stopped','error'].includes(job.status)) return true;
   const rows = [...job.tasks,...(Array.isArray(job.pendingTasks) ? job.pendingTasks : [])];
-  if(review && (unattributedLegacyRisk(job) || !job.id || !account.test(job.accountKey) ||
+  if(review && (unattributedLegacyRisk(job) || !job.id || !digest.test(job.accountKey) ||
       rows.some(row=>['preparing','checking','queued'].includes(row.status))))return true;
   // Jobs created with receipt reporting must have staged every terminal row.
   // A legacy job without a scope never promised this additional receipt.
@@ -123,6 +126,37 @@ function completedMigration(legacy,current,owner) {
   return true;
 }
 
+// runRound reuses one file per shop. The child contains the final round,
+// while the parent keeps the complete original route and all prior results.
+function confirmedRetrySubset(job,worker,shop,rows,seen){
+  if(job.status!=='finished'||worker.status!=='finished'||!seen.size||
+    worker.remoteTaskId!==job.remoteTaskId||worker.saleType!==job.saleType||
+    !isDeepStrictEqual(worker.receiptScope,job.receiptScope))return false;
+  const profileId=job.resumePlan?.profileId;
+  if(!profile.test(profileId)||!restoreResumePlan(job,profileId))return false;
+  const targets=job.resumePlan.targets.filter(t=>String(t.shopId)===shop);
+  if(targets.length!==1||targets[0].productIds.length!==rows.size)return false;
+  const versions=targets[0].expectedVersions;
+  let retried=Number.isSafeInteger(job.retryCount)&&job.retryCount>0;
+  for(const row of worker.tasks){
+    if(!isDeepStrictEqual(row,rows.get(String(row.productId))))return false;
+    if(row.lastRetry){retryAt({...row,itemRetry:row.lastRetry});retried=true;}
+  }
+  if(!retried)return false;
+  for(const [id,row] of rows){
+    if(versions&&versions[id]!==row.productVersion)return false;
+    if(seen.has(id))continue;
+    if(!validListingProductId(id)||!digest.test(row.productVersion)||row.itemRetry)return false;
+    if(row.attempted===true&&row.progressId&&row.carrier?.co&&row.carrier.spu){
+      if(row.status==='success'&&row.result)continue;
+      if(row.status==='failed'&&row.message)continue;
+    }else if(row.status==='failed'&&!row.attempted&&!row.progressId&&!row.receiptSubmittedAt&&
+      !row.carrier&&row.message&&Array.isArray(row.issueDetails)&&row.issueDetails.some(x=>x?.kind&&x.code))continue;
+    return false;
+  }
+  return true;
+}
+
 // Only inspect the child journals for the current parent job. Older completed
 // worker directories are historical and cannot be used to overwrite it.
 function unresolvedCurrentWorkers(io,directory,job,owner,review) {
@@ -151,7 +185,7 @@ function unresolvedCurrentWorkers(io,directory,job,owner,review) {
       if(review && row.status==='uncertain' && !isDeepStrictEqual(parent,row))return true;
       seen.add(id);
     }
-    if(review && seen.size!==parentRows.size)return true;
+    if(review && seen.size!==parentRows.size && !confirmedRetrySubset(job,worker,child.name,parentRows,seen))return true;
   }
   return false;
 }
@@ -167,7 +201,7 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
     if(interruptedState(root)||interruptedJob(root))return true;
     const rootState=read(io,path.join(root,'publisher-state.json'));
     const profiles=entries(io,path.join(root,'browser-profiles')).filter(x=>profile.test(x.name.toLowerCase()));
-    const accountEntries=entries(io,path.join(root,'account-jobs')).filter(x=>account.test(x.name));
+    const accountEntries=entries(io,path.join(root,'account-jobs')).filter(x=>digest.test(x.name));
     // A completely fresh profile may not have created a settings file yet.
     // Existing accounts or windows with a missing root state are ambiguous.
     if (!rootState && (profiles.length || accountEntries.length)) return true;
