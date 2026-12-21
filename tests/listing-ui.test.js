@@ -6,16 +6,87 @@ import {JSDOM} from 'jsdom';
 const read=path=>fs.readFileSync(new URL(path,import.meta.url),'utf8');
 const delay=()=>new Promise(resolve=>setTimeout(resolve,10));
 async function until(predicate){for(let n=0;n<100;n++){if(predicate())return;await delay();}throw new Error('界面模拟等待超时');}
-function fixture(t){
+function fixture(t,setup){
   const dom=new JSDOM(read('../ui/index.html'),{runScripts:'outside-only',pretendToBeVisual:true,url:'http://localhost/'});
   t.after(()=>dom.window.close());const {window}=dom;
   const interval=window.setInterval.bind(window);
   window.setInterval=(fn,ms,...args)=>{if(ms===60000){window.mockRefreshShops=fn;return 0;}return interval(fn,ms,...args);};
   window.CSS ||= {};window.CSS.escape=value=>String(value).replace(/[^0-9A-Za-z_-]/g,'\\$&');
   window.renderIcons=()=>{};window.eval(read('./fixtures/listing-ui-api-mock.js'));
+  setup?.(window.publisher);
   window.eval(read('../ui/components.js'));window.eval(read('../ui/app.js'));
   return window;
 }
+
+function newTab(t,connect){
+  const id='c'.repeat(32),reads=[],saved=[],config={boundProfileId:id,profileId:'',profileName:'69 号',hasVendor:false};
+  const w=fixture(t,api=>{
+    api.config=async()=>({ok:true,data:config});
+    api.vendorConnect=async input=>{
+      reads.push(input.profileId);
+      if(!await connect(reads.length))return {ok:false,error:'请先打开所选比特窗口，并登录聚水潭'};
+      return {ok:true,data:{config:{...config,hasVendor:true,profileId:id,accountVersion:'v1'},shops:[]}};
+    };
+    api.autoLogin=async input=>{
+      saved.push(input);
+      return {ok:true,data:{...config,hasVendor:true,profileId:id,accountVersion:'v1',autoLogin:{enabled:true,configured:true}}};
+    };
+  });
+  const el=key=>w.document.getElementById(key);
+  return {id,w,reads,saved,el,fill(){
+    el('auto-login-user').value='synthetic';el('auto-login-password').value='test-only';
+    el('auto-login-agreed').checked=true;
+  }};
+}
+
+test('新增 69 号首次读取失败，设置一直显示该窗口，添加窗口列表仍可独立选择',async t=>{
+  const {id,w,reads,el}=newTab(t,n=>n>1);
+  await until(()=>el('toast-container').textContent.includes('请先打开'));
+  el('btn-open-settings').click();await delay();
+  assert.equal(el('bit-profile').value,id);assert.equal(el('bit-profile').disabled,true);
+  assert.match(el('bit-profile').selectedOptions[0].textContent,/69 号/);
+  el('vendor-connect').click();await until(()=>reads.length===2);
+  assert.deepEqual(reads,[id,id]);
+  el('btn-close-settings').click();w.document.querySelector('[data-action="add-tab"]').click();
+  await until(()=>el('new-account-profile').options.length>1);
+  assert.equal(el('new-account-profile').disabled,false);
+  assert.equal(el('new-account-profile').options[1].value,'b'.repeat(32));
+});
+
+test('保存新窗口账号先重读同窗登录，未连接时保留输入且不保存，成功后只存一次',async t=>{
+  const {id,reads,saved,el,fill}=newTab(t,n=>n>=3);
+  await until(()=>el('toast-container').textContent.includes('请先打开'));
+  el('btn-open-settings').click();fill();el('save-auto-login').click();
+  await delay();
+  assert.equal(saved.length,0);assert.deepEqual(reads,[id,id]);
+  assert.equal(el('auto-login-user').value,'synthetic');
+  el('save-auto-login').click();await until(()=>saved.length===1);
+  assert.deepEqual(reads,[id,id,id]);assert.equal(saved[0].profileId,id);assert.equal(saved[0].accountVersion,'v1');
+  assert.equal(saved[0].username,'synthetic');assert.equal(saved[0].password,'test-only');
+  await until(()=>el('auto-login-password').value==='');
+});
+
+test('首次读登录未返回时，手动读取和保存共用一次读取，重复点击不重存',async t=>{
+  let resolve;
+  const wait=new Promise(done=>{resolve=done;});
+  const {id,reads,saved,el,fill}=newTab(t,()=>wait);
+  await until(()=>reads.length===1);el('btn-open-settings').click();fill();
+  el('vendor-connect').click();el('save-auto-login').click();el('save-auto-login').click();
+  await delay();assert.deepEqual(reads,[id]);assert.equal(saved.length,0);
+  resolve(true);await until(()=>saved.length===1);
+  assert.equal(saved[0].agreed,true);assert.equal(saved[0].profileId,id);
+  assert.equal(el('save-auto-login').disabled,false);
+});
+
+test('主标签选择另一个窗口但未读取登录，不能将新凭据存进旧窗口',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  const el=id=>w.document.getElementById(id);
+  el('btn-open-settings').click();await until(()=>el('bit-profile').options.length>1);
+  assert.equal(el('bit-profile').disabled,false);el('bit-profile').value='b'.repeat(32);
+  el('auto-login-user').value='test';el('auto-login-password').value='test';el('auto-login-agreed').checked=true;
+  el('save-auto-login').click();await delay();
+  assert.equal(w.mockUI.calls.some(([key])=>key==='autoLogin'),false);
+});
 
 test('已保存账号遇到超时显示待确认，验证后保留原窗口名',async t=>{
   const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);

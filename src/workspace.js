@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
+import {uniquePort} from './login-window.js';
 import {VendorSession} from './vendor.js';
 import {LoginRecovery,hasPendingLoginVerification,isInMemoryLoginPending,loginObservationEpoch,clearExpiredLogin,
   reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
@@ -622,7 +623,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('vendor-connect', async input => {
     requireConnectionIdle();
-    const id = String(input.profileId || '');
+    const id = String(input.profileId || boundProfile?.id || '');
     if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
     if (boundProfile && id !== boundProfile.id) throw new Error('请为其他比特配置另开上架窗口');
     connecting=true;
@@ -631,18 +632,22 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       await carrierPreparation.stop();
       carrierPreparation.reset();
       unclaim=await claimProfile(id);
+      const before=await store.read();
+      if(boundProfile&&before.vendor.profileId&&before.vendor.profileId!==id)throw new Error('当前工作区的比特窗口已变化');
       const bit = await bitService();
       const [windows,ports] = await Promise.all([bit.listWindows(),bit.ports()]);
       const win = windows.find(x => x.id === id);
       if (!win || !ports[id]) throw new Error('请先打开所选比特窗口，并登录聚水潭');
+      if(!uniquePort(ports,id,ports[id]))throw new Error('比特窗口端口冲突，请重新读取登录');
       session = await VendorSession.open(ports[id]);
       const auth = {token:session.token,gwfp:session.env.gwfp,version:session.env.version || '',
         accountKey:session.account.key,companyKey:session.account.companyKey};
       const shops = await listShops(auth,session.fetch.bind(session));
+      bit.resetCache();
+      if(!uniquePort(await bit.ports(),id,ports[id]))throw new Error('比特窗口连接已变化，请重新读取登录');
       await shopDirectory.seed(auth,shops);
       const encrypted = store.encrypt(JSON.stringify(auth));
       const name = profileName(win);
-      const before=await store.read();
       let oldAccount='';
       try { if(before.vendor.secret)oldAccount=JSON.parse(store.decrypt(before.vendor.secret)).accountKey || ''; } catch {}
       await store.update(state => {
@@ -663,6 +668,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(autoEnrollment&&remoteAgent){remoteAgent.nextEnrollment=0;void remoteAgent.tick();}} }
   });
   register('auto-login',async input=>{
+    if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     await loginRecovery.configure(input||{});
     void loginRecovery.checkExpired();
     return config();

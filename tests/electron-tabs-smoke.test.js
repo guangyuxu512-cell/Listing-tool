@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
@@ -28,8 +29,8 @@ async function evaluate(cdp,expression){const result=await cdp.call('Runtime.eva
 
 test('Electron 单窗口承载多个独立比特标签，切换不替换原工作区',
   {skip:!runtime&&'设置 JST_ELECTRON_HOME 后运行独立运行时模拟',timeout:60000},async t=>{
-    const source=fs.realpathSync(runtime),root=fs.mkdtempSync(path.join(project,'.jst-electron-test-'));
-    const resolved=fs.realpathSync(root),parent=fs.realpathSync(project);
+    const source=fs.realpathSync(runtime),root=fs.mkdtempSync(path.join(os.tmpdir(),'.jst-electron-test-'));
+    const resolved=fs.realpathSync(root),parent=fs.realpathSync(os.tmpdir());
     if(path.dirname(resolved)!==parent||!path.basename(resolved).startsWith('.jst-electron-test-'))throw new Error('测试目录不在工作区');
     let child,server;const connections=[];
     t.after(async()=>{
@@ -47,6 +48,10 @@ test('Electron 单窗口承载多个独立比特标签，切换不替换原工�
     for(const entry of fs.readdirSync(source,{withFileTypes:true}))if(entry.isFile())
       fs.linkSync(path.join(source,entry.name),path.join(root,entry.name));
     fs.mkdirSync(path.join(root,'resources'));fs.linkSync(path.join(source,'resources','default_app.asar'),path.join(root,'resources','default_app.asar'));
+    const appRoot=path.join(root,'resources','app');
+    fs.mkdirSync(appRoot);
+    fs.copyFileSync(path.join(project,'package.json'),path.join(appRoot,'package.json'));
+    fs.cpSync(process.env.LISTING_DIST_ROOT||path.join(project,'dist'),path.join(appRoot,'dist'),{recursive:true});
     fs.mkdirSync(path.join(root,'locales'));
     for(const entry of fs.readdirSync(path.join(source,'locales'),{withFileTypes:true}))if(entry.isFile())
       fs.linkSync(path.join(source,'locales',entry.name),path.join(root,'locales',entry.name));
@@ -61,7 +66,7 @@ test('Electron 单窗口承载多个独立比特标签，切换不替换原工�
     fs.writeFileSync(path.join(userData,'publisher-state.json'),JSON.stringify({version:1,bit:{port:bitPort,key:''},
       cloud:{base:'https://pdc.example',secret:''},vendor:{profileId:'',profileName:'',secret:''},selected:{shopIds:[],groupId:'',shopSettings:{}}}));
     const debugPort=await unusedPort();let stderr='';
-    child=spawn(path.join(root,'聚水潭抖音上架.exe'),[project,`--remote-debugging-port=${debugPort}`,`--user-data-dir=${userData}`],
+    child=spawn(path.join(root,'聚水潭抖音上架.exe'),[`--remote-debugging-port=${debugPort}`,`--user-data-dir=${userData}`],
       {env:{...process.env,JST_PUBLISHER_TEST:'1',JST_TEST_USER_DATA:userData},windowsHide:true,stdio:['ignore','ignore','pipe']});
     child.stderr.on('data',value=>{stderr=(stderr+value.toString()).slice(-4000);});
     const pages=async()=>{if(child.exitCode!==null)throw new Error('Electron 提前退出：'+stderr);
@@ -79,6 +84,19 @@ test('Electron 单窗口承载多个独立比特标签，切换不替换原工�
       const config=await until(async()=>{const value=await evaluate(connection,'window.publisher?.config()');return value?.ok&&value.data;});
       ids.push(config.boundProfileId||'primary');
       const tabState=await evaluate(connection,'window.publisher.tabList()');assert.equal(tabState.data.windowCount,1);
+      if(config.boundProfileId){
+        await until(()=>evaluate(connection,`document.getElementById('toast-container').textContent.includes('请先打开')`));
+        const selected=await evaluate(connection,`(() => {
+          document.getElementById('btn-open-settings').click();
+          const select=document.getElementById('bit-profile');
+          return [select.value,select.disabled,select.selectedOptions[0]?.textContent];
+        })()`);
+        assert.deepEqual(selected,[config.boundProfileId,true,config.profileName]);
+        const result=await evaluate(connection,'window.publisher.vendorConnect({})');
+        assert.equal(result.ok,false);assert.match(result.error,/请先打开/);
+        const save=await evaluate(connection,'window.publisher.autoLogin({disable:true})');
+        assert.equal(save.ok,false);assert.match(save.error,/请先连接/);
+      }
     }
     assert.deepEqual(new Set(ids),new Set(['primary',profileA,profileB]));
     const switched=await evaluate(cdp,`window.publisher.tabSwitch({id:'${profileA}'})`);assert.equal(switched.ok,true);

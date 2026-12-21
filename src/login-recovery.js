@@ -271,10 +271,12 @@ export class LoginRecovery {
     return shared.autoLogin?.[profileId]||null;
   }
 
-  async configure({username,password,agreed,disable=false}){
+  async configure({username,password,agreed,disable=false,profileId:expectedProfile,accountVersion}){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
-    if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)throw new Error('当前工作区的比特窗口已变化');
     if(!profilePattern.test(profileId)||!state.vendor?.secret)throw new Error('请先连接当前比特窗口的聚水潭账号');
+    if((this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)||
+      (expectedProfile!==undefined&&expectedProfile!==profileId))throw new Error('当前工作区的比特窗口已变化');
+    if(accountVersion!==undefined&&accountVersion!==(state.vendor.revision||''))throw new Error('聚水潭账号已变化，请重新读取登录');
     if(disable){
       this.controller?.abort();
       await this.credentialsStore.update(shared=>{if(shared.autoLogin?.[profileId])shared.autoLogin[profileId].enabled=false;});

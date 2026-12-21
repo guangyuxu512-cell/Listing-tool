@@ -24,11 +24,15 @@ function showLogin(status){
   $('auto-login-status').textContent=status||(config.autoLogin?.enabled?'已启用':'未启用');
 }
 function applyConfig(config){
+  const firstRead=config.boundProfileId&&config.boundProfileId===state.config.boundProfileId&&
+    !state.config.hasVendor&&config.hasVendor&&config.profileId===config.boundProfileId;
   state.config=config;
   showLogin(config.autoLogin?.status);
-  $('auto-login-user').value='';$('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'聚水潭账号';
-  $('auto-login-password').value='';$('auto-login-password').placeholder=config.autoLogin?.configured?'密码已保存':'聚水潭密码';
-  $('auto-login-agreed').checked=false;
+  if(!firstRead){
+    $('auto-login-user').value='';$('auto-login-password').value='';$('auto-login-agreed').checked=false;
+  }
+  $('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'聚水潭账号';
+  $('auto-login-password').placeholder=config.autoLogin?.configured?'密码已保存':'聚水潭密码';
   $('cloud-status').textContent=config.hasCloudToken?'已保存':'未连接';
   $('cloud-base').value=config.cloudBase||'';$('cloud-token').value='';$('cloud-token').placeholder=config.hasCloudToken?'已保存':'商品库 Token';
   $('bit-port').value=config.bitPort||'';$('bit-key').value='';$('bit-key').placeholder=config.hasBitKey?'已保存':'API 密钥（可选）';
@@ -42,10 +46,15 @@ function applyConfig(config){
   const connected=!!(config.hasVendor&&config.hasCloudToken);
   $('settings-ping').classList.toggle('hidden',!connected);
   $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
-  if(config.boundProfileId){$('bit-profile').disabled=true;}else $('bit-profile').disabled=false;
+  const bound=config.boundProfileId;
+  $('bit-profile').disabled=!!bound;
+  $('refresh-profiles').hidden=!!bound;
+  if(bound)$('bit-profile').innerHTML=C.option(bound,config.profileName||'当前比特窗口',bound);
 }
 async function profiles(select){
+  if(select.disabled)return;
   const list=await call(publisher.windows),current=select.id==='bit-profile'?state.config.profileId:'';
+  if(select.disabled)return;
   select.innerHTML=C.option('','选择比特窗口','')+list.map(w=>C.option(w.id,(w.seq!=null?w.seq+' 号':'比特窗口')+(w.name?' · '+w.name:'')+(w.running?'（已打开）':''),current)).join('');
 }
 function mergeShops(items,config=state.config){
@@ -103,9 +112,32 @@ async function loadTaskState(){
   }));
   renderAll();
 }
+let vendorRead;
 async function connectVendor(profileId){
-  const result=await call(publisher.vendorConnect,{profileId});state.shops.clear();state.freightRequests.clear();
-  applyConfig(result.config);mergeShops(result.shops,result.config);await loadTaskState();
+  if(vendorRead){
+    if(vendorRead.profileId!==profileId)throw new Error('正在读取聚水潭登录，请稍后');
+    return vendorRead.promise;
+  }
+  const promise=call(publisher.vendorConnect,{profileId}).then(async result=>{
+    state.shops.clear();state.freightRequests.clear();
+    applyConfig(result.config);mergeShops(result.shops,result.config);await loadTaskState();
+  });
+  vendorRead={profileId,promise};
+  try{await promise;}finally{vendorRead=null;}
+}
+async function saveAutoLogin(disable=false){
+  const bound=state.config.boundProfileId;
+  const profileId=bound||$('bit-profile').value||state.config.profileId;
+  if(!bound&&profileId!==state.config.profileId)throw new Error('请先读取所选窗口的登录');
+  $('save-auto-login').disabled=$('disable-auto-login').disabled=true;
+  try{
+    if(!disable&&bound&&!state.config.hasVendor)await connectVendor(bound);
+    if(profileId!==state.config.profileId||!state.config.hasVendor)throw new Error('请先连接当前比特窗口的聚水潭账号');
+    const action=disable?{disable:true}:{username:$('auto-login-user').value,password:$('auto-login-password').value,
+      agreed:$('auto-login-agreed').checked};
+    applyConfig(await call(publisher.autoLogin,{...action,profileId,accountVersion:state.config.accountVersion}));
+    toast(disable?'自动登录已停用':'自动登录已启用');
+  }finally{$('save-auto-login').disabled=$('disable-auto-login').disabled=false;}
 }
 function saveSelection(){return persist(()=>call(publisher.select,{shopIds:[...state.shops.values()].filter(s=>s.checked).map(s=>s.id),groupId:''}));}
 function saveShop(shop){return persist(()=>call(publisher.shopSettings,{shopId:shop.id,...shop.settings}));}
@@ -268,10 +300,9 @@ $('btn-open-settings').onclick=()=>{modal('settings-modal',true);void profiles($
 $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settings-modal',false);
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
 $('bit-save').onclick=()=>void call(publisher.bit,{port:$('bit-port').value,key:$('bit-key').value}).then(applyConfig).then(()=>profiles($('bit-profile'))).then(()=>toast('比特设置已保存')).catch(handleError);
-$('vendor-connect').onclick=()=>void connectVendor($('bit-profile').value).then(()=>toast('聚水潭已连接')).catch(handleError);
-$('save-auto-login').onclick=()=>void call(publisher.autoLogin,{username:$('auto-login-user').value,password:$('auto-login-password').value,
-  agreed:$('auto-login-agreed').checked}).then(applyConfig).then(()=>toast('自动登录已启用')).catch(handleError);
-$('disable-auto-login').onclick=()=>void call(publisher.autoLogin,{disable:true}).then(applyConfig).then(()=>toast('自动登录已停用')).catch(handleError);
+$('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>toast('聚水潭已连接')).catch(handleError);
+$('save-auto-login').onclick=()=>void saveAutoLogin().catch(handleError);
+$('disable-auto-login').onclick=()=>void saveAutoLogin(true).catch(handleError);
 $('cloud-connect').onclick=()=>void call(publisher.cloudConnect,{base:$('cloud-base').value,token:$('cloud-token').value}).then(result=>{applyConfig(result.config);state.groups=result.groups;renderAll();toast('商品库已连接');}).catch(handleError);
 $('save-concurrency').onclick=()=>void call(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(applyConfig).then(()=>toast('并发设置已保存')).catch(handleError);
 $('save-feishu').onclick=()=>void call(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(applyConfig).then(()=>toast('飞书通知已保存')).catch(handleError);
