@@ -121,7 +121,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   function requireConnectionIdle(){
     requireIdle();
     if(feedbackDelivery.pendingDeliveries)throw new Error('上架反馈同步中，请稍后');
-    if(remoteAgent?.claiming)throw new Error('正在领取当前窗口的任务，请稍后');
+    if(remoteAgent?.claiming)throw new Error('远程任务连接处理中，请稍后');
     if(localTasks.busy||remoteAgent?.executions?.size)throw new Error('任务进行中，请先停止或等待完成');
   }
   async function config() {
