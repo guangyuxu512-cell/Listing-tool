@@ -11,7 +11,10 @@ const dependencies=createRequire(path.join(depsRoot,'package.json'));
 const entry=path.resolve('src/login-recovery.js').replace(/\\/g,'/');
 const observerEntry=path.resolve('src/session-observer.js').replace(/\\/g,'/');
 const carrierEntry=path.resolve('src/carrier-preparation.js').replace(/\\/g,'/');
-const output=await dependencies('esbuild').build({entryPoints:['src/workspace.js'],bundle:true,write:false,
+const output=await dependencies('esbuild').build({stdin:{resolveDir:process.cwd(),contents:`
+  export {createWorkspace} from './src/workspace.js';
+  export {VendorSession} from './src/vendor.js';
+  export {BitBrowserService} from './src/bitbrowser-service.ts';`},bundle:true,write:false,
   platform:'node',format:'cjs',target:'node20',nodePaths:[path.join(depsRoot,'node_modules')],
   external:['electron','bufferutil','utf-8-validate'],plugins:[{name:'capture-recovery',setup(build){
     build.onResolve({filter:/^\.\/login-recovery\.js$/},()=>({path:'capture',namespace:'test'}));
@@ -37,7 +40,7 @@ const output=await dependencies('esbuild').build({entryPoints:['src/workspace.js
   }}]});
 const virtual=path.join(process.cwd(),'workspace-session-observation-test.cjs'),compiled=new Module(virtual);
 compiled.filename=virtual;compiled.paths=Module._nodeModulePaths(depsRoot);compiled._compile(output.outputFiles[0].text,virtual);
-const {createWorkspace}=compiled.exports;
+const {createWorkspace,VendorSession,BitBrowserService}=compiled.exports;
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const profile='a'.repeat(32),other='b'.repeat(32);
 const token='x.'+Buffer.from(JSON.stringify({uid:'22',coId:'100',exp:100})).toString('base64url')+'.y';
@@ -46,6 +49,117 @@ function memory(initial){let value=structuredClone(initial),tail=Promise.resolve
   read:async()=>{await tail;return structuredClone(value);},readCurrent:()=>structuredClone(value),update:fn=>{const next=tail.then(()=>{
     const copy=structuredClone(value);fn(copy);value=copy;});tail=next.catch(()=>{});return next;},
   encrypt:value=>Buffer.from(String(value)).toString('base64'),decrypt:value=>Buffer.from(value,'base64').toString()};}
+
+test('旧窗口或已换账号的请求不能写入同店号的选择和设置',async t=>{
+  const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+    vendor:{profileId:profile,profileName:'fixture',revision:'current',secret},selected:{shopIds:[]}});
+  const ws=createWorkspace({store,notificationStore:store,directoryFor:()=>{throw new Error('no jobs');}});
+  t.after(()=>ws.closeRemote());
+  const call=(name,input)=>ws.handlers.get(name)(input,{sender:{isDestroyed:()=>false,send(){}}});
+  for(const windowBinding of [{profileId:profile,accountVersion:'previous'},{profileId:other,accountVersion:'current'},
+    {profileId:profile,accountVersion:'current',cloudBase:'https://old.example.test'}]){
+    await assert.rejects(call('select',{windowBinding,shopIds:['1002']}),/已变化/);
+    await assert.rejects(call('shop-settings',{windowBinding,shopId:'1002',count:4}),/已变化/);
+  }
+  assert.deepEqual(store.readCurrent().selected,{shopIds:[]});
+  await call('select',{windowBinding:{profileId:profile,accountVersion:'current'},shopIds:['1002']});
+  assert.deepEqual(store.readCurrent().selected.shopIds,['1002']);
+});
+
+test('两窗口交接互不启用，设置可读写，旧任务、补报和自动领取不随换包启动',async t=>{
+  const sender={isDestroyed:()=>false,send(){}},calls=[];
+  const make=(id,confirmed=new Set(),revision='r1')=>{
+    const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+      vendor:{profileId:id,profileName:'fixture',revision,secret},selected:{shopIds:[]},
+      remote:{profileId:id,accountKey,enabled:true,activeTasks:{},workerToken:Buffer.from('test').toString('base64')}});
+    const ws=createWorkspace({store,notificationStore:store,reviewMode:{nonce:'f'.repeat(32),confirmed},
+      directoryFor:()=>{throw new Error('unexpected history lookup');},boundProfile:{id,name:'模拟窗口'},
+      remoteAgentOptions:{clientFactory:()=>({heartbeat:async()=>{calls.push(id);throw new Error('offline');}})}});
+    t.after(()=>ws.closeRemote());
+    const recovery=globalThis.__listingSessionTest;
+    t.mock.method(recovery,'start',()=>{calls.push('login:'+id);});
+    ws.startRemote(sender);
+    return {ws,store,call:(name,input={})=>ws.handlers.get(name)(input,{sender})};
+  };
+  const a=make(profile),b=make(other);
+  await tick();assert.deepEqual(calls,[]);
+  for(const name of ['remote-enable','remote-pair','previous','preflight','start','store-start','check-group'])
+    await assert.rejects(async()=>a.call(name),/启用新任务/);
+  assert.equal((await a.call('config')).awaitingActivation,true);
+  await a.call('bit',{port:54346});
+  assert.equal((await a.store.read()).bit.port,54346);
+  await assert.rejects(a.call('enable-new',{profileId:other,accountVersion:'r1'}),/当前窗口/);
+  await assert.rejects(a.call('enable-new',{profileId:profile,accountVersion:'r0'}),/当前窗口/);
+  assert.deepEqual(calls,[]);
+  await a.call('enable-new',{profileId:profile,accountVersion:'r1'});await tick();
+  assert.equal((await b.call('config')).awaitingActivation,true);
+  assert.equal((await b.store.read()).remote.enabled,true);
+  assert.equal((await a.call('config')).awaitingActivation,false);
+  assert.deepEqual(calls,['login:'+profile,profile]);
+  const saved=new Set([a.ws.confirmedBinding]);
+  assert.match(a.ws.confirmedBinding,/^[a-f0-9]{64}$/);
+  assert.equal(b.ws.confirmedBinding,'');
+  const swapped=make(other,saved),changed=make(profile,saved,'r2'),reopened=make(profile,saved);
+  await tick();
+  assert.equal((await swapped.call('config')).awaitingActivation,true);
+  assert.equal((await changed.call('config')).awaitingActivation,true);
+  assert.equal((await reopened.call('config')).awaitingActivation,false);
+  assert.deepEqual(calls,['login:'+profile,profile,'login:'+profile,profile]);
+});
+
+test('新标签缺少首次登录时不误报换窗，拒绝错窗和过期账号的保存',async t=>{
+  const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+    vendor:{profileId:'',profileName:'',secret:''},selected:{shopIds:[],shopSettings:{}}});
+  const credentials=memory({autoLogin:{[other]:{enabled:true,secret:'keep'}}});
+  const ws=createWorkspace({store,notificationStore:credentials,directoryFor:()=>'',boundProfile:{id:profile,name:'69 号'},
+    openProfile:async()=>{},openExternal:async()=>{},claimProfile:async()=>()=>{},publishCoordinator:{},
+    templatePath:'unused',buildPayload:()=>{},carrierPending:()=>false});
+  t.after(()=>ws.closeRemote());
+  const save=ws.handlers.get('auto-login'),input={profileId:profile,username:'test',password:'test',agreed:true};
+  await assert.rejects(save(input),/请先连接/);
+  await assert.rejects(ws.handlers.get('vendor-connect')({profileId:other}),/其他比特/);
+  await store.update(state=>{state.vendor={profileId:profile,profileName:'69 号',secret,revision:'v2'};});
+  await assert.rejects(save({...input,profileId:other}),/窗口已变化/);
+  await assert.rejects(save({...input,accountVersion:'v1'}),/账号已变化/);
+  assert.deepEqual(await credentials.read(),{autoLogin:{[other]:{enabled:true,secret:'keep'}}});
+  const result=await save({...input,accountVersion:'v2'});
+  assert.equal(result.autoLogin.configured,true);
+  const settings=(await credentials.read()).autoLogin;
+  assert.equal(settings[profile].accountKey,accountKey);assert.equal(settings[other].secret,'keep');
+});
+
+test('新窗口首次未打开、端口重复和读取中变更不落绑定，恢复后只关联当前窗口',async t=>{
+  const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+    vendor:{profileId:'',profileName:'',secret:''},selected:{shopIds:[],shopSettings:{}}});
+  const credentials=memory({autoLogin:{[other]:{enabled:true,secret:'keep'}}});
+  const ws=createWorkspace({store,notificationStore:credentials,directoryFor:()=>'',boundProfile:{id:profile,name:'69 号'},
+    claimProfile:async id=>{assert.equal(id,profile);return ()=>{};},publishCoordinator:{},carrierPending:()=>false});
+  t.after(()=>ws.closeRemote());
+  const ports={[profile]:5555,[other]:4444};
+  const samples=[{}, {...ports,[other]:5555}, ports,{...ports,[profile]:5556},ports,ports];
+  t.mock.method(BitBrowserService.prototype,'listWindows',async()=>[{id:other,seq:15},{id:profile,seq:69}]);
+  t.mock.method(BitBrowserService.prototype,'ports',async()=>samples.shift());
+  const fresh='x.'+Buffer.from(JSON.stringify({uid:'69',coId:'100',exp:Math.floor(Date.now()/1000)+3600})).toString('base64url')+'.y';
+  const seen=[];
+  t.mock.method(VendorSession,'open',async port=>{
+    seen.push(port);
+    return {token:fresh,account:identity(fresh),env:{gwfp:'fixture'},close(){},
+      fetch:async()=>Response.json({success:true,data:[{shopType:'TouTiaoFXG',shopId:'123',shopName:'模拟店铺'}]})};
+  });
+  const connect=ws.handlers.get('vendor-connect');
+  await assert.rejects(connect({}),/请先打开/);
+  await assert.rejects(connect({}),/端口冲突/);
+  await assert.rejects(connect({}),/连接已变化/);
+  assert.equal((await store.read()).vendor.secret,'');
+  const {shops,config}=await connect({});
+  assert.deepEqual(seen,[5555,5555]);assert.equal(shops[0].id,'123');assert.equal(config.hasVendor,true);
+  assert.equal(config.profileId,profile);assert.equal(config.boundProfileId,profile);
+  const saved=await ws.handlers.get('auto-login')({profileId:profile,accountVersion:config.accountVersion,
+    username:'synthetic',password:'fixture',agreed:true});
+  assert.equal(saved.autoLogin.enabled,true);
+  const result=(await credentials.read()).autoLogin;
+  assert.equal(result[profile].accountKey,identity(fresh).key);assert.equal(result[other].secret,'keep');
+});
 
 test('真实工作区里验证页消失后，等待文案不会把窗口重新标记为待验证',async()=>{
   const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},

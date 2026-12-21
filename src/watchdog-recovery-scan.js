@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
+import {createHash} from 'node:crypto';
 import {unattributedLegacyRisk} from './legacy-identity.js';
 
 const profile = /^[a-f0-9]{32}$/;
@@ -49,13 +50,25 @@ export function unresolvedState(state) {
   });
 }
 
-export function unresolvedJob(job) {
+// This exception applies only to a fenced replacement. It never acknowledges
+// a receipt, releases a lease or changes the normal restart decision.
+function historicalRow(job,row) {
+  return job.status==='finished' && !!job.id && account.test(job.accountKey) &&
+    (!row.accountKey || row.accountKey===job.accountKey) && row.status==='uncertain' &&
+    row.attempted===true && !!row.productId && !!row.shopId && !!row.carrier?.co && !!row.carrier.spu &&
+    !job.receiptScope && !row.receipt && !row.carrierReleasePending &&
+    (!row.carrierLeaseId || (!!row.progressId && (job.workerShops?.map(String).includes(String(row.shopId)) || !!job.parentJobId)));
+}
+
+export function unresolvedJob(job,review=null) {
   if (!job || typeof job !== 'object' || !Array.isArray(job.tasks) ||
       typeof job.status !== 'string') return true;
   if (job.pendingTasks !== undefined && !Array.isArray(job.pendingTasks)) return true;
   if (['running','waiting'].includes(job.status)) return true;
   if (!['finished','stopped','error'].includes(job.status)) return true;
   const rows = [...job.tasks,...(Array.isArray(job.pendingTasks) ? job.pendingTasks : [])];
+  if(review && (unattributedLegacyRisk(job) || !job.id || !account.test(job.accountKey) ||
+      rows.some(row=>['preparing','checking','queued'].includes(row.status))))return true;
   // Jobs created with receipt reporting must have staged every terminal row.
   // A legacy job without a scope never promised this additional receipt.
   if(job.receiptScope && job.tasks.some(row=>row &&
@@ -63,14 +76,17 @@ export function unresolvedJob(job) {
        (row.status==='deferred'&&['finished','stopped'].includes(job.status))) &&
       (!row.receipt || (row.status==='uncertain'||row.status==='deferred' ?
         row.receipt.staged!==1 && row.receipt.staged!==2 : row.receipt.staged!==2))))return true;
-  if (rows.some(row => !row || typeof row.status!=='string' ||
+  if (rows.some(row => {
+    if(review && historicalRow(job,row)){review.found=true;return false;}
+    return !row || typeof row.status!=='string' ||
       !['success','failed','deferred','queued','preparing','checking',...pendingRow].includes(row.status) ||
       pendingRow.has(row.status) ||
       !!row.carrierLeaseId || !!row.carrierReleasePending ||
       (row.status==='deferred' && (row.receiptProblemCode==='existing_listing_pending' || !!row.blockedCarrier)) ||
       (row.receipt!=null && (typeof row.receipt!=='object' || Array.isArray(row.receipt) ||
         (row.receipt.staged!==2 && !(row.status==='deferred' && row.receipt.staged===1 &&
-          row.receipt.scope && row.receipt.data)))))) return true;
+          row.receipt.scope && row.receipt.data))));
+  })) return true;
   return !!job.autoResume && rows.some(row => row.status === 'queued');
 }
 
@@ -109,7 +125,7 @@ function completedMigration(legacy,current,owner) {
 
 // Only inspect the child journals for the current parent job. Older completed
 // worker directories are historical and cannot be used to overwrite it.
-function unresolvedCurrentWorkers(io,directory,job,owner) {
+function unresolvedCurrentWorkers(io,directory,job,owner,review) {
   if(job?.workerShops===undefined)return false;
   if(!Array.isArray(job.workerShops)||!job.workerShops.length||
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(String(job.id||'')))return true;
@@ -124,22 +140,25 @@ function unresolvedCurrentWorkers(io,directory,job,owner) {
     const folder=path.join(root,child.name);
     if(entries(io,folder).some(item=>item.name.startsWith('publisher-job.json.')))return true;
     const worker=read(io,path.join(folder,'publisher-job.json'));
-    if(!worker||worker.parentJobId!==job.id||worker.accountKey!==owner||unresolvedJob(worker))return true;
+    if(!worker||worker.parentJobId!==job.id||worker.accountKey!==owner||unresolvedJob(worker,review))return true;
+    if(review && !isDeepStrictEqual(worker.pendingTasks||[],job.pendingTasks||[]))return true;
     const parentRows=new Map(job.tasks.filter(row=>String(row.shopId)===child.name)
       .map(row=>[String(row.productId),row]));
     const seen=new Set();
     for(const row of worker.tasks){
       const id=String(row.productId||''),parent=parentRows.get(id);
       if(String(row.shopId)!==child.name||!id||seen.has(id)||!parent||parent.status!==row.status)return true;
+      if(review && row.status==='uncertain' && !isDeepStrictEqual(parent,row))return true;
       seen.add(id);
     }
+    if(review && seen.size!==parentRows.size)return true;
   }
   return false;
 }
 
 // Only live state and account journals count. Old update/backup directories are
 // intentionally not traversed. An unreadable live record is never assumed safe.
-export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
+export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} = {}) {
   try {
     const rootInfo=io.lstatSync?.(root);
     if(rootInfo && (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()))return true;
@@ -153,12 +172,28 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
     // Existing accounts or windows with a missing root state are ambiguous.
     if (!rootState && (profiles.length || accountEntries.length)) return true;
     if (rootState && unresolvedState(rootState)) return true;
+    if(review){
+      if(!rootState||!accountEntries.length||!rootState.bit||!rootState.cloud||!rootState.selected)return true;
+      if(Object.values(rootState.autoLogin||{}).some(x=>!x||x.submitted||x.loginWaitV1||x.bitClosingV1||
+        x.bitOpenNonce||x.freshLoginNonce||x.pendingLoginVerification))return true;
+      const tabs=rootState.tabLayout?.tabs||[];
+      if(tabs.some(t=>t.id!=='primary'&&!profiles.some(x=>x.name===t.id)))return true;
+      review.unbound=profiles.filter(item=>{
+        const folder=path.join(root,'browser-profiles',item.name);
+        return item.isDirectory() && !entries(io,folder).length && tabs.filter(t=>t.id===item.name).length===1;
+      }).map(item=>item.name);
+      // An unfinished add has a layout entry only. Any credential, task or
+      // other reference rules it out. Never synthesize a missing account.
+      if(review.references(JSON.stringify({...rootState,tabLayout:undefined})))return true;
+    }
     for (const item of profiles) {
       if (!item.isDirectory()) return true;
+      if(review?.unbound.includes(item.name))continue;
       const folder=path.join(root,'browser-profiles',item.name);
       if(interruptedState(folder))return true;
       const state=read(io,path.join(folder,'publisher-state.json'));
       if (!state || unresolvedState(state)) return true;
+      if(review && (!state.bit||!state.cloud||!state.selected||state.vendor.profileId!==item.name))return true;
     }
     if (accountEntries.some(item=>!item.isDirectory())) return true;
     const accounts=accountEntries;
@@ -169,14 +204,15 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
       if(unattributedLegacyRisk(legacy))return true;
       const owner=legacy.accountKey||'';
       const view=completedMigration(legacy,accountJobs.get(owner),owner)?{...legacy,status:'finished'}:legacy;
-      if (unresolvedJob(view)) return true;
+      if (unresolvedJob(view) || (review && unresolvedCurrentWorkers(io,root,view,owner,review))) return true;
     }
     for (const item of accounts) {
       const dir=path.join(root,'account-jobs',item.name);
       if(interruptedJob(dir))return true;
       const job=accountJobs.get(item.name);
-      if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job) ||
-        unresolvedCurrentWorkers(io,dir,job,item.name))) return true;
+      if(review && !job)return true;
+      if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job,review) ||
+        unresolvedCurrentWorkers(io,dir,job,item.name,review))) return true;
       if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
       const accountFiles=entries(io,dir);
       // Even an empty review folder can be a crash between mkdir and durable
@@ -195,10 +231,25 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = ''} = {}) {
         const remoteDir=path.join(dir,'remote-jobs',child.name);
         if(interruptedJob(remoteDir))return true;
         const remote=read(io,path.join(remoteDir,'publisher-job.json'));
-        if (remote && ((remote.accountKey && remote.accountKey!==item.name) || unresolvedJob(remote) ||
-          unresolvedCurrentWorkers(io,remoteDir,remote,item.name))) return true;
+        if(review && !remote)return true;
+        if (remote && ((remote.accountKey && remote.accountKey!==item.name) || unresolvedJob(remote,review) ||
+          unresolvedCurrentWorkers(io,remoteDir,remote,item.name,review))) return true;
       }
     }
     return false;
   } catch { return true; }
+}
+
+// Compare the exact live evidence again at commit. Only a digest stays in
+// memory; no business or credential data is included in a watchdog message.
+export function reviewEvidence(root) {
+  const hash=createHash('sha256');
+  const review={found:false,unbound:[],references:text=>review.unbound.some(id=>text.includes(id))};
+  const io={lstatSync:fs.lstatSync,readdirSync:fs.readdirSync,readFileSync(file,encoding){
+    const value=fs.readFileSync(file,encoding);
+    if(review.references(value))throw new Error('未连接窗口仍有关联记录');
+    hash.update(path.relative(root,file)).update('\0').update(value).update('\0');
+    return value;
+  }};
+  return !hasUnresolvedWork(root,io,{review}) && review.found ? hash.digest('hex') : null;
 }

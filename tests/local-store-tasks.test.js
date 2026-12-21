@@ -11,6 +11,20 @@ async function until(predicate){
   while(Date.now()<end){if(predicate())return;await delay(10);}
   throw new Error('店铺任务模拟超时');
 }
+test('同一比特换账号，排队提交必须按点击时和入队时的绑定核对',async()=>{
+  const profileId='a'.repeat(32),store=memoryStore(profileId);
+  store.data.vendor.revision='current';
+  const tasks=new LocalStoreTasks({store,identity:async()=>({accountKey:'account',profileId,accountVersion:'current'})});
+  let launched=0;
+  tasks.launch=()=>{launched++;};
+  const start=accountVersion=>tasks.start({windowBinding:{profileId,accountVersion},targets:[{shopId:'1002'}]});
+  await assert.rejects(start('previous'),/已变化/);
+  const pending=start('current');assert.equal(tasks.busy,true);store.data.vendor.revision='next';
+  await assert.rejects(pending,/已变化/);
+  assert.equal(tasks.busy,false);
+  assert.equal(launched,0);assert.deepEqual(store.data.localStoreTasks,{});
+});
+
 function memoryStore(profileId){
   return {data:{vendor:{profileId},localStoreTasks:{}},pending:Promise.resolve(),
     async read(){await this.pending;return structuredClone(this.data);},

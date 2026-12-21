@@ -31,6 +31,66 @@ function fixture(){
   return {store,states,updates,releases,agent};
 }
 
+test('过期设置不能停用新的远程执行器，原开启状态保留',async()=>{
+  const f=fixture();f.agent.busy=()=>false;
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  await assert.rejects(f.agent.setEnabled(false,{profileId:profile,accountVersion:'old'}),/已变化/);
+  assert.equal(f.store.data.remote.enabled,true);
+  const update=f.store.update.bind(f.store);
+  f.store.update=fn=>{f.store.data.remote.workerId='f'.repeat(32);return update(fn);};
+  await assert.rejects(f.agent.setEnabled(false),/已变化/);
+  assert.equal(f.store.data.remote.enabled,true);f.agent.close();
+});
+
+test('就绪探测期间切换账号或进入连接流程，不能再按旧窗口领单',async()=>{
+  for(const change of ['connecting','revision','worker']){
+    const f=fixture();f.agent.busy=()=>false;
+    await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+    f.agent.isReady=async()=>{
+      if(change==='connecting')f.agent.canClaim=()=>false;
+      if(change==='revision')f.store.data.vendor.revision='next';
+      if(change==='worker')f.store.data.remote.workerId='e'.repeat(32);
+      return true;
+    };
+    await f.agent.tick();await settle();
+    assert.equal(f.states.get(ids[0]).status,'queued',change);f.agent.close();
+  }
+});
+
+test('领单回复到达前更换窗口、账号或执行器，保留未确认状态，绝不在新绑定执行',async()=>{
+  for(const change of ['profile','revision','worker','token']){
+    const f=fixture(),finished=[];f.agent.busy=()=>false;
+    f.agent.activity={begin:()=>uncertain=>finished.push(uncertain)};
+    await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+    const client=f.agent.clientFactory(),claim=client.claim;
+    client.claim=async(...args)=>{
+      const result=await claim(...args);
+      if(change==='profile')f.store.data.vendor.profileId='e'.repeat(32);
+      if(change==='revision')f.store.data.vendor.revision='new';
+      if(change==='worker')f.store.data.remote.workerId='e'.repeat(32);
+      if(change==='token')f.store.data.remote.workerToken='changed';
+      return result;
+    };
+    await f.agent.tick();await settle();
+    assert.equal(f.releases.size,0,change);assert.deepEqual(finished,[true]);
+    assert.equal(f.updates.length,0);assert.equal(f.store.data.remote.activeTasks,undefined);
+    assert.equal(f.agent.claiming,false);f.agent.close();
+  }
+});
+
+test('只接新单时拒绝旧任务号，不覆盖旧记录，另一个新任务仍可执行',async()=>{
+  const f=fixture();f.agent.busy=()=>false;f.agent.newTasksOnly=true;
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.store.data.remoteTaskViews={[ids[0]]:{status:'attention'}};
+  await f.agent.tick();await settle();
+  assert.equal(f.releases.size,0);assert.equal(f.updates.length,0);
+  assert.deepEqual(f.store.data.remoteTaskViews,{[ids[0]]:{status:'attention'}});
+  await f.agent.tick();await settle();
+  assert.deepEqual([...f.releases.keys()],[ids[1]]);
+  f.releases.get(ids[1])({status:'finished',tasks:[]});await settle();
+  f.agent.close();
+});
+
 test('远程领取前先标记忙碌；结果未获确认时不能标记安全空闲',async()=>{
   const f=fixture();f.agent.busy=()=>false;let snapshot;
   f.agent.activity=new WatchdogActivity({directory:path.resolve('synthetic-watchdog'),processId:123,

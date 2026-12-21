@@ -4,6 +4,7 @@ import {CdpConnection} from './cdp.js';
 import {VendorSession} from './vendor.js';
 import {listShops} from './shops.js';
 import {identity} from './live-fetch.js';
+import {assertWindow,windowBinding,vendorAccountKey} from './window-binding.js';
 import {loginPageState,submitLoginForm} from './login-page.js';
 import {loginChallengeSnapshot,shouldAttemptLoginChallenge,verifyLoginChallenge,MAX_LOGIN_CHALLENGES,
   MAX_LOGIN_ATTEMPTS} from './login-verification.js';
@@ -271,23 +272,30 @@ export class LoginRecovery {
     return shared.autoLogin?.[profileId]||null;
   }
 
-  async configure({username,password,agreed,disable=false}){
+  async configure({username,password,agreed,disable=false,profileId:expectedProfile,accountVersion}){
     const state=await this.store.read(),profileId=String(state.vendor?.profileId||'');
-    if(this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)throw new Error('当前工作区的比特窗口已变化');
     if(!profilePattern.test(profileId)||!state.vendor?.secret)throw new Error('请先连接当前比特窗口的聚水潭账号');
+    if((this.boundProfileId&&profileId.toLowerCase()!==this.boundProfileId)||
+      (expectedProfile!==undefined&&expectedProfile!==profileId))throw new Error('当前工作区的比特窗口已变化');
+    if(accountVersion!==undefined&&accountVersion!==(state.vendor.revision||''))throw new Error('聚水潭账号已变化，请重新读取登录');
+    const accountKey=vendorAccountKey(this.store,state);
+    const save=change=>this.credentialsStore.update(shared=>{
+      const current=this.store===this.credentialsStore?shared:this.store.readCurrent();
+      assertWindow(current,windowBinding(state));
+      if(vendorAccountKey(this.store,current)!==accountKey)throw new Error('聚水潭账号已变化，请重新读取登录');
+      change(shared);
+    });
     if(disable){
+      await save(shared=>{if(shared.autoLogin?.[profileId])shared.autoLogin[profileId].enabled=false;});
       this.controller?.abort();
-      await this.credentialsStore.update(shared=>{if(shared.autoLogin?.[profileId])shared.autoLogin[profileId].enabled=false;});
       this.setStatus('已停用');return;
     }
     if(typeof username!=='string'||!username.trim()||username.length>200||
       typeof password!=='string'||!password||password.length>500)throw new Error('请输入聚水潭账号和密码');
     if(agreed!==true)throw new Error('请先确认聚水潭登录协议');
-    let accountKey;
-    try{accountKey=identity(JSON.parse(this.store.decrypt(state.vendor.secret)).token).key;}
-    catch{throw new Error('聚水潭账号信息无法读取，请先重新读取登录');}
+    if(!accountKey)throw new Error('聚水潭账号信息无法读取，请先重新读取登录');
     const secret=this.credentialsStore.encrypt(JSON.stringify({username:username.trim(),password,agreed:true}));
-    await this.credentialsStore.update(shared=>{
+    await save(shared=>{
       shared.autoLogin ||= {};
       const previous=shared.autoLogin[profileId];
       const rejected=!!REJECTED_LOGIN_MESSAGES[previous?.loginRejected];

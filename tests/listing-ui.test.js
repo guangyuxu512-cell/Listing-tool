@@ -6,16 +6,176 @@ import {JSDOM} from 'jsdom';
 const read=path=>fs.readFileSync(new URL(path,import.meta.url),'utf8');
 const delay=()=>new Promise(resolve=>setTimeout(resolve,10));
 async function until(predicate){for(let n=0;n<100;n++){if(predicate())return;await delay();}throw new Error('界面模拟等待超时');}
-function fixture(t){
+function fixture(t,setup){
   const dom=new JSDOM(read('../ui/index.html'),{runScripts:'outside-only',pretendToBeVisual:true,url:'http://localhost/'});
   t.after(()=>dom.window.close());const {window}=dom;
   const interval=window.setInterval.bind(window);
   window.setInterval=(fn,ms,...args)=>{if(ms===60000){window.mockRefreshShops=fn;return 0;}return interval(fn,ms,...args);};
   window.CSS ||= {};window.CSS.escape=value=>String(value).replace(/[^0-9A-Za-z_-]/g,'\\$&');
   window.renderIcons=()=>{};window.eval(read('./fixtures/listing-ui-api-mock.js'));
+  setup?.(window.publisher);
   window.eval(read('../ui/components.js'));window.eval(read('../ui/app.js'));
   return window;
 }
+
+test('换包恢复页不自动读平台，当前窗口明确启用后才加载，不改原远程偏好',async t=>{
+  const profileId='c'.repeat(32),calls=[];
+  const cfg={boundProfileId:profileId,profileId,profileName:'41 号',accountVersion:'r1',hasVendor:true,hasCloudToken:true,
+    awaitingActivation:true,remote:{enabled:true,paired:true}};
+  const w=fixture(t,api=>{
+    api.config=async()=>({ok:true,data:cfg});
+    for(const method of ['vendorConnect','shops','groups','remoteEnable'])api[method]=async()=>{calls.push(method);return {ok:true,data:[]};};
+    api.enableNew=async input=>{calls.push([input.profileId,input.accountVersion]);cfg.awaitingActivation=false;return {ok:true,data:cfg};};
+  });
+  const button=w.document.getElementById('remote-toggle');
+  await until(()=>button.textContent==='只启用新任务');
+  await w.mockRefreshShops();assert.deepEqual(calls,[]);
+  button.click();await until(()=>calls.includes('shops'));
+  assert.deepEqual(calls,[[profileId,'r1'],'groups','shops']);
+  assert.equal(button.textContent,'停用');
+});
+
+function switchingTab(t,setup){
+  const first='a'.repeat(32),next='b'.repeat(32);
+  const w=fixture(t,api=>{
+    api.vendorConnect=async()=>({ok:true,data:{config:{profileId:next,profileName:'41 号',hasVendor:true,
+      hasCloudToken:true,accountVersion:'v2'},shops:[{id:'1002',name:'新账号店铺',enabled:true}]}});
+    setup(api);
+  });
+  const el=id=>w.document.getElementById(id);
+  async function select(){
+    await until(()=>w.document.querySelector('[data-shop="1002"]'));
+    el('btn-open-settings').click();await until(()=>el('bit-profile').options.length>1);
+    el('bit-profile').value=next;
+    el('bit-profile').dispatchEvent(new w.Event('change'));
+  }
+  const connect=async()=>{el('vendor-connect').click();await until(()=>el('store-table-body').textContent.includes('新账号店铺'));};
+  return {w,el,first,next,select,connect};
+}
+
+test('窗口列表慢回复不得覆盖手选的窗口，刷新后仍选同一窗口',async t=>{
+  let finish,round=0;
+  const {el,select,next}=switchingTab(t,api=>{
+    const list=api.windows;
+    api.windows=()=>++round===2?new Promise(resolve=>{finish=()=>resolve(list());}):list();
+  });
+  await select();el('refresh-profiles').click();await until(()=>!!finish);
+  finish();await delay();assert.equal(el('bit-profile').value,next);
+});
+
+test('刷新窗口列表乱序时只用最后一份，旧设置回包不能恢复旧的窗口绑定',async t=>{
+  let complete,slow;
+  const {w,el,next,select,connect}=switchingTab(t,api=>{
+    const config=api.config;
+    api.vendorConcurrency=()=>new Promise(resolve=>{complete=()=>resolve(config());});
+  });
+  await select();
+  w.publisher.windows=()=>new Promise(resolve=>{slow=()=>resolve({ok:true,data:[]});});
+  el('refresh-profiles').click();await until(()=>!!slow);
+  w.publisher.windows=async()=>({ok:true,data:[{id:next,seq:41}]});
+  el('refresh-profiles').click();await delay();slow();await delay();
+  assert.equal(el('bit-profile').value,next);
+  el('save-concurrency').click();await until(()=>!!complete);await connect();complete();await delay();
+  el('auto-login-user').value='test';el('auto-login-password').value='test';el('auto-login-agreed').checked=true;
+  el('save-auto-login').click();
+  await until(()=>w.mockUI.calls.some(([name])=>name==='autoLogin'));
+  const args=w.mockUI.calls.find(([name])=>name==='autoLogin')[1];
+  assert.equal(args.profileId,next);assert.equal(args.accountVersion,'v2');
+});
+
+test('切换窗口后旧账号迟到的店铺列表不得覆盖当前店铺',async t=>{
+  let finish;
+  const {w,el,select,connect}=switchingTab(t,api=>{
+    const original=api.shops;
+    api.shops=input=>input.force?new Promise(resolve=>{finish=()=>resolve(original(input));}):original(input);
+  });
+  await select();w.mockRefreshShops();await until(()=>!!finish);await connect();
+  finish();await delay();
+  assert.match(el('store-table-body').textContent,/新账号店铺/);
+  assert.doesNotMatch(el('store-table-body').textContent,/海洋智选/);
+});
+
+test('旧窗口等待运费时切换到同店号的新账号，不得保存旧设置或发起上架',async t=>{
+  let finish;
+  const {w,select,connect}=switchingTab(t,api=>{
+    const original=api.freight;
+    api.freight=input=>input.shopId==='1002'?new Promise(resolve=>{finish=()=>resolve(original(input));}):original(input);
+  });
+  await select();
+  w.document.querySelector('[data-shop="1002"] [data-action="start"]').click();
+  await delay();await connect();finish();await delay();
+  assert.equal(w.mockUI.calls.some(([name])=>['shopSettings','storeStart'].includes(name)),false);
+});
+
+function newTab(t,connect){
+  const id='c'.repeat(32),reads=[],saved=[],config={boundProfileId:id,profileId:'',profileName:'69 号',hasVendor:false};
+  const w=fixture(t,api=>{
+    api.config=async()=>({ok:true,data:config});
+    api.vendorConnect=async input=>{
+      reads.push(input.profileId);
+      if(!await connect(reads.length))return {ok:false,error:'请先打开所选比特窗口，并登录聚水潭'};
+      return {ok:true,data:{config:{...config,hasVendor:true,profileId:id,accountVersion:'v1'},shops:[]}};
+    };
+    api.autoLogin=async input=>{
+      saved.push(input);
+      return {ok:true,data:{...config,hasVendor:true,profileId:id,accountVersion:'v1',autoLogin:{enabled:true,configured:true}}};
+    };
+  });
+  const el=key=>w.document.getElementById(key);
+  return {id,w,reads,saved,el,fill(){
+    el('auto-login-user').value='synthetic';el('auto-login-password').value='test-only';
+    el('auto-login-agreed').checked=true;
+  }};
+}
+
+test('新增 69 号首次读取失败，设置一直显示该窗口，添加窗口列表仍可独立选择',async t=>{
+  const {id,w,reads,el}=newTab(t,n=>n>1);
+  await until(()=>el('toast-container').textContent.includes('请先打开'));
+  el('btn-open-settings').click();await delay();
+  assert.equal(el('bit-profile').value,id);assert.equal(el('bit-profile').disabled,true);
+  assert.match(el('bit-profile').selectedOptions[0].textContent,/69 号/);
+  el('vendor-connect').click();await until(()=>reads.length===2);
+  assert.deepEqual(reads,[id,id]);
+  el('btn-close-settings').click();w.document.querySelector('[data-action="add-tab"]').click();
+  await until(()=>el('new-account-profile').options.length>1);
+  assert.equal(el('new-account-profile').disabled,false);
+  assert.equal(el('new-account-profile').options[1].value,'b'.repeat(32));
+});
+
+test('保存新窗口账号先重读同窗登录，未连接时保留输入且不保存，成功后只存一次',async t=>{
+  const {id,reads,saved,el,fill}=newTab(t,n=>n>=3);
+  await until(()=>el('toast-container').textContent.includes('请先打开'));
+  el('btn-open-settings').click();fill();el('save-auto-login').click();
+  await delay();
+  assert.equal(saved.length,0);assert.deepEqual(reads,[id,id]);
+  assert.equal(el('auto-login-user').value,'synthetic');
+  el('save-auto-login').click();await until(()=>saved.length===1);
+  assert.deepEqual(reads,[id,id,id]);assert.equal(saved[0].profileId,id);assert.equal(saved[0].accountVersion,'v1');
+  assert.equal(saved[0].username,'synthetic');assert.equal(saved[0].password,'test-only');
+  await until(()=>el('auto-login-password').value==='');
+});
+
+test('首次读登录未返回时，手动读取和保存共用一次读取，重复点击不重存',async t=>{
+  let resolve;
+  const wait=new Promise(done=>{resolve=done;});
+  const {id,reads,saved,el,fill}=newTab(t,()=>wait);
+  await until(()=>reads.length===1);el('btn-open-settings').click();fill();
+  el('vendor-connect').click();el('save-auto-login').click();el('save-auto-login').click();
+  await delay();assert.deepEqual(reads,[id]);assert.equal(saved.length,0);
+  resolve(true);await until(()=>saved.length===1);
+  assert.equal(saved[0].agreed,true);assert.equal(saved[0].profileId,id);
+  assert.equal(el('save-auto-login').disabled,false);
+});
+
+test('主标签选择另一个窗口但未读取登录，不能将新凭据存进旧窗口',async t=>{
+  const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  const el=id=>w.document.getElementById(id);
+  el('btn-open-settings').click();await until(()=>el('bit-profile').options.length>1);
+  assert.equal(el('bit-profile').disabled,false);el('bit-profile').value='b'.repeat(32);
+  el('auto-login-user').value='test';el('auto-login-password').value='test';el('auto-login-agreed').checked=true;
+  el('save-auto-login').click();await delay();
+  assert.equal(w.mockUI.calls.some(([key])=>key==='autoLogin'),false);
+});
 
 test('已保存账号遇到超时显示待确认，验证后保留原窗口名',async t=>{
   const w=fixture(t);await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);

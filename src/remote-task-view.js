@@ -4,11 +4,13 @@ import {safeMessage} from './safe-message.js';
 // authorities for the lease, individual product results and recovery.
 export class RemoteTaskView {
   constructor({store,identity,send}){Object.assign(this,{store,identity,send});}
-  async record({taskId,targets,outcome}){
+  async record({taskId,targets,outcome,profileId,accountKey}){
     let record;
     await this.store.update(state=>{
       const remote=state.remote;if(!remote?.accountKey||remote.profileId!==state.vendor?.profileId)return;
+      if(profileId!==undefined&&profileId!==remote.profileId||accountKey!==undefined&&accountKey!==remote.accountKey)return;
       const views=state.remoteTaskViews ||= {},prior=views[taskId];
+      if(prior&&(prior.profileId!==remote.profileId||prior.accountKey!==remote.accountKey))return;
       const safeTargets=(targets||[]).filter(target=>/^\d{1,32}$/.test(String(target.shopId||'')))
         .map(target=>({shopId:String(target.shopId)}));
       const selected=safeTargets.length?safeTargets:(prior?.targets||[]);if(!selected.length)return;

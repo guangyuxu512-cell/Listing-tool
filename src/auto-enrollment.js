@@ -1,14 +1,11 @@
 import {randomUUID} from 'node:crypto';
 import {hostname} from 'node:os';
 import {RemoteClient,normalizeRemoteBase} from './remote-client.js';
-import {identity} from './live-fetch.js';
+import {sameWindow,windowBinding,vendorAccountKey as account} from './window-binding.js';
 
 const id=/^[a-f0-9]{32}$/;
 const installationToken=/^lst_installation_[A-Za-z0-9_-]{32,100}$/;
 const workerToken=/^lst_worker_[A-Za-z0-9_-]{32,100}$/;
-const account=(store,state)=>{
-  try{return identity(JSON.parse(store.decrypt(state.vendor.secret)).token).key;}catch{return '';}
-};
 
 // One trusted installation credential automatically enrolls its configured
 // profiles. Existing receiver tokens and in-flight tasks are never replaced.
@@ -85,6 +82,9 @@ export class AutoEnrollment {
     if(!id.test(profileId)||!owner||!before.vendor?.secret||before.remote?.workerToken||before.remote?.enabled===false||
       before.remote?.active||Object.keys(before.remote?.activeTasks||{}).length)return false;
     const install=await this.installation();if(!install)return false;
+    const current=await store.read();
+    if(!sameWindow(current,windowBinding(before))||account(store,current)!==owner||
+       current.remote?.workerToken||current.remote?.enabled===false)return false;
     const device=String(hostname()||'设备').replace(/[\x00-\x1f\x7f]/g,' ').trim().slice(0,32)||'设备';
     const profile=String(before.vendor.profileName||'比特窗口').replace(/[\x00-\x1f\x7f]/g,' ').trim()||'比特窗口';
     const name=`${device} · ${profile}`.slice(0,80);
@@ -94,7 +94,7 @@ export class AutoEnrollment {
       throw new Error('窗口接入结果无效');
     const encrypted=store.encrypt(result.workerToken);let saved=false;
     await store.update(state=>{
-      if(String(state.vendor?.profileId||'').toLowerCase()!==profileId||account(store,state)!==owner||
+      if(!sameWindow(state,windowBinding(before))||account(store,state)!==owner||
         state.remote?.workerToken||state.remote?.enabled===false||state.remote?.active||Object.keys(state.remote?.activeTasks||{}).length)return;
       state.remote={base:install.base,workerId:result.workerId,profileId,accountKey:owner,
         workerToken:encrypted,enabled:true,active:null};saved=true;
@@ -108,7 +108,8 @@ export class AutoEnrollment {
     const install=await this.installation();
     if(!install||this.normalizeBase(remote.base)!==install.base)return false;
     const current=await store.read();
-    if(current.remote?.workerId!==remote.workerId||current.remote?.workerToken!==remote.workerToken||
+    if(!sameWindow(current,windowBinding(before))||!current.remote?.enabled||
+       current.remote.workerId!==remote.workerId||current.remote.workerToken!==remote.workerToken||
        current.remote?.profileId!==profileId||current.remote?.accountKey!==owner||account(store,current)!==owner)return false;
     const secret=store.decrypt(remote.workerToken);
     if(!workerToken.test(secret))throw new Error('原窗口凭据不可用');

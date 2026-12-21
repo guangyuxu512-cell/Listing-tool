@@ -16,8 +16,9 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.ensureInstallation=options.ensureInstallation||null;this.nextInstallation=0;this.installationInFlight=null;
     this.installationStatus='';this.onInstallationStatus=options.onInstallationStatus||(()=>{});
     this.activity=options.activity||null;
+    this.newTasksOnly=options.newTasksOnly===true;
     if(this.enroll)this.status='等待自动接入';
-    this.quiescing=false;
+    this.quiescing=false;this.claiming=false;
   }
   requestStop(taskId,task){
     if(!task?.stopRequested)return;
@@ -155,6 +156,7 @@ export class StoreRemoteAgent extends RemoteAgent {
           await this.clearTask(taskId);return;
         }
         if(!this.executions.has(taskId)){
+          if(!this.stillBound(state,await this.store.read()))return;
           if(item.final)await this.syncTask(taskId,item.final);
           else this.beginTask({taskId,targets:item.targets,profileId:state.remote.profileId,accountKey:state.remote.accountKey},{recover:true});
         }
@@ -163,12 +165,11 @@ export class StoreRemoteAgent extends RemoteAgent {
       const syncFailed=syncing.some(result=>result.status==='rejected');
       if(this.quiescing||!this.canClaim())return;
       if(!await this.isReady()){this.status='聚水潭登录不可用，请重新读取登录';return;}
-      if(this.quiescing||this.closed)return;
+      if(!this.stillBound(state,await this.store.read())||this.quiescing||this.closed||!this.canClaim())return;
       if(this.catalog&&!this.catalogInFlight&&this.now()-this.lastCatalog>=this.catalogMs){
         this.lastCatalog=this.now();
         this.catalogInFlight=Promise.resolve().then(()=>this.catalog()).then(async value=>{
-          const current=await this.state();
-          if(!current||current.remote.workerId!==state.remote.workerId||current.remote.accountKey!==state.remote.accountKey)
+          if(!this.stillBound(state,await this.store.read()))
             throw new Error('浏览器账号已变化');
           const catalog=capabilities?.scopedCatalogVersion===1?value:(({libraryBase,...rest})=>rest)(value);
           return state.client.heartbeat(state.token,{profileId:state.remote.profileId,catalog});
@@ -177,6 +178,7 @@ export class StoreRemoteAgent extends RemoteAgent {
       // Claiming is itself a remote state change. Persist busy first, and keep
       // an ambiguous marker if the claim response or local lease save is lost.
       const finishClaim=this.activity?.begin({probe:true});let claimUncertain=true;
+      this.claiming=true;
       try {
       const claimed=await state.client.claim(state.token,state.remote.profileId,
         {parallel:true,busyShops:this.busyShops(),...(capabilities?.closureVersion===1?{closureVersion:1}:{}),
@@ -190,6 +192,8 @@ export class StoreRemoteAgent extends RemoteAgent {
           !task.payload||typeof task.payload!=='object')throw new Error('远程任务格式无效');
         const encrypted=this.store.encrypt(task.lease);let saved=false;
         await this.store.update(next=>{
+          if(!this.stillBound(state,next)||this.newTasksOnly&&(next.remoteTaskViews?.[task.taskId]||next.localStoreTasks?.[task.taskId]))
+            throw new Error('任务已有记录或绑定已变化，未重复执行');
           if(next.remote?.enabled&&next.remote.profileId===state.remote.profileId){
             next.remote.activeTasks ||= {};
             if(!next.remote.activeTasks[task.taskId]){
@@ -208,7 +212,7 @@ export class StoreRemoteAgent extends RemoteAgent {
         // A definite authorization/validation rejection is not a leased task.
         if([400,401,403].includes(Number(error?.status)))claimUncertain=false;
         throw error;
-      } finally {finishClaim?.(claimUncertain);}
+      } finally {this.claiming=false;finishClaim?.(claimUncertain);}
     }catch(error){this.status=error?.code==='WATCHDOG_UNAVAILABLE'?'看门狗状态无法保存，任务未启动':
       error?.status===409?'窗口或账号绑定已变化':error?.status===401?'设备授权失效':'远程接口未连接';}
     finally{this.ticking=false;}

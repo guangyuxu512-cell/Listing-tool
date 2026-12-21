@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {assertWindow} from './window-binding.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {safeMessage} from './safe-message.js';
 import {stopReason,isAutoRetryReason} from './job-stop-reason.js';
@@ -14,9 +15,10 @@ export class LocalStoreTasks {
     onTask=()=>{},onProgress=()=>{},activity=null}){
     Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait,onTask,onProgress,activity});
     this.controllers=new Map();this.executions=new Map();this.bootstrapTail=Promise.resolve();this.bootstrapId='';
+    this.preparing=0;
   }
 
-  get busy(){return this.executions.size>0;}
+  get busy(){return this.preparing>0||this.executions.size>0;}
 
   async list(){
     const [state,current]=await Promise.all([this.store.read(),this.identity()]);
@@ -25,14 +27,16 @@ export class LocalStoreTasks {
         ({id,shopId,shopName,status,message,counts,createdAt,finishedAt}));
   }
 
-  async start({targets,saleType,allowRepeat=false},sender){
+  async start({targets,saleType,allowRepeat=false,windowBinding},sender){
     // The marker must precede the durable queued tasks and any platform work.
     const finishPreparation=this.activity?.begin();
+    this.preparing++;
     try {
-    const {accountKey,profileId}=await this.identity();
+    const {accountKey,profileId,accountVersion=''}=await this.identity();
     const accepted=[],rejected=[];
     await this.store.update(state=>{
-      if(String(state.vendor?.profileId||'')!==profileId)throw new Error('聚水潭账号已切换，请重新选择');
+      assertWindow(state,windowBinding);
+      assertWindow(state,{profileId,accountVersion});
       const records=state.localStoreTasks ||= {};
       for(const target of targets){
         const shopId=String(target.shopId);
@@ -49,7 +53,7 @@ export class LocalStoreTasks {
     });
     for(const item of accepted)this.launch(item,sender,false);
     return {tasks:accepted.map(({id,shopId,shopName,status,createdAt})=>({id,shopId,shopName,status,createdAt})),rejected};
-    } finally { finishPreparation?.(); }
+    } finally { this.preparing--;finishPreparation?.(); }
   }
 
   async update(id,patch,sender){

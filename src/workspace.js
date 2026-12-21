@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import {tmpdir} from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
+import {uniquePort} from './login-window.js';
 import {VendorSession} from './vendor.js';
 import {LoginRecovery,hasPendingLoginVerification,isInMemoryLoginPending,loginObservationEpoch,clearExpiredLogin,
   reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
@@ -39,6 +40,7 @@ import {remoteListingHistory} from './remote-listing-history.js';
 import {ShopDirectory} from './shop-directory.js';
 import {identity} from './live-fetch.js';
 import {LocalStoreTasks} from './local-store-tasks.js';
+import {assertWindow,windowBinding,vendorAccountKey} from './window-binding.js';
 import {RemoteTaskView} from './remote-task-view.js';
 import {selectionCloud} from './selection-cache.js';
 import {restoreResumePlan} from './resume-plan.js';
@@ -58,7 +60,22 @@ function profileName(window) {
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
-  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null}) {
+  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
+  function reviewBinding(){
+    if(!reviewMode?.nonce)return '';
+    try{
+      const state=store.readCurrent(),{vendor,remote}=state;
+      if(!vendor.profileId||!vendor.secret||(boundProfile&&vendor.profileId!==boundProfile.id)||
+        remote?.active||Object.keys(remote?.activeTasks||{}).length)return '';
+      const account=identity(JSON.parse(store.decrypt(vendor.secret)).token).key;
+      if(remote?.workerToken&&(remote.profileId!==vendor.profileId||remote.accountKey!==account))return '';
+      return createHash('sha256').update(JSON.stringify([reviewMode.nonce,vendor.profileId,account,vendor.revision,
+        remote?.workerId,remote?.base,state.cloud.base])).digest('hex');
+    }catch{return '';}
+  }
+  let confirmed=reviewBinding();
+  let awaitingActivation=!!reviewMode && (!confirmed||!reviewMode.confirmed.has(confirmed));
+  if(awaitingActivation)confirmed='';
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -74,8 +91,17 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   const shopDirectory=new ShopDirectory();
   const handlers = new Map();
-  const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start']);
+  const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start','enable-new']);
+  const settings=new Set(['config','bit','windows','open-profile','vendor-connect','auto-login','vendor-concurrency',
+    'feishu','cloud-connect','groups','products','remote-status','enable-new','stop']);
   const register = (name, fn) => {
+    if(reviewMode&&!settings.has(name)){
+      const action=fn;
+      fn=(...args)=>{
+        if(awaitingActivation)throw new Error('请先在当前窗口的远程调用设置中启用新任务');
+        return action(...args);
+      };
+    }
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
       if((name==='vendor-connect'||name==='auto-login')&&loginRecovery.windowRelease.closing)
@@ -95,6 +121,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   function requireConnectionIdle(){
     requireIdle();
     if(feedbackDelivery.pendingDeliveries)throw new Error('上架反馈同步中，请稍后');
+    if(remoteAgent?.claiming)throw new Error('远程任务连接处理中，请稍后');
     if(localTasks.busy||remoteAgent?.executions?.size)throw new Error('任务进行中，请先停止或等待完成');
   }
   async function config() {
@@ -103,7 +130,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const login=shared.autoLogin?.[state.vendor.profileId]||{};
     let autoLoginMatches=false;
     try{autoLoginMatches=!!login.accountKey&&login.accountKey===identity(JSON.parse(store.decrypt(state.vendor.secret)).token).key;}catch{}
-    return {bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
+    return {awaitingActivation,bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
       hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
       profileId:state.vendor.profileId,
       profileName:state.vendor.profileName || boundProfile?.name || '', boundProfileId:boundProfile?.id || '',
@@ -242,7 +269,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onChange:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
     }});
-  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
+  const startCarrierPreparation=()=>{if(!awaitingActivation&&carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -409,7 +436,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     withVendorFetcher,resumeSavedJob,resumeRetryMs});
 
   const taskIdentity=async()=>{const [auth,state]=await Promise.all([vendorAuth({refresh:false}),store.read()]);
-    return {accountKey:auth.accountKey,profileId:String(state.vendor.profileId||'')};};
+    if(!auth.accountKey||vendorAccountKey(store,state)!==auth.accountKey)throw new Error('聚水潭账号已变化');
+    return {accountKey:auth.accountKey,...windowBinding(state)};};
   const remoteTaskView=new RemoteTaskView({store,identity:taskIdentity,
     send:(channel,value)=>{if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);}});
   const localTasks=new LocalStoreTasks({store,identity:taskIdentity,
@@ -622,7 +650,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('vendor-connect', async input => {
     requireConnectionIdle();
-    const id = String(input.profileId || '');
+    const id = String(input.profileId || boundProfile?.id || '');
     if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
     if (boundProfile && id !== boundProfile.id) throw new Error('请为其他比特配置另开上架窗口');
     connecting=true;
@@ -631,26 +659,31 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       await carrierPreparation.stop();
       carrierPreparation.reset();
       unclaim=await claimProfile(id);
+      const before=await store.read();
+      if(boundProfile&&before.vendor.profileId&&before.vendor.profileId!==id)throw new Error('当前工作区的比特窗口已变化');
       const bit = await bitService();
       const [windows,ports] = await Promise.all([bit.listWindows(),bit.ports()]);
       const win = windows.find(x => x.id === id);
       if (!win || !ports[id]) throw new Error('请先打开所选比特窗口，并登录聚水潭');
+      if(!uniquePort(ports,id,ports[id]))throw new Error('比特窗口端口冲突，请重新读取登录');
       session = await VendorSession.open(ports[id]);
       const auth = {token:session.token,gwfp:session.env.gwfp,version:session.env.version || '',
         accountKey:session.account.key,companyKey:session.account.companyKey};
       const shops = await listShops(auth,session.fetch.bind(session));
+      bit.resetCache();
+      if(!uniquePort(await bit.ports(),id,ports[id]))throw new Error('比特窗口连接已变化，请重新读取登录');
       await shopDirectory.seed(auth,shops);
       const encrypted = store.encrypt(JSON.stringify(auth));
       const name = profileName(win);
-      const before=await store.read();
-      let oldAccount='';
-      try { if(before.vendor.secret)oldAccount=JSON.parse(store.decrypt(before.vendor.secret)).accountKey || ''; } catch {}
+      const oldAccount=vendorAccountKey(store,before);
       await store.update(state => {
+        assertWindow(state,windowBinding(before));
         const old = state.vendor.secret ? state.vendor.profileId : '';
         state.vendor = {profileId:id,profileName:name,secret:encrypted,
           revision:old!==id || oldAccount!==auth.accountKey ? randomUUID() : (state.vendor.revision||randomUUID())};
-        if (oldAccount && oldAccount !== auth.accountKey) {state.selected.freightByShop={};state.selected.shopSettings={};}
-        if (old !== id || oldAccount !== auth.accountKey) state.selected.shopIds=[];
+        if (old !== id || oldAccount !== auth.accountKey) {
+          state.selected={shopIds:[],groupId:'',freightByShop:{},shopSettings:{}};
+        }
         else state.selected.shopIds=(state.selected.shopIds || []).filter(id=>shops.some(shop=>shop.enabled && shop.id===id));
         delete state.selected.shopId;
       });
@@ -659,18 +692,21 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       prepared=null;
       connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();
+    } finally { session?.close();unclaim?.();connecting=false;if(connected&&!awaitingActivation){retryResumeNow();startCarrierPreparation();
       if(autoEnrollment&&remoteAgent){remoteAgent.nextEnrollment=0;void remoteAgent.tick();}} }
   });
   register('auto-login',async input=>{
-    await loginRecovery.configure(input||{});
-    void loginRecovery.checkExpired();
+    if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
+    connecting=true;
+    try{await loginRecovery.configure(input||{});}finally{connecting=false;}
+    if(!awaitingActivation)void loginRecovery.checkExpired();
     return config();
   });
   register('shops', async (input,event) => {const auth=await vendorAuth({requireUsable:true});
     try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
     return withVendorFetcher(auth,fetcher=>shopDirectory.get(auth,fetcher,{force:input?.force===true}));});
   register('previous', async () => {
+    if(reviewMode)return null;
     if(runner || preflightRunning || starting || autoResumePending)return null;
     const auth=await vendorAuth({requireUsable:true});
     const {vendor}=await store.read();
@@ -707,12 +743,15 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const groups = await cloud.groups();
       const secret = store.encrypt(token);
       await store.update(state => {
-        if (state.cloud.base !== cloud.base || !groups.some(g=>g.id===state.selected.groupId)) state.selected.groupId='';
+        if(state.cloud.base!==cloud.base){
+          for(const settings of Object.values(state.selected.shopSettings||{}))settings.groupId='';
+          state.selected.groupId='';
+        }else if(!groups.some(g=>g.id===state.selected.groupId))state.selected.groupId='';
         state.cloud={base:cloud.base,secret};
       });
       prepared=null;
       return {groups,config:await config()};
-    } finally { connecting=false;retryResumeNow(); }
+    } finally { connecting=false;if(!awaitingActivation)retryResumeNow(); }
   });
   register('groups', async () => (await cloudClient()).groups());
   register('products', async input => (await cloudClient()).products(input));
@@ -722,7 +761,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const groupId = String(input.groupId || '');
     if (shopIds.length>100 || shopIds.some(id=>!/^\d+$/.test(id))) throw new Error('店铺无效');
     if (groupId && !/^[a-f0-9-]{36}$/i.test(groupId)) throw new Error('分组无效');
-    await store.update(state => {state.selected={...state.selected,shopIds,groupId};delete state.selected.shopId;});
+    await store.update(state => {
+      assertWindow(state,input.windowBinding);
+      state.selected={...state.selected,shopIds,groupId};delete state.selected.shopId;
+    });
     if(!preflightRunning&&!starting)prepared=null;
     return true;
   });
@@ -735,6 +777,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if (count && (!/^\d+$/.test(count) || Number(count)<1 || !Number.isSafeInteger(Number(count)))) throw new Error('发布数量无效');
     if(saleType&&!['0','1','2'].includes(saleType))throw new Error('请选择上架方式');
     await store.update(state => {
+      assertWindow(state,input.windowBinding);
       state.selected.shopSettings ||= {};
       state.selected.shopSettings[shopId]={groupId,freightId,count,saleType};
     });
@@ -825,7 +868,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
         onVerification:(state,observedAuth)=>{observeVerification(state,observedAuth||auth,vendor.profileId);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
-      const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
+      const previous=reviewMode?null:await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
       await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,lock:sharedCarrierLock});
       const accountJobs=readAccountJobs(directory,auth.accountKey).map(item=>item.job);
@@ -898,7 +941,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         shopIds:prepared.plan.map(target=>target.shop.id)});
       const accountDirectory=directoryFor(auth.accountKey);
       if(journalRevision(accountDirectory)!==prepared.journalRevision){prepared=null;throw new Error('上架记录已更新，请重新检查');}
-      const localTaskId=String(prepared.localTaskId||'');
+      const localTaskId=String(prepared.localTaskId||(reviewMode?prepared.remoteTaskId:'')||'');
+      if(reviewMode&&!localTaskId)throw new Error('请通过店铺任务新建上架');
       if(localTaskId&&!/^[a-f0-9]{32}$/.test(localTaskId))throw new Error('店铺任务无效');
       const directory=localTaskId?path.join(accountDirectory,'remote-jobs',localTaskId):accountDirectory;
       if(localTaskId&&fs.existsSync(path.join(directory,'publisher-job.json')))
@@ -933,6 +977,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
 
   register('store-tasks',async()=>{const [local,remote]=await Promise.all([localTasks.list(),remoteTaskView.list()]);return [...local,...remote];});
   register('store-start',async(input,event)=>{
+    if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     const targets=Array.isArray(input.targets)?input.targets:[];
     validateListingTargets(targets,{freight:true});
     if(input.allowRepeat!==undefined&&typeof input.allowRepeat!=='boolean')throw new Error('重复上架设置无效');
@@ -942,10 +987,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const count=String(target.count??'');
       if(count&&(!/^\d+$/.test(count)||!Number.isSafeInteger(Number(count))||Number(count)<1))throw new Error('发布数量无效');
     }
-    return localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true},event.sender);
+    return localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
   });
   register('store-stop',async(input,event)=>{
     const taskId=String(input.taskId||''),state=await store.read();
+    assertWindow(state,input.windowBinding);
     if(state.localStoreTasks?.[taskId])return localTasks.stop(taskId,event.sender);
     const remote=await remoteTaskView.item(taskId);
     if(!remote)throw new Error('找不到当前窗口的店铺任务');
@@ -978,7 +1024,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
-    options:{...remoteAgentOptions,activity:watchdogActivity,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
+    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:!!reviewMode,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
       }}:{})}});
@@ -990,21 +1036,40 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   register('remote-enable',async input=>{
     requireConnectionIdle();if(typeof input.enabled!=='boolean')throw new Error('远程设置无效');
-    await remoteAgent.setEnabled(input.enabled);return config();
+    await remoteAgent.setEnabled(input.enabled,input.windowBinding);return config();
   });
   register('remote-status',config);
+  register('enable-new',async input=>{
+    requireConnectionIdle();
+    const state=await store.read();
+    if(!awaitingActivation||!remoteSender||remoteClosed||!state.vendor.secret||!state.vendor.profileId||
+      input.profileId!==state.vendor.profileId||input.accountVersion!==(state.vendor.revision||'')||
+      (boundProfile&&boundProfile.id!==state.vendor.profileId))throw new Error('请先确认当前窗口的登录');
+    if(state.remote?.active || Object.keys(state.remote?.activeTasks||{}).length)
+      throw new Error('有远程任务待核对');
+    confirmed=reviewBinding();
+    if(!confirmed)throw new Error('窗口绑定待核对，请重新读取登录');
+    awaitingActivation=false;
+    startServices();
+    return config();
+  });
+  function startServices(){
+    sessionObserver?.start();
+    loginRecovery.start();
+    receiptDelivery.start();
+    storeProgress.start();
+    if(reviewMode)remoteAgent.start();
+    else void resumeSavedJob(remoteSender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(remoteSender).catch(()=>{});});
+    if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
+  }
 
   return {handlers, get hasUnstagedFeedback(){return feedbackDelivery.unstaged.size>0;},
+    get confirmedBinding(){return confirmed&&confirmed===reviewBinding()?confirmed:'';},
     get busy(){return !!(runner || preflightRunning || starting || localTasks.busy ||
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
-      sessionObserver?.start();
-      loginRecovery.start();
-      receiptDelivery.start();
-      storeProgress.start();
-      void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender).catch(()=>{});});
-      if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
+      if(!awaitingActivation)startServices();
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       receiptDelivery.close();const drained=Promise.all([storeProgress.close(),feedbackDelivery.tail]);remoteAgent.stopAllByUi();remoteAgent.close();
