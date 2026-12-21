@@ -18,21 +18,24 @@ function fixture(t,setup){
   return window;
 }
 
-test('换包恢复页不自动读平台，当前窗口明确启用后才加载，不改原远程偏好',async t=>{
+test('远程接单未开启时，照常加载分组、店铺、任务和定时刷新，启用接单不重复加载',async t=>{
   const profileId='c'.repeat(32),calls=[];
   const cfg={boundProfileId:profileId,profileId,profileName:'41 号',accountVersion:'r1',hasVendor:true,hasCloudToken:true,
-    awaitingActivation:true,remote:{enabled:true,paired:true}};
+    awaitingRemote:true,remote:{enabled:true,paired:true}};
   const w=fixture(t,api=>{
     api.config=async()=>({ok:true,data:cfg});
-    for(const method of ['vendorConnect','shops','groups','remoteEnable'])api[method]=async()=>{calls.push(method);return {ok:true,data:[]};};
-    api.enableNew=async input=>{calls.push([input.profileId,input.accountVersion]);cfg.awaitingActivation=false;return {ok:true,data:cfg};};
+    for(const method of ['vendorConnect','shops','groups','storeTasks','remoteEnable'])api[method]=async()=>{
+      calls.push(method);return {ok:true,data:method==='shops'?[{id:'1002',name:'本机店铺',enabled:true}]:[]};
+    };
+    api.enableNew=async input=>{calls.push([input.profileId,input.accountVersion]);cfg.awaitingRemote=false;return {ok:true,data:cfg};};
   });
   const button=w.document.getElementById('remote-toggle');
-  await until(()=>button.textContent==='只启用新任务');
-  await w.mockRefreshShops();assert.deepEqual(calls,[]);
-  button.click();await until(()=>calls.includes('shops'));
-  assert.deepEqual(calls,[[profileId,'r1'],'groups','shops']);
-  assert.equal(button.textContent,'停用');
+  await until(()=>calls.includes('storeTasks')&&w.document.querySelector('[data-shop="1002"]'));
+  assert.equal(button.closest('details').open,false);
+  assert.equal(button.textContent,'启用 AI 接单');
+  await w.mockRefreshShops();assert.deepEqual(calls,['groups','shops','storeTasks','shops']);
+  button.click();await until(()=>button.textContent==='停用');
+  assert.deepEqual(calls.slice(4),[[profileId,'r1']]);
 });
 
 function switchingTab(t,setup){

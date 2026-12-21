@@ -166,6 +166,37 @@ test('staging only writes check, a cold start between swap and commit fails clos
   assert.throws(()=>installedReviewMode(f.directory,'0.3.64'));
 });
 
+test('upgrade carries only a verified clean exit across nonces and consumes it once',async t=>{
+  const original=process.execPath;
+  t.after(()=>{process.execPath=original;});
+  for(const reason of ['clean','handoff','changed','wrong-version','no-confirmation','different-checkpoint']){
+    const f=fixture(),file=path.join(f.directory,'watchdog-review-mode.json'),binding='7'.repeat(64);
+    process.execPath=f.args.executablePath;
+    const old={version:1,nonce:'9'.repeat(32),appVersion:'0.3.65',activitySha256:'a'.repeat(64)};
+    write(file,old);
+    const activity=new WatchdogActivity({directory:f.directory,processStartedAt:2000,executablePath:process.execPath,
+      appVersion:old.appVersion,executableSha256:'a'.repeat(64),appTreeSha256:'b'.repeat(64),initialUncertain:true});
+    if(reason==='handoff'){
+      write(f.file('request'),{...activity.identity,nonce:id,from:old.appVersion,expires:30000,review:true});
+      assert.equal(requestUpdateExit({directory:f.directory,activity,workspaces:()=>[],close:()=>{},now:()=>1000}),true);
+    }
+    rememberReviewExit(f.directory,activity,old,reason==='no-confirmation'?[]:[binding]);
+    if(reason==='changed')change(f.profile,state=>state.vendor.revision='different');
+    if(reason==='wrong-version')change(file,marker=>marker.appVersion='0.3.60');
+    if(reason==='different-checkpoint')change(activity.file,s=>s.processStartedAt++);
+    const next='0.3.66';
+    change(path.join(f.args.appRoot,'package.json'),meta=>meta.version=next);
+    assert.equal(await f.start(null,{appVersion:next}),true);
+    const mode=installedReviewMode(f.directory,next);
+    const carries=reason==='clean'||reason==='handoff';
+    assert.equal(mode.nonce,id);
+    assert.equal(mode.bindingNonce,carries?old.nonce:undefined,reason);
+    assert.deepEqual([...mode.confirmed],carries?[binding]:[],reason);
+    assert.equal(installedReviewMode(f.directory,next).confirmed.size,0);
+    assert.equal(read(activity.file).uncertain,true);
+  }
+});
+
 test('normal exit remembers confirmed bindings once, an interrupted or changed exit never reuses them',async()=>{
   for(const reason of ['clean','busy','updated','changed','missing','failed']){
     const f=fixture();
