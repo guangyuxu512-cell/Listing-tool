@@ -31,6 +31,19 @@ function fixture(){
   return {store,states,updates,releases,agent};
 }
 
+test('只接新单时拒绝旧任务号，不覆盖旧记录，另一个新任务仍可执行',async()=>{
+  const f=fixture();f.agent.busy=()=>false;f.agent.newTasksOnly=true;
+  await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  f.store.data.remoteTaskViews={[ids[0]]:{status:'attention'}};
+  await f.agent.tick();await settle();
+  assert.equal(f.releases.size,0);assert.equal(f.updates.length,0);
+  assert.deepEqual(f.store.data.remoteTaskViews,{[ids[0]]:{status:'attention'}});
+  await f.agent.tick();await settle();
+  assert.deepEqual([...f.releases.keys()],[ids[1]]);
+  f.releases.get(ids[1])({status:'finished',tasks:[]});await settle();
+  f.agent.close();
+});
+
 test('远程领取前先标记忙碌；结果未获确认时不能标记安全空闲',async()=>{
   const f=fixture();f.agent.busy=()=>false;let snapshot;
   f.agent.activity=new WatchdogActivity({directory:path.resolve('synthetic-watchdog'),processId:123,

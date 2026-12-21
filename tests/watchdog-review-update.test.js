@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {createReviewFixture} from '../scripts/review-fixture.mjs';
+import {WatchdogActivity} from '../src/watchdog-activity.js';
+import {hasUnresolvedWork,reviewEvidence} from '../src/watchdog-recovery-scan.js';
+import {installedReviewMode,updateMode,requestUpdateExit,waitForUpdateCommit} from '../src/watchdog-update.js';
+
+const id='e'.repeat(32),appVersion='0.3.64';
+const write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value));
+const read=file=>JSON.parse(fs.readFileSync(file));
+const change=(file,fn)=>{const value=read(file);fn(value);write(file,value);};
+function fixture(){
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'review-fence-'));
+  const files=createReviewFixture(directory);
+  const appRoot=path.join(directory,'resources','app'),executablePath=path.join(directory,'synthetic.exe');
+  fs.mkdirSync(appRoot,{recursive:true});
+  write(path.join(appRoot,'package.json'),{name:'jushuitan-douyin-publisher',version:appVersion,
+    main:'dist/main.cjs',siyuWatchdogUpdate:1,siyuWatchdogReviewUpdate:1});
+  const activity=new WatchdogActivity({directory,processStartedAt:1000,executablePath,appVersion:'0.3.62',
+    executableSha256:'1'.repeat(64),appTreeSha256:'2'.repeat(64),initialUncertain:true});
+  const file=name=>path.join(directory,'watchdog-update-'+name+'.json');
+  const args={directory,appRoot,executablePath,appVersion,review:true,id};
+  const start=(during,patch={})=>{
+    let t=0;
+    return waitForUpdateCommit({...args,now:()=>t,sleep:async()=>{
+      t+=25000;
+      if(t===25000){
+        const ready=read(file('ready'));during?.(ready);
+        write(file('commit'),ready);
+      }
+    },...patch});
+  };
+  return {...files,file,activity,directory,args,start};
+}
+
+test('review scan accepts retained history and a never-connected tab only for replacement',()=>{
+  const f=fixture();
+  assert.equal(hasUnresolvedWork(f.directory),true);
+  assert.match(reviewEvidence(f.directory),/^[a-f0-9]{64}$/);
+  assert.equal(hasUnresolvedWork(f.directory),true);
+  assert.equal(read(f.activity.file).uncertain,true);
+});
+
+test('active leases, uncertain attribution, missing evidence and delivery work all veto replacement',()=>{
+  for(const alter of [
+    f=>change(f.journal,j=>j.status='running'),
+    f=>change(f.child,j=>j.tasks[0].progressId='other'),
+    f=>change(f.child,j=>j.tasks=[]),
+    f=>change(f.journal,j=>j.tasks[0].carrierReleasePending=true),
+    f=>change(f.journal,j=>j.pendingTasks[0].accountKey='b'.repeat(64)),
+    f=>change(f.primary,s=>s.remote.activeTasks={a:{}}),
+    f=>change(f.profile,s=>s.localStoreTasks={b:{status:'queued'}}),
+    f=>change(f.primary,s=>s.autoLogin={[f.empty]:{enabled:true}}),
+    f=>change(f.primary,s=>s.autoLogin={[s.vendor.profileId]:{submitted:true}}),
+    f=>change(f.primary,s=>s.tabLayout.tabs.pop()),
+    f=>change(f.child,j=>j.tasks[0].status='watching'),
+    f=>write(f.feedback,[{}]),
+    f=>write(f.feedback+'.tmp',[]),
+    f=>fs.mkdirSync(path.join(f.dir,'feedback-review')),
+    f=>fs.renameSync(f.journal,f.journal+'.broken'),
+    f=>fs.renameSync(f.profile,f.profile+'.lost'),
+    f=>fs.writeFileSync(f.child,'invalid'),
+    f=>{const receipts=path.join(f.dir,'listing-receipts');fs.mkdirSync(receipts);write(path.join(receipts,'a'.repeat(64)+'-1.json.conflict'),{});},
+    f=>{for(const file of [f.journal,f.child])change(file,j=>{j.tasks=[];j.pendingTasks=[];});}
+  ]){
+    const f=fixture();alter(f);
+    assert.equal(reviewEvidence(f.directory),null,String(alter));
+  }
+});
+
+test('review exit is explicit, checks all windows and fences the next claim synchronously',()=>{
+  const f=fixture(),{activity,directory}=f;
+  let closes=0;
+  const exit=(review,busy=false)=>{
+    write(f.file('request'),{...activity.identity,nonce:id,from:'0.3.62',expires:30000,review});
+    return requestUpdateExit({directory,activity,workspaces:()=>[{}, {busy}],close:()=>closes++,now:()=>1000});
+  };
+  assert.equal(exit(undefined),false);assert.equal(exit(1),false);assert.equal(exit(true,true),false);
+  const end=activity.begin();assert.equal(exit(true),false);end();
+  assert.equal(exit(true),true);assert.equal(exit(true),false);
+  assert.equal(closes,1);assert.throws(()=>activity.begin(),{code:'WATCHDOG_UPDATING'});
+  assert.deepEqual(read(f.file('exit')),read(f.file('request')));
+  assert.equal(read(activity.file).uncertain,true);
+});
+
+test('staging only writes check, a cold start between swap and commit fails closed, commit retains old evidence',async()=>{
+  const f=fixture(),old=fs.readFileSync(f.activity.file),digest=reviewEvidence(f.directory);
+  assert.equal(await f.start(null,{check:true}),true);
+  const expected={version:1,nonce:id,processId:process.pid,executablePath:f.args.executablePath,appVersion,
+    review:true,activitySha256:createHash('sha256').update(old).digest('hex')};
+  assert.deepEqual(read(f.file('check')),expected);
+  assert.equal(fs.existsSync(f.file('ready')),false);
+  assert.throws(()=>installedReviewMode(f.directory,appVersion),/未完成/);
+  assert.equal(await f.start(null,{review:false}),false);
+  assert.equal(await f.start(null,{id:'b'.repeat(32)}),true);
+  assert.deepEqual(read(f.file('ready')),{...expected,nonce:'b'.repeat(32)});
+  assert.deepEqual(fs.readFileSync(f.activity.file),old);
+  assert.equal(reviewEvidence(f.directory),digest);
+  assert.equal(installedReviewMode(f.directory,appVersion),true);
+  assert.throws(()=>installedReviewMode(f.directory,'0.3.65'));
+});
+
+test('changed checkpoint, journal, pending work, mismatched commit and incompatible packages cannot activate',async()=>{
+  for(const alter of [
+    (f,r)=>{delete r.review;},(f,r)=>r.activitySha256='e'.repeat(64),(f,r)=>r.nonce='b'.repeat(32),
+    (f,r)=>r.executablePath+='x',f=>change(f.primary,s=>s.remote.active={}),
+    f=>change(f.journal,j=>j.message='changed'),f=>fs.appendFileSync(f.activity.file,' ')
+  ]){
+    const f=fixture();
+    assert.equal(await f.start(ready=>alter(f,ready)),false,String(alter));
+  }
+  for(const patch of [{activeCount:1},{uncertain:false},{version:99},{executablePath:'bad'}]){
+    const f=fixture();change(f.activity.file,x=>Object.assign(x,patch));
+    assert.equal(await f.start(null,{check:true}),false);assert.equal(fs.existsSync(f.file('check')),false);
+  }
+  const f=fixture();
+  change(path.join(f.args.appRoot,'package.json'),pkg=>pkg.siyuWatchdogReviewUpdate=true);
+  assert.equal(await f.start(null,{check:true}),false);
+});
+
+test('malformed or mixed watchdog modes cannot reach normal startup',()=>{
+  const check='--watchdog-check-update='+id,update='--watchdog-update='+id,review='--watchdog-review';
+  assert.deepEqual(updateMode([check]),{id,check:true,review:true});
+  assert.deepEqual(updateMode([update,review]),{id,check:false,review:true});
+  for(const args of [[check,review],[check,update],[review],[update,update],[check+'0'],['--watchdog-update']])
+    assert.throws(()=>updateMode(args));
+});

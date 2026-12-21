@@ -41,8 +41,10 @@ function applyConfig(config){
   $('feishu-webhook').value='';$('feishu-webhook').placeholder=config.feishu?.configured?'已保存':'飞书机器人 Webhook';
   $('feishu-secret').value='';$('feishu-secret').placeholder=config.feishu?.hasSigningSecret?'已保存':'签名密钥（可选）';
   $('feishu-status').textContent=config.feishu?.enabled?'已启用':'未启用';
-  $('remote-status').textContent=config.remote?.status||'等待自动接入';$('remote-toggle').hidden=!config.remote?.paired;
-  $('remote-toggle').textContent=config.remote?.enabled?'停用':'启用';
+  $('remote-status').textContent=config.awaitingActivation?'旧结果已保留，等待启用':config.remote?.status||'等待自动接入';
+  $('remote-toggle').hidden=config.awaitingActivation?!config.hasVendor:!config.remote?.paired;
+  $('remote-toggle').textContent=config.awaitingActivation?'只启用新任务':config.remote?.enabled?'停用':'启用';
+  if(config.awaitingActivation)$('remote-status').closest('details').open=true;
   const connected=!!(config.hasVendor&&config.hasCloudToken);
   $('settings-ping').classList.toggle('hidden',!connected);
   $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
@@ -70,7 +72,7 @@ function mergeShops(items,config=state.config){
 }
 let refreshingShops=false;
 async function refreshShopsInBackground(){
-  if(refreshingShops||!state.config.hasVendor)return;
+  if(refreshingShops||!state.config.hasVendor||state.config.awaitingActivation)return;
   refreshingShops=true;
   try{
     const rows=await call(publisher.shops,{force:true}),ids=new Set(rows.map(row=>String(row.id)));
@@ -99,7 +101,7 @@ async function loadFreight(shop){
   state.freightRequests.set(shop.id,request);return request;
 }
 async function loadTaskState(){
-  if(!state.config.hasVendor)return;
+  if(!state.config.hasVendor||state.config.awaitingActivation)return;
   const jobs=await call(publisher.storeTasks);
   for(const item of jobs.sort((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt)))){
     const shop=state.shops.get(String(item.shopId));if(shop){shop.task=item;const n=item.counts||{};
@@ -307,7 +309,19 @@ $('cloud-connect').onclick=()=>void call(publisher.cloudConnect,{base:$('cloud-b
 $('save-concurrency').onclick=()=>void call(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(applyConfig).then(()=>toast('并发设置已保存')).catch(handleError);
 $('save-feishu').onclick=()=>void call(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(applyConfig).then(()=>toast('飞书通知已保存')).catch(handleError);
 $('disable-feishu').onclick=()=>void call(publisher.feishu,{disable:true}).then(applyConfig).then(()=>toast('飞书通知已停用')).catch(handleError);
-$('remote-toggle').onclick=()=>void call(publisher.remoteEnable,{enabled:!state.config.remote?.enabled}).then(applyConfig).then(()=>toast('远程调用设置已更新')).catch(handleError);
+$('remote-toggle').onclick=async()=>{
+  try{
+    const {awaitingActivation,profileId,accountVersion,remote}=state.config;
+    if(awaitingActivation){
+      applyConfig(await call(publisher.enableNew,{profileId,accountVersion}));
+      toast('当前窗口仅接新任务');
+      await loadConnections();
+    }else{
+      applyConfig(await call(publisher.remoteEnable,{enabled:!remote?.enabled}));
+      toast('远程调用设置已更新');
+    }
+  }catch(error){handleError(error);}
+};
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
 $('btn-confirm-add-account').onclick=()=>void call(publisher.openProfile,{profileId:$('new-account-profile').value}).then(()=>modal('add-account-modal',false)).catch(handleError);
@@ -335,9 +349,7 @@ publisher.onRemoteState(event=>{if(event?.installationStatus!==undefined)$('remo
   if(event?.error)toast(event.error,'error');});
 setInterval(()=>{void refreshShopsInBackground();},60000);
 
-(async()=>{
-  try{
-    state.tabs=await call(publisher.tabList);applyConfig(await call(publisher.config));renderAll();
+async function loadConnections(){
     const jobs=[];
     if(state.config.hasCloudToken)jobs.push(loadGroups());
     if(state.config.hasVendor)jobs.push(loadShops().then(loadTaskState));
@@ -346,5 +358,10 @@ setInterval(()=>{void refreshShopsInBackground();},60000);
     const results=await Promise.allSettled(jobs);for(const result of results)if(result.status==='rejected')handleError(result.reason);
     const saved=[...state.shops.values()].filter(shop=>shop.checked&&shop.enabled&&!active(shop));
     await Promise.allSettled(saved.map(loadFreight));renderAll();
+}
+(async()=>{
+  try{
+    state.tabs=await call(publisher.tabList);applyConfig(await call(publisher.config));renderAll();
+    if(!state.config.awaitingActivation)await loadConnections();
   }catch(error){handleError(error);}
 })();

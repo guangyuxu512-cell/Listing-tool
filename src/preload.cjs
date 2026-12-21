@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('publisher',Object.freeze({
   openProfile:input=>call('open-profile',input),feishu:input=>call('feishu',input),
   vendorConnect:input=>call('vendor-connect',input),shops:input=>call('shops',input),previous:()=>call('previous'),freight:input=>call('freight',input),
   autoLogin:input=>call('auto-login',input),
+  enableNew:input=>call('enable-new',input),
   cloudConnect:input=>call('cloud-connect',input),groups:()=>call('groups'),
   products:input=>call('products',input),select:input=>call('select',input),shopSettings:input=>call('shop-settings',input),
   preflight:input=>call('preflight',input),start:input=>call('start',input),stop:()=>call('stop'),

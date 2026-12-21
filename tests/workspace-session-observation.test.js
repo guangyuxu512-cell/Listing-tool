@@ -50,6 +50,38 @@ function memory(initial){let value=structuredClone(initial),tail=Promise.resolve
     const copy=structuredClone(value);fn(copy);value=copy;});tail=next.catch(()=>{});return next;},
   encrypt:value=>Buffer.from(String(value)).toString('base64'),decrypt:value=>Buffer.from(value,'base64').toString()};}
 
+test('两窗口交接互不启用，设置可读写，旧任务、补报和自动领取不随换包启动',async t=>{
+  const sender={isDestroyed:()=>false,send(){}},calls=[];
+  const make=id=>{
+    const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+      vendor:{profileId:id,profileName:'fixture',revision:'r1',secret},selected:{shopIds:[]},
+      remote:{profileId:id,accountKey,enabled:true,activeTasks:{},workerToken:Buffer.from('test').toString('base64')}});
+    const ws=createWorkspace({store,notificationStore:store,reviewMode:true,
+      directoryFor:()=>{throw new Error('unexpected history lookup');},boundProfile:{id,name:'模拟窗口'},
+      remoteAgentOptions:{clientFactory:()=>({heartbeat:async()=>{calls.push(id);throw new Error('offline');}})}});
+    t.after(()=>ws.closeRemote());
+    const recovery=globalThis.__listingSessionTest;
+    t.mock.method(recovery,'start',()=>{calls.push('login:'+id);});
+    ws.startRemote(sender);
+    return {ws,store,call:(name,input={})=>ws.handlers.get(name)(input,{sender})};
+  };
+  const a=make(profile),b=make(other);
+  await tick();assert.deepEqual(calls,[]);
+  for(const name of ['remote-enable','remote-pair','previous','preflight','start','store-start','check-group'])
+    await assert.rejects(async()=>a.call(name),/启用新任务/);
+  assert.equal((await a.call('config')).awaitingActivation,true);
+  await a.call('bit',{port:54346});
+  assert.equal((await a.store.read()).bit.port,54346);
+  await assert.rejects(a.call('enable-new',{profileId:other,accountVersion:'r1'}),/当前窗口/);
+  await assert.rejects(a.call('enable-new',{profileId:profile,accountVersion:'r0'}),/当前窗口/);
+  assert.deepEqual(calls,[]);
+  await a.call('enable-new',{profileId:profile,accountVersion:'r1'});await tick();
+  assert.equal((await b.call('config')).awaitingActivation,true);
+  assert.equal((await b.store.read()).remote.enabled,true);
+  assert.equal((await a.call('config')).awaitingActivation,false);
+  assert.deepEqual(calls,['login:'+profile,profile]);
+});
+
 test('新标签缺少首次登录时不误报换窗，拒绝错窗和过期账号的保存',async t=>{
   const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
     vendor:{profileId:'',profileName:'',secret:''},selected:{shopIds:[],shopSettings:{}}});

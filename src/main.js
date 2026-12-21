@@ -17,7 +17,7 @@ import {AutoEnrollment} from './auto-enrollment.js';
 import PQueue from 'p-queue';
 import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.js';
 import {WatchdogWindows} from './watchdog-windows.js';
-import {requestUpdateExit,waitForUpdateCommit} from './watchdog-update.js';
+import {requestUpdateExit,waitForUpdateCommit,installedReviewMode,updateMode} from './watchdog-update.js';
 import {writeDiagnosticMarker} from './watchdog-diagnostic.js';
 import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
 import {legacyRenderRetryProfile,loginMaintenanceRequested} from './login-retry-option.js';
@@ -31,9 +31,10 @@ app.setName('jushuitan-douyin-publisher');
 // existing userData path and never inherit test accounts or settings.
 if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
   app.setPath('userData',path.resolve(process.env.JST_TEST_USER_DATA));
-const updateArg=process.argv.find(arg=>arg.startsWith('--watchdog-update='));
+let update,reviewMode=false;
+try{update=updateMode(process.argv);}catch{app.exit(1);}
 const singleInstance=app.requestSingleInstanceLock();
-if(!singleInstance)app.exit(0);
+if(!singleInstance)app.exit(update?1:0);
 const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
 const legacyRetryPermit={profileId:legacyRenderRetryProfile(process.argv),consumed:false};
 const loginMaintenance=loginMaintenanceRequested(process.argv);
@@ -79,8 +80,10 @@ async function openProfile(profile,connections,{background=false,persist=true}={
   if(profileClaims.has(key))throw new Error('该比特窗口正在读取登录');
   const primary=profileKey((await rootStore.read()).vendor.profileId);
   if(primary===key){if(!background){selectTab('primary');if(persist)await saveTabLayout();showWindow();}return;}
-  const store=new StateStore(path.join(dataRoot,'browser-profiles',key),safeStorage,
+  const folder=path.join(dataRoot,'browser-profiles',key),newProfile=persist&&!fs.existsSync(folder);
+  const store=new StateStore(folder,safeStorage,
     {bit:connections.bit,cloud:connections.cloud});
+  if(newProfile)await store.update(state=>{state.vendor.profileId=key;state.vendor.profileName=profile.name;});
   createWorkspaceView(store,profile,{background});
   if(!background&&persist)await saveTabLayout();
 }
@@ -96,6 +99,7 @@ function registerIpc(workspace){
     try{
       const item=tabs.forSender(event.sender.id),handle=workspaces.get(event.sender.id)?.handlers.get(name);
       if(!item||!handle)throw new Error('工作区已关闭');
+      if(watchdogActivity?.updating)throw new Error('正在更新，请稍后');
       const result=await handle(input||{},event);
       if(name==='vendor-connect'){
         const state=await item.store.read();tabs.bind(item.id,state.vendor.profileId,state.vendor.profileName);await saveTabLayout();
@@ -137,7 +141,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
     openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
     directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,buildPayload,
-    watchdogActivity,watchdogWindows,sessionProbeQueue,legacyRenderRetryPermit:legacyRetryPermit,
+    watchdogActivity,watchdogWindows,sessionProbeQueue,legacyRenderRetryPermit:legacyRetryPermit,reviewMode,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
     carrierPreparationEnabled:true,autoEnrollment,
@@ -190,21 +194,22 @@ function createWindow(){
   createWorkspaceView(rootStore);
 }
 
-app.on('second-instance',()=>{
+app.on('second-instance',(_event,argv)=>{
   // A second launch must never turn a diagnostic or single-window
   // maintenance process into the normal task-running application.
-  if(diagnosticOnly||loginMaintenance||process.env.JST_PUBLISHER_TEST==='1')return;
+  if(update?.check||argv.some(arg=>arg.startsWith('--watchdog-'))||diagnosticOnly||loginMaintenance||process.env.JST_PUBLISHER_TEST==='1')return;
   if(rootWindow)showWindow();else if(rootStore)createWindow();
 });
 app.whenReady().then(async()=>{
   if(!singleInstance)return;
   Menu.setApplicationMenu(null);
-  if(updateArg){
-    if(diagnosticOnly||loginMaintenance||!await waitForUpdateCommit({directory:app.getPath('userData'),
+  if(update){
+    if(diagnosticOnly||loginMaintenance||legacyRetryPermit.profileId||!await waitForUpdateCommit({directory:app.getPath('userData'),
       appRoot:app.getAppPath(),appVersion:app.getVersion(),executablePath:process.execPath,
-      id:updateArg.slice('--watchdog-update='.length)})){
+      ...update})){
       app.exit(1);return;
     }
+    if(update.check){app.exit(0);return;}
   }
   if(diagnosticOnly){
     // This branch deliberately does not instantiate the normal application.
@@ -224,6 +229,8 @@ app.whenReady().then(async()=>{
   }
   if(loginMaintenance&&!legacyRetryPermit.profileId)throw new Error('登录维护参数无效');
   dataRoot=app.getPath('userData');
+  reviewMode=installedReviewMode(dataRoot,app.getVersion());
+  if(reviewMode&&loginMaintenance)throw new Error('更新交接后请先核对窗口');
   if(loginMaintenance&&!fs.existsSync(path.join(dataRoot,'publisher-state.json')))
     throw new Error('登录维护配置不存在');
   rootStore=new StateStore(dataRoot,safeStorage);
@@ -238,7 +245,7 @@ app.whenReady().then(async()=>{
     const appPackage=JSON.parse(fs.readFileSync(path.join(appRoot,'package.json'),'utf8'));
     if(appPackage.name!=='jushuitan-douyin-publisher'||appPackage.version!==app.getVersion()||appPackage.main!=='dist/main.cjs')
       throw new Error('发行版本无效');
-    watchdogActivity=new WatchdogActivity({...processIdentity,appVersion:app.getVersion(),
+    watchdogActivity=new WatchdogActivity({...processIdentity,appVersion:app.getVersion(),initialUncertain:reviewMode,
       executableSha256:executableHash(process.execPath),appTreeSha256:appTreeHash(appRoot),
       pendingWork:()=>hasUnresolvedWork(dataRoot,undefined,{legacyOwner})});
     const activityTimer=setInterval(()=>{try{watchdogActivity.refresh();}catch{}},30000);
@@ -280,7 +287,7 @@ app.whenReady().then(async()=>{
     try{await openProfile(profile,old,{background:true,persist:false});}
     catch(error){console.error(safeMessage(error));}
   }
-  for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
+  if(!reviewMode)for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
     try{await openProfile(profile,old,{background,persist:false});}catch(error){console.error(safeMessage(error));}
   }
   if(Array.isArray(old.tabLayout?.tabs)){

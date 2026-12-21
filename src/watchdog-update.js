@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import {matchesCheckpoint} from './watchdog-activity.js';
+import {reviewEvidence} from './watchdog-recovery-scan.js';
 import writeFileAtomic from 'write-file-atomic';
 
 const nonce = /^[a-f0-9]{32}$/;
@@ -12,7 +16,50 @@ function read(file) {
 }
 
 function save(directory, name, value) {
-  writeFileAtomic.sync(path.join(directory, name), JSON.stringify(value), {mode:0o600, fsync:true});
+  const file=path.join(directory,name);
+  writeFileAtomic.sync(file, JSON.stringify(value), {mode:0o600, fsync:true});
+  if(!isDeepStrictEqual(read(file),value))throw new Error('更新交接记录未保存');
+}
+
+function snapshot(directory,executablePath,identity) {
+  try{
+    const file=path.join(directory,'watchdog-activity.json'),stat=fs.lstatSync(file);
+    if(!stat.isFile() || stat.size>1024*1024)return null;
+    const bytes=fs.readFileSync(file),previous=JSON.parse(bytes);
+    if(!matchesCheckpoint(previous,true) || (executablePath && previous.executablePath!==executablePath) ||
+      (identity && Object.keys(identity).some(key=>identity[key]!==previous[key])))return null;
+    const evidence=reviewEvidence(directory);
+    return evidence ? {activitySha256:createHash('sha256').update(bytes).digest('hex'),evidence} : null;
+  }catch{return null;}
+}
+
+export function updateMode(args){
+  const flags=args.filter(arg=>/^--watchdog-(?:check-update|review|update)(?:=|$)/.test(arg));
+  if(!flags.length)return null;
+  const check=flags.find(arg=>arg.startsWith('--watchdog-check-update='));
+  const update=flags.find(arg=>arg.startsWith('--watchdog-update='));
+  const review=flags.includes('--watchdog-review'),id=(check||update||'').split('=').slice(1).join('=');
+  if(!nonce.test(id)||flags.length!==(review?2:1)||(check&&review))throw new Error('更新参数无效');
+  return {id,check:!!check,review:review||!!check};
+}
+
+const reviewModeFile='watchdog-review-mode.json';
+export function reviewModeRequired(directory){
+  // The staging check precedes the directory swap. Its mere presence fences
+  // normal launches even if a power loss prevented commit or mode persistence.
+  for(const name of [reviewModeFile,'watchdog-update-check.json']){
+    try{fs.lstatSync(path.join(directory,name));return true;}
+    catch(error){if(error.code!=='ENOENT')throw error;}
+  }
+  return false;
+}
+
+export function installedReviewMode(directory,appVersion){
+  if(!reviewModeRequired(directory))return false;
+  const mode=read(path.join(directory,reviewModeFile));
+  if(mode?.version!==1||mode.appVersion!==appVersion||!nonce.test(mode.nonce)||
+    !/^[a-f0-9]{64}$/.test(mode.activitySha256))throw new Error('看门狗更新交接未完成');
+  return true;
 }
 
 export function requestUpdateExit({directory, activity, workspaces, close, now=Date.now}) {
@@ -25,7 +72,11 @@ export function requestUpdateExit({directory, activity, workspaces, close, now=D
       request.expires <= now() || request.expires > now()+60000 ||
       workspaces().some(w => w.busy || w.hasUnstagedFeedback)) return false;
   try {
-    if (!activity.prepareUpdate()) return false;
+    if(Object.hasOwn(request,'review') && request.review!==true)return false;
+    const verify=()=>snapshot(directory,identity.executablePath,identity);
+    const before=request.review&&verify();
+    if(request.review&&!before)return false;
+    if (!activity.prepareUpdate(request.review ? ()=>isDeepStrictEqual(before,verify()) : null)) return false;
     save(directory, 'watchdog-update-exit.json', request);
     close();
     return true;
@@ -38,20 +89,35 @@ export function requestUpdateExit({directory, activity, workspaces, close, now=D
 // Before opening any workspace, prove the new process can load the installed
 // runtime. Never run ordinary startup on timeout or a stale confirmation.
 export async function waitForUpdateCommit({directory, appRoot, executablePath, appVersion,
-  id, now=Date.now, sleep=ms=>new Promise(resolve=>setTimeout(resolve, ms))}) {
+  id, review=false,check=false,now=Date.now, sleep=ms=>new Promise(resolve=>setTimeout(resolve, ms))}) {
   if (typeof id !== 'string' || !nonce.test(id)) return false;
   const pkg = read(path.join(appRoot,'package.json'));
   if (pkg?.name !== 'jushuitan-douyin-publisher' || pkg.version !== appVersion ||
       pkg.siyuWatchdogUpdate !== 1 || pkg.main !== 'dist/main.cjs' ||
       fs.realpathSync.native(appRoot).toLowerCase() !==
       fs.realpathSync.native(path.join(path.dirname(executablePath),'resources','app')).toLowerCase()) return false;
+  if(check && !review || review && pkg.siyuWatchdogReviewUpdate!==1)return false;
   const ready = {version:1,nonce:id,processId:process.pid,executablePath,appVersion};
+  const before=review?snapshot(directory,check?null:executablePath):null;
+  if(review){
+    if(!before)return false;
+    Object.assign(ready,{review:true,activitySha256:before.activitySha256});
+    if(check){
+      save(directory,'watchdog-update-check.json',ready);
+      return true;
+    }
+  }else if(reviewModeRequired(directory))return false;
   save(directory,'watchdog-update-ready.json',ready);
   const end = now()+45000;
   while (now() < end) {
     const commit = read(path.join(directory,'watchdog-update-commit.json'));
-    if (commit?.version === 1 && commit.nonce === id && commit.processId === ready.processId &&
-        commit.appVersion === appVersion && commit.executablePath === executablePath) return true;
+    if (isDeepStrictEqual(commit,ready)){
+      if(review){
+        if(!isDeepStrictEqual(before,snapshot(directory,executablePath)))return false;
+        save(directory,reviewModeFile,{version:1,nonce:id,appVersion,activitySha256:before.activitySha256});
+      }
+      return true;
+    }
     await sleep(200);
   }
   return false;

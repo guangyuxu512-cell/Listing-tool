@@ -18,6 +18,23 @@ function fixture(t,setup){
   return window;
 }
 
+test('换包恢复页不自动读平台，当前窗口明确启用后才加载，不改原远程偏好',async t=>{
+  const profileId='c'.repeat(32),calls=[];
+  const cfg={boundProfileId:profileId,profileId,profileName:'41 号',accountVersion:'r1',hasVendor:true,hasCloudToken:true,
+    awaitingActivation:true,remote:{enabled:true,paired:true}};
+  const w=fixture(t,api=>{
+    api.config=async()=>({ok:true,data:cfg});
+    for(const method of ['vendorConnect','shops','groups','remoteEnable'])api[method]=async()=>{calls.push(method);return {ok:true,data:[]};};
+    api.enableNew=async input=>{calls.push([input.profileId,input.accountVersion]);cfg.awaitingActivation=false;return {ok:true,data:cfg};};
+  });
+  const button=w.document.getElementById('remote-toggle');
+  await until(()=>button.textContent==='只启用新任务');
+  await w.mockRefreshShops();assert.deepEqual(calls,[]);
+  button.click();await until(()=>calls.includes('shops'));
+  assert.deepEqual(calls,[[profileId,'r1'],'groups','shops']);
+  assert.equal(button.textContent,'停用');
+});
+
 function newTab(t,connect){
   const id='c'.repeat(32),reads=[],saved=[],config={boundProfileId:id,profileId:'',profileName:'69 号',hasVendor:false};
   const w=fixture(t,api=>{

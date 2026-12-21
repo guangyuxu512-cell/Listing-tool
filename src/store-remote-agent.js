@@ -16,6 +16,7 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.ensureInstallation=options.ensureInstallation||null;this.nextInstallation=0;this.installationInFlight=null;
     this.installationStatus='';this.onInstallationStatus=options.onInstallationStatus||(()=>{});
     this.activity=options.activity||null;
+    this.newTasksOnly=options.newTasksOnly===true;
     if(this.enroll)this.status='等待自动接入';
     this.quiescing=false;
   }
@@ -190,6 +191,9 @@ export class StoreRemoteAgent extends RemoteAgent {
           !task.payload||typeof task.payload!=='object')throw new Error('远程任务格式无效');
         const encrypted=this.store.encrypt(task.lease);let saved=false;
         await this.store.update(next=>{
+          if(this.newTasksOnly&&(next.remoteTaskViews?.[task.taskId]||next.localStoreTasks?.[task.taskId]||
+            next.remote?.accountKey!==state.remote.accountKey||next.remote?.workerId!==state.remote.workerId))
+            throw new Error('任务已有记录或绑定已变化，未重复执行');
           if(next.remote?.enabled&&next.remote.profileId===state.remote.profileId){
             next.remote.activeTasks ||= {};
             if(!next.remote.activeTasks[task.taskId]){

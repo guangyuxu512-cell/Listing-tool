@@ -59,7 +59,8 @@ function profileName(window) {
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
-  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null}) {
+  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
+  let awaitingActivation=reviewMode;
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -75,8 +76,17 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   const shopDirectory=new ShopDirectory();
   const handlers = new Map();
-  const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start']);
+  const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start','enable-new']);
+  const settings=new Set(['config','bit','windows','open-profile','vendor-connect','auto-login','vendor-concurrency',
+    'feishu','cloud-connect','groups','products','remote-status','enable-new','stop']);
   const register = (name, fn) => {
+    if(reviewMode&&!settings.has(name)){
+      const action=fn;
+      fn=(...args)=>{
+        if(awaitingActivation)throw new Error('请先在当前窗口的远程调用设置中启用新任务');
+        return action(...args);
+      };
+    }
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
       if((name==='vendor-connect'||name==='auto-login')&&loginRecovery.windowRelease.closing)
@@ -104,7 +114,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const login=shared.autoLogin?.[state.vendor.profileId]||{};
     let autoLoginMatches=false;
     try{autoLoginMatches=!!login.accountKey&&login.accountKey===identity(JSON.parse(store.decrypt(state.vendor.secret)).token).key;}catch{}
-    return {bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
+    return {awaitingActivation,bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
       hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
       profileId:state.vendor.profileId,
       profileName:state.vendor.profileName || boundProfile?.name || '', boundProfileId:boundProfile?.id || '',
@@ -243,7 +253,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onChange:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
     }});
-  const startCarrierPreparation=()=>{if(carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
+  const startCarrierPreparation=()=>{if(!awaitingActivation&&carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -664,19 +674,20 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       prepared=null;
       connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();
+    } finally { session?.close();unclaim?.();connecting=false;if(connected&&!awaitingActivation){retryResumeNow();startCarrierPreparation();
       if(autoEnrollment&&remoteAgent){remoteAgent.nextEnrollment=0;void remoteAgent.tick();}} }
   });
   register('auto-login',async input=>{
     if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     await loginRecovery.configure(input||{});
-    void loginRecovery.checkExpired();
+    if(!awaitingActivation)void loginRecovery.checkExpired();
     return config();
   });
   register('shops', async (input,event) => {const auth=await vendorAuth({requireUsable:true});
     try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
     return withVendorFetcher(auth,fetcher=>shopDirectory.get(auth,fetcher,{force:input?.force===true}));});
   register('previous', async () => {
+    if(reviewMode)return null;
     if(runner || preflightRunning || starting || autoResumePending)return null;
     const auth=await vendorAuth({requireUsable:true});
     const {vendor}=await store.read();
@@ -718,7 +729,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       });
       prepared=null;
       return {groups,config:await config()};
-    } finally { connecting=false;retryResumeNow(); }
+    } finally { connecting=false;if(!awaitingActivation)retryResumeNow(); }
   });
   register('groups', async () => (await cloudClient()).groups());
   register('products', async input => (await cloudClient()).products(input));
@@ -831,7 +842,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
         onVerification:(state,observedAuth)=>{observeVerification(state,observedAuth||auth,vendor.profileId);if(!event.sender.isDestroyed())event.sender.send('publisher:verification',{state});}});
       const fetcher=transport.fetcher,shops=await listShops(auth,fetcher);
-      const previous=await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
+      const previous=reviewMode?null:await recoverPrevious({directory,api:new VendorApi(auth,fetcher),accountKey:auth.accountKey});
       const sharedCarrierLock=await remoteCarrierLock(auth,vendor.profileId);
       await releaseResolvedCarrierLeases({directory,job:previous,accountKey:auth.accountKey,lock:sharedCarrierLock});
       const accountJobs=readAccountJobs(directory,auth.accountKey).map(item=>item.job);
@@ -904,7 +915,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         shopIds:prepared.plan.map(target=>target.shop.id)});
       const accountDirectory=directoryFor(auth.accountKey);
       if(journalRevision(accountDirectory)!==prepared.journalRevision){prepared=null;throw new Error('上架记录已更新，请重新检查');}
-      const localTaskId=String(prepared.localTaskId||'');
+      const localTaskId=String(prepared.localTaskId||(reviewMode?prepared.remoteTaskId:'')||'');
+      if(reviewMode&&!localTaskId)throw new Error('请通过店铺任务新建上架');
       if(localTaskId&&!/^[a-f0-9]{32}$/.test(localTaskId))throw new Error('店铺任务无效');
       const directory=localTaskId?path.join(accountDirectory,'remote-jobs',localTaskId):accountDirectory;
       if(localTaskId&&fs.existsSync(path.join(directory,'publisher-job.json')))
@@ -984,7 +996,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
-    options:{...remoteAgentOptions,activity:watchdogActivity,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
+    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:reviewMode,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
       }}:{})}});
@@ -999,18 +1011,34 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     await remoteAgent.setEnabled(input.enabled);return config();
   });
   register('remote-status',config);
+  register('enable-new',async input=>{
+    requireConnectionIdle();
+    const state=await store.read();
+    if(!awaitingActivation||!remoteSender||remoteClosed||!state.vendor.secret||!state.vendor.profileId||
+      input.profileId!==state.vendor.profileId||input.accountVersion!==(state.vendor.revision||'')||
+      (boundProfile&&boundProfile.id!==state.vendor.profileId))throw new Error('请先确认当前窗口的登录');
+    if(state.remote?.active || Object.keys(state.remote?.activeTasks||{}).length)
+      throw new Error('有远程任务待核对');
+    awaitingActivation=false;
+    startServices();
+    return config();
+  });
+  function startServices(){
+    sessionObserver?.start();
+    loginRecovery.start();
+    receiptDelivery.start();
+    storeProgress.start();
+    if(reviewMode)remoteAgent.start();
+    else void resumeSavedJob(remoteSender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(remoteSender).catch(()=>{});});
+    if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
+  }
 
   return {handlers, get hasUnstagedFeedback(){return feedbackDelivery.unstaged.size>0;},
     get busy(){return !!(runner || preflightRunning || starting || localTasks.busy ||
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
-      sessionObserver?.start();
-      loginRecovery.start();
-      receiptDelivery.start();
-      storeProgress.start();
-      void resumeSavedJob(sender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(sender).catch(()=>{});});
-      if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
+      if(!awaitingActivation)startServices();
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       receiptDelivery.close();const drained=Promise.all([storeProgress.close(),feedbackDelivery.tail]);remoteAgent.stopAllByUi();remoteAgent.close();

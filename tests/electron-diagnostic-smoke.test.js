@@ -31,7 +31,7 @@ test('真实 Electron 诊断模式只写独立身份，不启动任务或修改�
     linkTree(source,root);
     fs.mkdirSync(appRoot,{recursive:true});
     fs.copyFileSync(path.join(project,'package.json'),path.join(appRoot,'package.json'));
-    fs.cpSync(path.join(project,'dist'),path.join(appRoot,'dist'),{recursive:true});
+    fs.cpSync(process.env.LISTING_DIST_ROOT||path.join(project,'dist'),path.join(appRoot,'dist'),{recursive:true});
     fs.mkdirSync(userData);let requests=0;
     const server=http.createServer((_req,res)=>{requests++;res.writeHead(500);res.end();});
     server.listen(0,'127.0.0.1');await once(server,'listening');

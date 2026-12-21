@@ -46,14 +46,14 @@ export function appTreeHash(root) {
   return hash.digest('hex');
 }
 
-function previousIsSafe(value) {
+export function matchesCheckpoint(value, uncertain=false) {
   return value?.version === 1 && Number.isSafeInteger(value.processId) && value.processId > 0 &&
     Number.isFinite(value.processStartedAt) && value.processStartedAt > 0 &&
     typeof value.executablePath === 'string' && path.isAbsolute(value.executablePath) &&
     typeof value.appVersion === 'string' && versionPattern.test(value.appVersion) &&
     typeof value.executableSha256 === 'string' && sha256.test(value.executableSha256) &&
     typeof value.appTreeSha256 === 'string' && sha256.test(value.appTreeSha256) &&
-    value.activeCount === 0 && value.uncertain === false;
+    value.activeCount === 0 && value.uncertain === uncertain;
 }
 
 // Durable process-wide busy evidence. It never restarts, stops or replays a
@@ -69,7 +69,7 @@ export class WatchdogActivity {
     this.identity = {version:1, processId, processStartedAt, executablePath, appVersion, executableSha256, appTreeSha256};
     this.write = write; this.pendingWork = pendingWork; this.active = 0; this.uncertain = !!initialUncertain;
     this.cachedPending=true; this.needsScan=true;
-    try { this.uncertain ||= !previousIsSafe(JSON.parse(read(this.file))); }
+    try { this.uncertain ||= !matchesCheckpoint(JSON.parse(read(this.file))); }
     catch (error) { if (error?.code !== 'ENOENT') this.uncertain = true; }
     this.persist();
   }
@@ -96,11 +96,11 @@ export class WatchdogActivity {
 
   // Synchronous with begin(). No claim, login or new work can slip between
   // the last evidence scan and the normal workspace shutdown.
-  prepareUpdate() {
-    if (this.active || this.uncertain || this.updating) return false;
+  prepareUpdate(reviewCheck) {
+    if (this.active || this.updating || (this.uncertain && !reviewCheck)) return false;
     this.needsScan = true;
     this.persist();
-    if (this.lastUncertain) return false;
+    if (reviewCheck ? (!this.lastUncertain || !reviewCheck()) : this.lastUncertain) return false;
     this.updating = true;
     return true;
   }
