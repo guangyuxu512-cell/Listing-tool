@@ -10,7 +10,8 @@ const nonce = /^[a-f0-9]{32}$/;
 function read(file) {
   try {
     const stat = fs.lstatSync(file);
-    if (stat.isFile() && stat.size <= 4096) return JSON.parse(fs.readFileSync(file, 'utf8'));
+    const limit=path.basename(file)===reviewModeFile?1024*1024:4096;
+    if (stat.isFile() && stat.size <= limit) return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { /* no active handover */ }
   return null;
 }
@@ -59,7 +60,22 @@ export function installedReviewMode(directory,appVersion){
   const mode=read(path.join(directory,reviewModeFile));
   if(mode?.version!==1||mode.appVersion!==appVersion||!nonce.test(mode.nonce)||
     !/^[a-f0-9]{64}$/.test(mode.activitySha256))throw new Error('看门狗更新交接未完成');
-  return true;
+  const {closed,...marker}=mode;
+  const canResume=closed && Array.isArray(closed.bindings) && closed.bindings.every(id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id)) && closed.snapshot &&
+    isDeepStrictEqual(closed.snapshot,snapshot(directory,process.execPath));
+  // Consume a clean exit once. A crash on this run cannot reuse that exit.
+  if(closed)save(directory,reviewModeFile,marker);
+  return {nonce:marker.nonce,confirmed:new Set(canResume?closed.bindings:[])};
+}
+
+// Never modify the original window preferences, tasks, or the uncertain bit.
+// A clean close remembers only the bindings that were explicitly enabled.
+export function rememberReviewExit(directory,activity,mode,bindings){
+  if(!mode||activity?.updating||activity?.active!==0||!activity.identity||!bindings.length)return;
+  const marker=read(path.join(directory,reviewModeFile));
+  if(marker?.nonce!==mode.nonce||marker.appVersion!==activity.identity.appVersion)return;
+  const current=snapshot(directory,process.execPath,activity.identity);
+  if(current)save(directory,reviewModeFile,{...marker,closed:{snapshot:current,bindings}});
 }
 
 export function requestUpdateExit({directory, activity, workspaces, close, now=Date.now}) {

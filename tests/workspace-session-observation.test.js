@@ -52,11 +52,11 @@ function memory(initial){let value=structuredClone(initial),tail=Promise.resolve
 
 test('两窗口交接互不启用，设置可读写，旧任务、补报和自动领取不随换包启动',async t=>{
   const sender={isDestroyed:()=>false,send(){}},calls=[];
-  const make=id=>{
+  const make=(id,confirmed=new Set(),revision='r1')=>{
     const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
-      vendor:{profileId:id,profileName:'fixture',revision:'r1',secret},selected:{shopIds:[]},
+      vendor:{profileId:id,profileName:'fixture',revision,secret},selected:{shopIds:[]},
       remote:{profileId:id,accountKey,enabled:true,activeTasks:{},workerToken:Buffer.from('test').toString('base64')}});
-    const ws=createWorkspace({store,notificationStore:store,reviewMode:true,
+    const ws=createWorkspace({store,notificationStore:store,reviewMode:{nonce:'f'.repeat(32),confirmed},
       directoryFor:()=>{throw new Error('unexpected history lookup');},boundProfile:{id,name:'模拟窗口'},
       remoteAgentOptions:{clientFactory:()=>({heartbeat:async()=>{calls.push(id);throw new Error('offline');}})}});
     t.after(()=>ws.closeRemote());
@@ -80,6 +80,15 @@ test('两窗口交接互不启用，设置可读写，旧任务、补报和自�
   assert.equal((await b.store.read()).remote.enabled,true);
   assert.equal((await a.call('config')).awaitingActivation,false);
   assert.deepEqual(calls,['login:'+profile,profile]);
+  const saved=new Set([a.ws.confirmedBinding]);
+  assert.match(a.ws.confirmedBinding,/^[a-f0-9]{64}$/);
+  assert.equal(b.ws.confirmedBinding,'');
+  const swapped=make(other,saved),changed=make(profile,saved,'r2'),reopened=make(profile,saved);
+  await tick();
+  assert.equal((await swapped.call('config')).awaitingActivation,true);
+  assert.equal((await changed.call('config')).awaitingActivation,true);
+  assert.equal((await reopened.call('config')).awaitingActivation,false);
+  assert.deepEqual(calls,['login:'+profile,profile,'login:'+profile,profile]);
 });
 
 test('新标签缺少首次登录时不误报换窗，拒绝错窗和过期账号的保存',async t=>{

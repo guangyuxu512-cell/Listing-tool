@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import {tmpdir} from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import {uniquePort} from './login-window.js';
 import {VendorSession} from './vendor.js';
@@ -60,7 +60,21 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
   watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
-  let awaitingActivation=reviewMode;
+  function reviewBinding(){
+    if(!reviewMode?.nonce)return '';
+    try{
+      const state=store.readCurrent(),{vendor,remote}=state;
+      if(!vendor.profileId||!vendor.secret||(boundProfile&&vendor.profileId!==boundProfile.id)||
+        remote?.active||Object.keys(remote?.activeTasks||{}).length)return '';
+      const account=identity(JSON.parse(store.decrypt(vendor.secret)).token).key;
+      if(remote?.workerToken&&(remote.profileId!==vendor.profileId||remote.accountKey!==account))return '';
+      return createHash('sha256').update(JSON.stringify([reviewMode.nonce,vendor.profileId,account,vendor.revision,
+        remote?.workerId,remote?.base,state.cloud.base])).digest('hex');
+    }catch{return '';}
+  }
+  let confirmed=reviewBinding();
+  let awaitingActivation=!!reviewMode && (!confirmed||!reviewMode.confirmed.has(confirmed));
+  if(awaitingActivation)confirmed='';
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -996,7 +1010,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
-    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:reviewMode,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
+    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:!!reviewMode,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
       }}:{})}});
@@ -1019,6 +1033,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       (boundProfile&&boundProfile.id!==state.vendor.profileId))throw new Error('请先确认当前窗口的登录');
     if(state.remote?.active || Object.keys(state.remote?.activeTasks||{}).length)
       throw new Error('有远程任务待核对');
+    confirmed=reviewBinding();
+    if(!confirmed)throw new Error('窗口绑定待核对，请重新读取登录');
     awaitingActivation=false;
     startServices();
     return config();
@@ -1034,6 +1050,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   }
 
   return {handlers, get hasUnstagedFeedback(){return feedbackDelivery.unstaged.size>0;},
+    get confirmedBinding(){return confirmed&&confirmed===reviewBinding()?confirmed:'';},
     get busy(){return !!(runner || preflightRunning || starting || localTasks.busy ||
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{

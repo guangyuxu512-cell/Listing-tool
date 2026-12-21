@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {createReviewFixture} from '../scripts/review-fixture.mjs';
 import {WatchdogActivity} from '../src/watchdog-activity.js';
 import {hasUnresolvedWork,reviewEvidence} from '../src/watchdog-recovery-scan.js';
-import {installedReviewMode,updateMode,requestUpdateExit,waitForUpdateCommit} from '../src/watchdog-update.js';
+import {installedReviewMode,updateMode,requestUpdateExit,waitForUpdateCommit,rememberReviewExit} from '../src/watchdog-update.js';
 
 const id='e'.repeat(32),appVersion='0.3.64';
 const write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value));
@@ -100,8 +100,28 @@ test('staging only writes check, a cold start between swap and commit fails clos
   assert.deepEqual(read(f.file('ready')),{...expected,nonce:'b'.repeat(32)});
   assert.deepEqual(fs.readFileSync(f.activity.file),old);
   assert.equal(reviewEvidence(f.directory),digest);
-  assert.equal(installedReviewMode(f.directory,appVersion),true);
+  assert.deepEqual(installedReviewMode(f.directory,appVersion),{nonce:'b'.repeat(32),confirmed:new Set()});
   assert.throws(()=>installedReviewMode(f.directory,'0.3.65'));
+});
+
+test('normal exit remembers confirmed bindings once, an interrupted or changed exit never reuses them',async()=>{
+  for(const reason of ['clean','busy','updated','changed','missing','failed']){
+    const f=fixture();
+    assert.equal(await f.start(),true);
+    const mode=installedReviewMode(f.directory,appVersion);
+    const active=new WatchdogActivity({directory:f.directory,processStartedAt:2000,executablePath:process.execPath,
+      appVersion,executableSha256:'a'.repeat(64),appTreeSha256:'b'.repeat(64),initialUncertain:true});
+    if(reason==='busy')active.begin();
+    if(reason==='updated')active.updating=true;
+    const binding='7'.repeat(64);
+    if(reason!=='failed')rememberReviewExit(f.directory,active,mode,[binding]);
+    if(reason==='changed')change(f.profile,state=>state.vendor.revision='different');
+    if(reason==='missing')fs.renameSync(f.feedback,f.feedback+'.lost');
+    const next=installedReviewMode(f.directory,appVersion);
+    assert.deepEqual([...next.confirmed],reason==='clean'?[binding]:[],reason);
+    assert.equal(installedReviewMode(f.directory,appVersion).confirmed.size,0);
+    assert.equal(read(active.file).uncertain,true);
+  }
 });
 
 test('changed checkpoint, journal, pending work, mismatched commit and incompatible packages cannot activate',async()=>{

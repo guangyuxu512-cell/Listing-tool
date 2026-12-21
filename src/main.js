@@ -17,7 +17,7 @@ import {AutoEnrollment} from './auto-enrollment.js';
 import PQueue from 'p-queue';
 import {WatchdogActivity,executableHash,appTreeHash} from './watchdog-activity.js';
 import {WatchdogWindows} from './watchdog-windows.js';
-import {requestUpdateExit,waitForUpdateCommit,installedReviewMode,updateMode} from './watchdog-update.js';
+import {requestUpdateExit,waitForUpdateCommit,installedReviewMode,updateMode,rememberReviewExit} from './watchdog-update.js';
 import {writeDiagnosticMarker} from './watchdog-diagnostic.js';
 import {hasUnresolvedWork} from './watchdog-recovery-scan.js';
 import {legacyRenderRetryProfile,loginMaintenanceRequested} from './login-retry-option.js';
@@ -176,6 +176,11 @@ function createWindow(){
         return result.response===1;
       }});
       if(!closed){if(watchdogActivity?.updating)watchdogActivity.updating=false;return;}
+      if(reviewMode){
+        try{rememberReviewExit(dataRoot,watchdogActivity,reviewMode,
+          [...tabs.items.values()].map(item=>item.workspace.confirmedBinding).filter(Boolean));}
+        catch{console.error('未能保存窗口启用记录，下次打开需重新确认');}
+      }
       confirmed=true;win.close();
     }).catch(async error=>{
       if(watchdogActivity?.updating)watchdogActivity.updating=false;
