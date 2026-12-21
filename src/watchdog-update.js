@@ -55,23 +55,36 @@ export function reviewModeRequired(directory){
   return false;
 }
 
+function validMode(mode,appVersion){
+  return mode?.version===1&&mode.appVersion===appVersion&&typeof mode.nonce==='string'&&nonce.test(mode.nonce)&&
+    /^[a-f0-9]{64}$/.test(mode.activitySha256);
+}
+function cleanExit(closed,current){
+  return !!current&&Array.isArray(closed?.bindings)&&closed.bindings.every(id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id))&&
+    isDeepStrictEqual(closed.snapshot,current);
+}
+
 export function installedReviewMode(directory,appVersion){
   if(!reviewModeRequired(directory))return false;
   const mode=read(path.join(directory,reviewModeFile));
-  if(mode?.version!==1||mode.appVersion!==appVersion||!nonce.test(mode.nonce)||
-    !/^[a-f0-9]{64}$/.test(mode.activitySha256))throw new Error('看门狗更新交接未完成');
+  if(!validMode(mode,appVersion))throw new Error('看门狗更新交接未完成');
   const {closed,...marker}=mode;
-  const canResume=closed && Array.isArray(closed.bindings) && closed.bindings.every(id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id)) && closed.snapshot &&
-    isDeepStrictEqual(closed.snapshot,snapshot(directory,process.execPath));
+  const canResume=closed&&cleanExit(closed,snapshot(directory,process.execPath));
   // Consume a clean exit once. A crash on this run cannot reuse that exit.
   if(closed)save(directory,reviewModeFile,marker);
-  return {nonce:marker.nonce,confirmed:new Set(canResume?closed.bindings:[])};
+  return {nonce:marker.nonce,confirmed:new Set(canResume?closed.bindings:[]),
+    ...(canResume&&closed.bindingNonce?{bindingNonce:closed.bindingNonce}:{})};
 }
 
 // Never modify the original window preferences, tasks, or the uncertain bit.
 // A clean close remembers only the bindings that were explicitly enabled.
 export function rememberReviewExit(directory,activity,mode,bindings){
-  if(!mode||activity?.updating||activity?.active!==0||!activity.identity||!bindings.length)return;
+  if(!mode||activity?.active!==0||!activity.identity||!bindings.length)return;
+  if(activity.updating){
+    const exit=read(path.join(directory,'watchdog-update-exit.json'));
+    if(exit?.review!==true||exit.processId!==activity.identity.processId||exit.processStartedAt!==activity.identity.processStartedAt||
+      !isDeepStrictEqual(exit,read(path.join(directory,'watchdog-update-request.json'))))return;
+  }
   const marker=read(path.join(directory,reviewModeFile));
   if(marker?.nonce!==mode.nonce||marker.appVersion!==activity.identity.appVersion)return;
   const current=snapshot(directory,process.execPath,activity.identity);
@@ -130,7 +143,13 @@ export async function waitForUpdateCommit({directory, appRoot, executablePath, a
     if (isDeepStrictEqual(commit,ready)){
       if(review){
         if(!isDeepStrictEqual(before,snapshot(directory,executablePath)))return false;
-        save(directory,reviewModeFile,{version:1,nonce:id,appVersion,activitySha256:before.activitySha256});
+        const previous=read(path.join(directory,reviewModeFile));
+        const priorVersion=read(path.join(directory,'watchdog-activity.json'))?.appVersion;
+        const marker={version:1,nonce:id,appVersion,activitySha256:before.activitySha256};
+        // Revalidate each old binding under its original nonce once. Subsequent exits use the new nonce.
+        if(priorVersion&&validMode(previous,priorVersion)&&cleanExit(previous.closed,before))
+          marker.closed={snapshot:before,bindings:previous.closed.bindings,bindingNonce:previous.nonce};
+        save(directory,reviewModeFile,marker);
       }
       return true;
     }

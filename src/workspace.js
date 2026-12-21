@@ -40,7 +40,7 @@ import {remoteListingHistory} from './remote-listing-history.js';
 import {ShopDirectory} from './shop-directory.js';
 import {identity} from './live-fetch.js';
 import {LocalStoreTasks} from './local-store-tasks.js';
-import {assertWindow,windowBinding,vendorAccountKey} from './window-binding.js';
+import {assertWindow,windowBinding,sameWindow,vendorAccountKey} from './window-binding.js';
 import {RemoteTaskView} from './remote-task-view.js';
 import {selectionCloud} from './selection-cache.js';
 import {restoreResumePlan} from './resume-plan.js';
@@ -61,21 +61,30 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
   remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
   watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
-  function reviewBinding(){
-    if(!reviewMode?.nonce)return '';
+  function reviewBinding(nonce=reviewMode?.nonce){
+    if(!nonce)return '';
     try{
       const state=store.readCurrent(),{vendor,remote}=state;
-      if(!vendor.profileId||!vendor.secret||(boundProfile&&vendor.profileId!==boundProfile.id)||
-        remote?.active||Object.keys(remote?.activeTasks||{}).length)return '';
+      if(!vendor.profileId||!vendor.secret||(boundProfile&&vendor.profileId!==boundProfile.id))return '';
       const account=identity(JSON.parse(store.decrypt(vendor.secret)).token).key;
       if(remote?.workerToken&&(remote.profileId!==vendor.profileId||remote.accountKey!==account))return '';
-      return createHash('sha256').update(JSON.stringify([reviewMode.nonce,vendor.profileId,account,vendor.revision,
+      return createHash('sha256').update(JSON.stringify([nonce,vendor.profileId,account,vendor.revision,
         remote?.workerId,remote?.base,state.cloud.base])).digest('hex');
     }catch{return '';}
   }
-  let confirmed=reviewBinding();
-  let awaitingActivation=!!reviewMode && (!confirmed||!reviewMode.confirmed.has(confirmed));
-  if(awaitingActivation)confirmed='';
+  let confirmed=reviewMode&&reviewMode.confirmed.has(reviewBinding(reviewMode.bindingNonce))?reviewBinding():'';
+  const awaitingRemote=()=>!!reviewMode&&(!confirmed||confirmed!==reviewBinding());
+  async function enrollWindow(target){
+    if(!reviewMode)return autoEnrollment.enroll(target);
+    if(awaitingRemote())return false;
+    const before=target.readCurrent(),binding=confirmed;
+    const saved=await autoEnrollment.enroll(target);
+    // First registration assigns a worker ID. Carry the choice only for that same account and window.
+    const current=target.readCurrent();
+    if(saved&&confirmed===binding&&sameWindow(current,windowBinding(before))&&
+      vendorAccountKey(target,before)===vendorAccountKey(target,current))confirmed=reviewBinding();
+    return saved;
+  }
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
@@ -92,16 +101,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const shopDirectory=new ShopDirectory();
   const handlers = new Map();
   const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start','enable-new']);
-  const settings=new Set(['config','bit','windows','open-profile','vendor-connect','auto-login','vendor-concurrency',
-    'feishu','cloud-connect','groups','products','remote-status','enable-new','stop']);
   const register = (name, fn) => {
-    if(reviewMode&&!settings.has(name)){
-      const action=fn;
-      fn=(...args)=>{
-        if(awaitingActivation)throw new Error('请先在当前窗口的远程调用设置中启用新任务');
-        return action(...args);
-      };
-    }
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
       if((name==='vendor-connect'||name==='auto-login')&&loginRecovery.windowRelease.closing)
@@ -130,7 +130,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const login=shared.autoLogin?.[state.vendor.profileId]||{};
     let autoLoginMatches=false;
     try{autoLoginMatches=!!login.accountKey&&login.accountKey===identity(JSON.parse(store.decrypt(state.vendor.secret)).token).key;}catch{}
-    return {awaitingActivation,bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
+    return {awaitingRemote:awaitingRemote(),bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
       hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
       profileId:state.vendor.profileId,
       profileName:state.vendor.profileName || boundProfile?.name || '', boundProfileId:boundProfile?.id || '',
@@ -269,7 +269,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     onChange:status=>{
       if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:carrier-preparation',status);
     }});
-  const startCarrierPreparation=()=>{if(!awaitingActivation&&carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
+  const startCarrierPreparation=()=>{if(!awaitingRemote()&&carrierPreparationEnabled&&!loginRecovery.switchingWindow&&!runner&&!preflightRunning&&!starting&&!connecting&&!feedbackDelivery.unstaged.size)carrierPreparation.start();};
   async function withVendorFetcher(auth,work){
     const transport=await vendorFetcher(auth);
     try{return await work(transport.fetcher);}finally{transport.close();}
@@ -692,18 +692,18 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       prepared=null;
       connected=true;
       return {shops,profileName:name,config:await config()};
-    } finally { session?.close();unclaim?.();connecting=false;if(connected&&!awaitingActivation){retryResumeNow();startCarrierPreparation();
-      if(autoEnrollment&&remoteAgent){remoteAgent.nextEnrollment=0;void remoteAgent.tick();}} }
+    } finally { session?.close();unclaim?.();connecting=false;if(connected){retryResumeNow();startCarrierPreparation();
+      if(!awaitingRemote()&&autoEnrollment&&remoteAgent){remoteAgent.nextEnrollment=0;void remoteAgent.tick();}} }
   });
   register('auto-login',async input=>{
     if(connecting)throw new Error('正在读取聚水潭登录，请稍后');
     connecting=true;
     try{await loginRecovery.configure(input||{});}finally{connecting=false;}
-    if(!awaitingActivation)void loginRecovery.checkExpired();
+    void loginRecovery.checkExpired();
     return config();
   });
   register('shops', async (input,event) => {const auth=await vendorAuth({requireUsable:true});
-    try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
+    if(!reviewMode)try{queueFeedback(await cloudClient(),auth.accountKey,[],event.sender);}catch{}
     return withVendorFetcher(auth,fetcher=>shopDirectory.get(auth,fetcher,{force:input?.force===true}));});
   register('previous', async () => {
     if(reviewMode)return null;
@@ -751,7 +751,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       });
       prepared=null;
       return {groups,config:await config()};
-    } finally { connecting=false;if(!awaitingActivation)retryResumeNow(); }
+    } finally { connecting=false;retryResumeNow(); }
   });
   register('groups', async () => (await cloudClient()).groups());
   register('products', async input => (await cloudClient()).products(input));
@@ -987,7 +987,9 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const count=String(target.count??'');
       if(count&&(!/^\d+$/.test(count)||!Number.isSafeInteger(Number(count))||Number(count)<1))throw new Error('发布数量无效');
     }
-    return localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
+    const accepted=await localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
+    if(accepted.tasks.length)startReporting();
+    return accepted;
   });
   register('store-stop',async(input,event)=>{
     const taskId=String(input.taskId||''),state=await store.read();
@@ -1018,23 +1020,25 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
-    canClaim:()=>!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
+    canClaim:()=>!awaitingRemote()&&!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
     isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
-    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:!!reviewMode,...(autoEnrollment?{enroll:target=>autoEnrollment.enroll(target),
+    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:!!reviewMode,...(autoEnrollment?{enroll:enrollWindow,
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
       }}:{})}});
   register('remote-pair',async input=>{
+    if(awaitingRemote())throw new Error('远程调用尚未启用');
     requireConnectionIdle();
     await vendorAuth({refresh:true});
     await vendorAuth({requireUsable:true});
     await remoteAgent.pair(input.base||DEFAULT_REMOTE_BASE,input.pairCode);return config();
   });
   register('remote-enable',async input=>{
+    if(awaitingRemote())throw new Error('远程调用尚未启用');
     requireConnectionIdle();if(typeof input.enabled!=='boolean')throw new Error('远程设置无效');
     await remoteAgent.setEnabled(input.enabled,input.windowBinding);return config();
   });
@@ -1042,22 +1046,25 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   register('enable-new',async input=>{
     requireConnectionIdle();
     const state=await store.read();
-    if(!awaitingActivation||!remoteSender||remoteClosed||!state.vendor.secret||!state.vendor.profileId||
+    if(!awaitingRemote()||!remoteSender||remoteClosed||!state.vendor.secret||!state.vendor.profileId||
       input.profileId!==state.vendor.profileId||input.accountVersion!==(state.vendor.revision||'')||
       (boundProfile&&boundProfile.id!==state.vendor.profileId))throw new Error('请先确认当前窗口的登录');
     if(state.remote?.active || Object.keys(state.remote?.activeTasks||{}).length)
       throw new Error('有远程任务待核对');
-    confirmed=reviewBinding();
-    if(!confirmed)throw new Error('窗口绑定待核对，请重新读取登录');
-    awaitingActivation=false;
-    startServices();
+    const binding=reviewBinding();
+    if(!binding)throw new Error('窗口绑定待核对，请重新读取登录');
+    if(state.remote?.workerToken&&!state.remote.enabled)await remoteAgent.setEnabled(true,windowBinding(state));
+    if(binding!==reviewBinding())throw new Error('窗口绑定已变化，请重新读取登录');
+    confirmed=binding;
+    startRemoteServices();
     return config();
   });
-  function startServices(){
-    sessionObserver?.start();
-    loginRecovery.start();
+  function startReporting(){
     receiptDelivery.start();
     storeProgress.start();
+  }
+  function startRemoteServices(){
+    startReporting();
     if(reviewMode)remoteAgent.start();
     else void resumeSavedJob(remoteSender).finally(()=>{remoteAgent.start();startCarrierPreparation();void localTasks.resume(remoteSender).catch(()=>{});});
     if(carrierPreparationEnabled&&!carrierTimer){carrierTimer=setInterval(startCarrierPreparation,30*60*1000);carrierTimer.unref?.();}
@@ -1069,7 +1076,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       remoteAgent?.executions?.size || (remoteAgent?.quiescing&&remoteAgent?.ticking));},
     stop:async()=>{remoteAgent.stopAllByUi();await localTasks.stopAll(remoteSender);return handlers.get('stop')();},startRemote:sender=>{
       remoteSender=sender;resumeCancelled=false;remoteClosed=false;
-      if(!awaitingActivation)startServices();
+      // Local use and session checks do not require permission to receive AI tasks.
+      sessionObserver?.start();
+      loginRecovery.start();
+      if(!awaitingRemote())startRemoteServices();
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       receiptDelivery.close();const drained=Promise.all([storeProgress.close(),feedbackDelivery.tail]);remoteAgent.stopAllByUi();remoteAgent.close();

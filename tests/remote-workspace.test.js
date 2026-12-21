@@ -792,7 +792,7 @@ test('本地批量入口分成单店任务，运行中加店和停止只影响�
   }
 });
 
-test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立运行', {timeout:180000,skip:process.platform!=='win32'},async t=>{
+test('两个比特窗口模拟：换包后未开远程接单的一号 20 店后加 30 店，二号多店独立运行', {timeout:180000,skip:process.platform!=='win32'},async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-local-load-')),bit=await bitService();
   const originalFetch=globalThis.fetch,calls=[],eventsA=[],eventsB=[],saved=new Map(),progress=new Map(),feedback=[];
   const beforeOptions=process.env.NODE_OPTIONS,beforeGroup=process.env.JST_TEST_GROUP,beforeVersion=process.env.JST_TEST_VERSION;
@@ -861,13 +861,15 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     const coordinator=new PublishingCoordinator({activity});
     const makeWorkspace=store=>createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
       publishCoordinator:coordinator,templatePath:template,buildPayload,carrierPending:()=>false,publisherScript:script,
-      watchdogActivity:activity,
+      watchdogActivity:activity,reviewMode:store===stateA&&{nonce:'d'.repeat(32),confirmed:new Set()},
       engineDirectory:path.resolve('runtime'),carrierPreparationEnabled:true,vendorPacerFactory:()=>createVendorPacer({minGap:0}),
       remoteAgentOptions:{isReady:async()=>true,intervalMs:500,catalogMs:Number.MAX_SAFE_INTEGER}});
     a=makeWorkspace(stateA);b=makeWorkspace(stateB);
     const senderA={isDestroyed:()=>false,send:(name,value)=>eventsA.push({name,value})};
     const senderB={isDestroyed:()=>false,send:(name,value)=>eventsB.push({name,value})};
     a.startRemote(senderA);b.startRemote(senderB);
+    assert.equal((await a.handlers.get('config')()).awaitingRemote,true);
+    assert.equal((await b.handlers.get('config')()).awaitingRemote,false);
     const target=shopId=>({shopId,shopName:'店'+shopId,groupId:group,freightId:'77',count:'1',saleType:String(Number(shopId)%3)});
     const batch1=await a.handlers.get('store-start')({targets:idsA.slice(0,20).map(target)},{sender:senderA});
     const batchB=await b.handlers.get('store-start')({targets:idsB.map(target)},{sender:senderB});
@@ -899,6 +901,7 @@ test('两个比特窗口模拟：一号 20 店后加 30 店，二号多店独立
     for(const event of all)assert.equal(event.value.tasks[0].shopId,event.value.shopId);
     const deadline=Date.now()+5000;while(Date.now()<deadline&&feedback.filter(row=>row.stage==='publish').length<53)await delay(50);
     const published=feedback.filter(row=>row.stage==='publish');
+    assert.equal(a.confirmedBinding,'');
     assert.equal(published.length,53);assert.equal(new Set(published.map(row=>row.shopId)).size,53);
     assert.ok(published.some(row=>row.shopId===idsA[2]&&row.status==='unknown'));
     const watchdogDeadline=Date.now()+5000;while(Date.now()<watchdogDeadline&&activity.active)await delay(20);

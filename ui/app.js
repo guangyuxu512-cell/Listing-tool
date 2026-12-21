@@ -52,10 +52,9 @@ function applyConfig(config,clearLogin=false){
   $('feishu-webhook').value='';$('feishu-webhook').placeholder=config.feishu?.configured?'已保存':'飞书机器人 Webhook';
   $('feishu-secret').value='';$('feishu-secret').placeholder=config.feishu?.hasSigningSecret?'已保存':'签名密钥（可选）';
   $('feishu-status').textContent=config.feishu?.enabled?'已启用':'未启用';
-  $('remote-status').textContent=config.awaitingActivation?'旧结果已保留，等待启用':config.remote?.status||'等待自动接入';
-  $('remote-toggle').hidden=config.awaitingActivation?!config.hasVendor:!config.remote?.paired;
-  $('remote-toggle').textContent=config.awaitingActivation?'只启用新任务':config.remote?.enabled?'停用':'启用';
-  if(config.awaitingActivation)$('remote-status').closest('details').open=true;
+  $('remote-status').textContent=config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
+  $('remote-toggle').hidden=config.awaitingRemote?!config.hasVendor:!config.remote?.paired;
+  $('remote-toggle').textContent=config.awaitingRemote?'启用 AI 接单':config.remote?.enabled?'停用':'启用';
   const connected=!!(config.hasVendor&&config.hasCloudToken);
   $('settings-ping').classList.toggle('hidden',!connected);
   $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
@@ -90,7 +89,7 @@ function mergeShops(items,config=state.config){
 }
 let refreshingShops;
 async function refreshShopsInBackground(){
-  if(refreshingShops===generation||vendorRead||!state.config.hasVendor||state.config.awaitingActivation)return;
+  if(refreshingShops===generation||vendorRead||!state.config.hasVendor)return;
   const expected=refreshingShops=generation;
   try{
     const rows=await call(publisher.shops,{force:true}),ids=new Set(rows.map(row=>String(row.id)));
@@ -129,7 +128,7 @@ async function loadFreight(shop){
   state.freightRequests.set(shop.id,request);return request;
 }
 async function loadTaskState(){
-  if(!state.config.hasVendor||state.config.awaitingActivation)return;
+  if(!state.config.hasVendor)return;
   const expected=generation,jobs=await call(publisher.storeTasks);
   if(expected!==generation)return;
   for(const item of jobs.sort((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt)))){
@@ -376,11 +375,10 @@ $('save-feishu').onclick=()=>void saveConfig(publisher.feishu,{webhook:$('feishu
 $('disable-feishu').onclick=()=>void saveConfig(publisher.feishu,{disable:true}).then(()=>toast('飞书通知已停用')).catch(handleError);
 $('remote-toggle').onclick=async()=>{
   try{
-    const {awaitingActivation,profileId,accountVersion,remote}=state.config;
-    if(awaitingActivation){
+    const {awaitingRemote,profileId,accountVersion,remote}=state.config;
+    if(awaitingRemote){
       applyConfig(await call(publisher.enableNew,{profileId,accountVersion}));
-      toast('当前窗口仅接新任务');
-      await loadConnections();
+      toast('远程调用设置已更新');
     }else{
       await saveConfig(publisher.remoteEnable,{enabled:!remote?.enabled,windowBinding:binding()});
       toast('远程调用设置已更新');
@@ -432,6 +430,6 @@ async function loadConnections(){
 (async()=>{
   try{
     state.tabs=await call(publisher.tabList);applyConfig(await call(publisher.config));renderAll();
-    if(!state.config.awaitingActivation)await loadConnections();
+    await loadConnections();
   }catch(error){handleError(error);}
 })();

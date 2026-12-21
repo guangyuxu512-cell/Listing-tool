@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {createRequire,Module} from 'node:module';
 import {identity} from '../src/live-fetch.js';
+import {AutoEnrollment} from '../src/auto-enrollment.js';
 
 // Exercise the real workspace wiring while capturing its real recovery service.
 // The bundle exists only in memory and uses simulated browser and account data.
@@ -66,45 +67,85 @@ test('旧窗口或已换账号的请求不能写入同店号的选择和设置',
   assert.deepEqual(store.readCurrent().selected.shopIds,['1002']);
 });
 
-test('两窗口交接互不启用，设置可读写，旧任务、补报和自动领取不随换包启动',async t=>{
-  const sender={isDestroyed:()=>false,send(){}},calls=[];
-  const make=(id,confirmed=new Set(),revision='r1')=>{
+test('三窗口交接后均巡检且手动可用，仅明确启用的窗口连接中转，不自动恢复历史',async t=>{
+  const sender={isDestroyed:()=>false,send(){}},calls=[],probes=[],logins=[],third='c'.repeat(32);
+  const make=(id,confirmed=new Set(),revision='r1',mode={})=>{
     const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
       vendor:{profileId:id,profileName:'fixture',revision,secret},selected:{shopIds:[]},
       remote:{profileId:id,accountKey,enabled:true,activeTasks:{},workerToken:Buffer.from('test').toString('base64')}});
-    const ws=createWorkspace({store,notificationStore:store,reviewMode:{nonce:'f'.repeat(32),confirmed},
-      directoryFor:()=>{throw new Error('unexpected history lookup');},boundProfile:{id,name:'模拟窗口'},
+    const ws=createWorkspace({store,notificationStore:store,reviewMode:{nonce:'f'.repeat(32),confirmed,...mode},
+      directoryFor:()=>{throw new Error('unexpected history lookup');},boundProfile:{id,name:'模拟窗口'},watchdogWindows:{},
       remoteAgentOptions:{clientFactory:()=>({heartbeat:async()=>{calls.push(id);throw new Error('offline');}})}});
     t.after(()=>ws.closeRemote());
-    const recovery=globalThis.__listingSessionTest;
-    t.mock.method(recovery,'start',()=>{calls.push('login:'+id);});
+    t.mock.method(globalThis.__listingSessionTest,'start',()=>logins.push(id));
+    t.mock.method(globalThis.__listingObserverTest,'start',()=>probes.push(id));
     ws.startRemote(sender);
     return {ws,store,call:(name,input={})=>ws.handlers.get(name)(input,{sender})};
   };
-  const a=make(profile),b=make(other);
+  const a=make(profile),b=make(other),c=make(third);
   await tick();assert.deepEqual(calls,[]);
-  for(const name of ['remote-enable','remote-pair','previous','preflight','start','store-start','check-group'])
-    await assert.rejects(async()=>a.call(name),/启用新任务/);
-  assert.equal((await a.call('config')).awaitingActivation,true);
-  await a.call('bit',{port:54346});
-  assert.equal((await a.store.read()).bit.port,54346);
+  assert.deepEqual(probes,[profile,other,third]);assert.deepEqual(logins,probes);
+  for(const name of ['remote-enable','remote-pair'])await assert.rejects(a.call(name),/远程/);
+  for(const [id,win] of [[profile,a],[other,b],[third,c]]){
+    const windowBinding={profileId:id,accountVersion:'r1'};
+    await win.call('select',{windowBinding,shopIds:['1002']});
+    assert.deepEqual((await win.store.read()).selected.shopIds,['1002']);
+    await win.call('shop-settings',{windowBinding,shopId:'1002',count:'8',saleType:'2'});
+    assert.equal((await win.store.read()).selected.shopSettings['1002'].count,'8');
+    assert.equal(await win.call('previous'),null);
+    await assert.rejects(win.call('check-group',{targets:[]}),/商品库分组/);
+    assert.deepEqual(await win.call('store-tasks'),[]);
+    await assert.rejects(win.call('store-start',{targets:[]}),/分组和运费模板/);
+    assert.equal((await win.call('config')).awaitingRemote,true);
+  }
   await assert.rejects(a.call('enable-new',{profileId:other,accountVersion:'r1'}),/当前窗口/);
   await assert.rejects(a.call('enable-new',{profileId:profile,accountVersion:'r0'}),/当前窗口/);
   assert.deepEqual(calls,[]);
-  await a.call('enable-new',{profileId:profile,accountVersion:'r1'});await tick();
-  assert.equal((await b.call('config')).awaitingActivation,true);
+  await c.call('enable-new',{profileId:third,accountVersion:'r1'});await tick();
+  assert.equal((await b.call('config')).awaitingRemote,true);
   assert.equal((await b.store.read()).remote.enabled,true);
-  assert.equal((await a.call('config')).awaitingActivation,false);
-  assert.deepEqual(calls,['login:'+profile,profile]);
-  const saved=new Set([a.ws.confirmedBinding]);
-  assert.match(a.ws.confirmedBinding,/^[a-f0-9]{64}$/);
+  assert.equal((await c.call('config')).awaitingRemote,false);
+  assert.deepEqual(calls,[third]);assert.deepEqual(logins,[profile,other,third]);
+  const saved=new Set([c.ws.confirmedBinding]);
+  assert.match(c.ws.confirmedBinding,/^[a-f0-9]{64}$/);
   assert.equal(b.ws.confirmedBinding,'');
-  const swapped=make(other,saved),changed=make(profile,saved,'r2'),reopened=make(profile,saved);
+  const swapped=make(other,saved),changed=make(third,saved,'r2'),reopened=make(third,saved,'r1',{nonce:'e'.repeat(32),bindingNonce:'f'.repeat(32)});
   await tick();
-  assert.equal((await swapped.call('config')).awaitingActivation,true);
-  assert.equal((await changed.call('config')).awaitingActivation,true);
-  assert.equal((await reopened.call('config')).awaitingActivation,false);
-  assert.deepEqual(calls,['login:'+profile,profile,'login:'+profile,profile]);
+  assert.equal((await swapped.call('config')).awaitingRemote,true);
+  assert.equal((await changed.call('config')).awaitingRemote,true);
+  assert.equal((await reopened.call('config')).awaitingRemote,false);
+  assert.deepEqual(calls,[third,third]);assert.deepEqual(logins,probes);
+  assert.match(reopened.ws.confirmedBinding,/^[a-f0-9]{64}$/);
+  assert.notEqual(reopened.ws.confirmedBinding,c.ws.confirmedBinding);
+});
+
+test('首次启用后仅同窗口自动接入产生的新编号沿用选择，换账号后不沿用',async t=>{
+  for(const switchAccount of [false,true]){
+    const store=memory({bit:{port:54345},cloud:{base:'https://example.test'},
+      vendor:{profileId:profile,profileName:'69',revision:'r1',secret},selected:{},
+      remoteInstallation:{id:'a'.repeat(32),base:'https://relay.test',
+        secret:Buffer.from('lst_installation_'+'z'.repeat(35)).toString('base64')}});
+    let registers=0,heartbeats=0;
+    const autoEnrollment=new AutoEnrollment({rootStore:store,normalizeBase:base=>base,clientFactory:()=>({
+      async registerInstallationWindow(){
+        registers++;
+        if(switchAccount)await store.update(next=>{next.vendor.revision='r2';});
+        return {profileId:profile,workerId:'d'.repeat(32),workerToken:'lst_worker_'+'x'.repeat(36)};
+      }
+    })});
+    const ws=createWorkspace({store,notificationStore:store,autoEnrollment,reviewMode:{nonce:'a'.repeat(32),confirmed:new Set()},
+      boundProfile:{id:profile,name:'69'},directoryFor:()=>{throw new Error('no jobs');},
+      remoteAgentOptions:{clientFactory:()=>({heartbeat:async()=>{heartbeats++;throw new Error('offline');}})}});
+    t.after(()=>ws.closeRemote());
+    t.mock.method(globalThis.__listingSessionTest,'start',()=>{});
+    ws.startRemote({isDestroyed:()=>false,send(){}});
+    await tick();assert.equal(registers,0);
+    await ws.handlers.get('enable-new')({profileId:profile,accountVersion:'r1'});
+    await tick();assert.equal(registers,1);
+    assert.equal(heartbeats,switchAccount?0:1);
+    await ws.closeRemote();
+    assert.equal(!!ws.confirmedBinding,!switchAccount);
+  }
 });
 
 test('新标签缺少首次登录时不误报换窗，拒绝错窗和过期账号的保存',async t=>{
