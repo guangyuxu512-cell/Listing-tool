@@ -5,6 +5,8 @@ import {createHash} from 'node:crypto';
 import {unattributedLegacyRisk} from './legacy-identity.js';
 import {restoreResumePlan} from './resume-plan.js';
 import {retryAt} from './item-retry.js';
+import {CARRIER_CATALOG_FILE,isCarrierCatalog} from './carrier-catalog.js';
+import {feedbackFolder} from './listing-feedback.js';
 import {validListingProductId} from './listing-identifiers.js';
 
 const profile = /^[a-f0-9]{32}$/;
@@ -190,6 +192,38 @@ function unresolvedCurrentWorkers(io,directory,job,owner,review) {
   return false;
 }
 
+// Reading stock before the first listing writes a catalog, without creating a
+// publisher journal. Recognize only the bound catalog and its empty outbox.
+function beforeFirstListing(io,dir,key,states){
+  const owners=states.filter(s=>s.remote?.accountKey===key);
+  if(owners.length!==1)return false;
+  const state=owners[0],{vendor,remote}=state,id=vendor.profileId,root=states[0];
+  if(!profile.test(id)||!vendor.secret||!vendor.revision||remote.profileId!==id||
+    !profile.test(remote.workerId)||!remote.workerToken||!state.cloud.base)return false;
+  const tab=state===root?'primary':id;
+  if(root.tabLayout?.tabs?.filter(t=>t.id===tab).length!==1)return false;
+  const logins=root.autoLogin||{};
+  if(logins[id]&&logins[id].accountKey!==key||
+    Object.entries(logins).some(([other,row])=>other!==id&&row.accountKey===key))return false;
+  for(const s of states){
+    for(const tasks of [s.localStoreTasks,s.remoteTaskViews]){
+      if(tasks===undefined)continue;
+      if(!tasks||typeof tasks!=='object'||Array.isArray(tasks)||Object.values(tasks).some(task=>
+        s===state||!task||task.accountKey===key||task.profileId===id))return false;
+    }
+  }
+  const outbox=feedbackFolder(state.cloud.base);
+  const names=entries(io,dir).map(x=>x.name);
+  if(names.some(n=>n!==CARRIER_CATALOG_FILE&&n!==outbox)||
+    !isCarrierCatalog(read(io,path.join(dir,CARRIER_CATALOG_FILE)),key))return false;
+  if(names.includes(outbox)){
+    const files=entries(io,path.join(dir,outbox));
+    if(files.length!==1||files[0].name!=='listing-feedback-outbox.json')return false;
+  }
+  // The shared outbox scan below still requires a readable, empty array.
+  return true;
+}
+
 // Only live state and account journals count. Old update/backup directories are
 // intentionally not traversed. An unreadable live record is never assumed safe.
 export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} = {}) {
@@ -220,6 +254,7 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
       // other reference rules it out. Never synthesize a missing account.
       if(review.references(JSON.stringify({...rootState,tabLayout:undefined})))return true;
     }
+    const states=[rootState];
     for (const item of profiles) {
       if (!item.isDirectory()) return true;
       if(review?.unbound.includes(item.name))continue;
@@ -227,10 +262,13 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
       if(interruptedState(folder))return true;
       const state=read(io,path.join(folder,'publisher-state.json'));
       if (!state || unresolvedState(state)) return true;
+      if(review)states.push(state);
       if(review && (!state.bit||!state.cloud||!state.selected||state.vendor.profileId!==item.name))return true;
     }
     if (accountEntries.some(item=>!item.isDirectory())) return true;
     const accounts=accountEntries;
+    if(review)review.withoutJournal=accounts.filter(item=>!entries(io,path.join(root,'account-jobs',item.name))
+      .some(file=>file.name==='publisher-job.json')).map(item=>item.name);
     const accountJobs=new Map(accounts.map(item=>[item.name,read(io,path.join(root,'account-jobs',item.name,'publisher-job.json'))]));
     const legacy=read(io,path.join(root,'publisher-job.json'));
     if (legacy) {
@@ -244,7 +282,7 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
       const dir=path.join(root,'account-jobs',item.name);
       if(interruptedJob(dir))return true;
       const job=accountJobs.get(item.name);
-      if(review && !job)return true;
+      if(review&&!job&&!beforeFirstListing(io,dir,item.name,states))return true;
       if (job && ((job.accountKey && job.accountKey!==item.name) || unresolvedJob(job,review) ||
         unresolvedCurrentWorkers(io,dir,job,item.name,review))) return true;
       if (entries(io,path.join(dir,'listing-receipts')).some(x=>receipt.test(x.name))) return true;
@@ -278,9 +316,11 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
 // memory; no business or credential data is included in a watchdog message.
 export function reviewEvidence(root) {
   const hash=createHash('sha256');
-  const review={found:false,unbound:[],references:text=>review.unbound.some(id=>text.includes(id))};
+  const review={found:false,unbound:[],withoutJournal:[],references:text=>review.unbound.some(id=>text.includes(id))};
   const io={lstatSync:fs.lstatSync,readdirSync:fs.readdirSync,readFileSync(file,encoding){
     const value=fs.readFileSync(file,encoding);
+    if(path.basename(file)==='publisher-job.json'&&review.withoutJournal.some(key=>value.includes(key)))
+      throw new Error('其他任务记录引用了缺少主日志的账号');
     if(review.references(value))throw new Error('未连接窗口仍有关联记录');
     hash.update(path.relative(root,file)).update('\0').update(value).update('\0');
     return value;

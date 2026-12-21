@@ -13,7 +13,10 @@ export const CARRIER_TARGET_COUNT = 5000;
 export const CARRIER_SCAN_GAP_MS = 5000;
 const CARRIER_MAX_PAGES = 250;
 const WARM_COUNT = 20;
-const FILE = 'carrier-catalog.json';
+export const CARRIER_CATALOG_FILE = 'carrier-catalog.json';
+export function isCarrierCatalog(saved,accountKey){
+  return saved?.version===1&&saved.accountKey===accountKey&&Array.isArray(saved.items);
+}
 const keyOf = row => JSON.stringify([row.spu, row.co]);
 const stopped = signal => {
   if (signal?.aborted) throw Object.assign(new Error('已停止准备资料'), {code:'STOPPED'});
@@ -41,7 +44,7 @@ export class CarrierCatalog {
   constructor({directory, accountKey, now = Date.now, pick = randomInt, sleep = delay}) {
     if (!/^[a-f0-9]{64}$/.test(String(accountKey || ''))) throw new Error('无法确认聚水潭账号');
     Object.assign(this, {directory, accountKey, now, pick, sleep});
-    this.file = path.join(directory, FILE);
+    this.file = path.join(directory, CARRIER_CATALOG_FILE);
     this.refreshing = null;
   }
 
@@ -49,7 +52,7 @@ export class CarrierCatalog {
     let saved;
     try { saved = JSON.parse(fs.readFileSync(this.file, 'utf8')); }
     catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return {items:[],scanCompletedAt:0,scanTarget:0}; throw error; }
-    if (saved?.version !== 1 || saved.accountKey !== this.accountKey || !Array.isArray(saved.items)) return {items:[],scanCompletedAt:0,scanTarget:0};
+    if (!isCarrierCatalog(saved,this.accountKey)) return {items:[],scanCompletedAt:0,scanTarget:0};
     const now = this.now(), seen = new Set(), items = [];
     for (const row of saved.items) {
       const listedAt=Number(row?.listedAt||row?.checkedAt),age = now - listedAt;
@@ -74,7 +77,7 @@ export class CarrierCatalog {
 
   save(items,scanCompletedAt=0,scanTarget=0) {
     fs.mkdirSync(this.directory, {recursive:true});
-    const tmp = path.join(this.directory, FILE + '.' + randomUUID() + '.tmp');
+    const tmp = path.join(this.directory, CARRIER_CATALOG_FILE + '.' + randomUUID() + '.tmp');
     try {
       fs.writeFileSync(tmp, JSON.stringify({version:1,accountKey:this.accountKey,scanCompletedAt,scanTarget,items}),
         {encoding:'utf8',mode:0o600,flag:'wx'});
