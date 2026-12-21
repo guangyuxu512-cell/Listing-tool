@@ -134,6 +134,59 @@ test('active leases, uncertain attribution, missing evidence and delivery work a
   }
 });
 
+function firstWindow(){
+  const f=fixture(),key='b'.repeat(64),id=f.empty,dir=path.join(f.directory,'account-jobs',key);
+  const state=path.join(f.directory,'browser-profiles',id,'publisher-state.json');
+  const base='https://example.invalid',outbox=path.join(dir,'feedback-'+createHash('sha256').update(base).digest('hex').slice(0,16));
+  const catalog=path.join(dir,'carrier-catalog.json'),feedback=path.join(outbox,'listing-feedback-outbox.json');
+  fs.mkdirSync(outbox,{recursive:true});
+  write(state,{version:1,bit:{port:1},cloud:{base},selected:{},vendor:{profileId:id,revision:'r1',secret:'fixture'},
+    remote:{profileId:id,accountKey:key,workerId:'e'.repeat(32),workerToken:'fixture',enabled:true}});
+  change(f.primary,s=>s.autoLogin={[id]:{accountKey:key}});
+  write(catalog,{version:1,accountKey:key,items:[],scanCompletedAt:1000,scanTarget:5000});
+  write(feedback,[]);
+  return {...f,key,id,state,dir,feedback,outbox,catalog};
+}
+
+test('首次登录已有货源缓存和空反馈、无任务日志，交接保持历史疑点且不写文件',async()=>{
+  const f=firstWindow(),before=fs.readdirSync(f.dir),snapshot=reviewEvidence(f.directory);
+  assert.match(snapshot,/^[a-f0-9]{64}$/);
+  assert.equal(hasUnresolvedWork(f.directory),true);
+  assert.equal(await f.start(null,{check:true}),true);
+  assert.equal(reviewEvidence(f.directory),snapshot);
+  assert.deepEqual(fs.readdirSync(f.dir),before);
+  assert.equal(fs.existsSync(path.join(f.dir,'publisher-job.json')),false);
+  assert.equal(await f.start(()=>change(f.catalog,c=>c.scanCompletedAt++)),false);
+  assert.equal(await f.start(()=>change(f.state,s=>s.remote.activeTasks={claim:{}}),{id:'8'.repeat(32)}),false);
+});
+
+test('首单前不接受丢失或损坏的任务、交叉引用、错账号、非空反馈及残留写入',()=>{
+  for(const alter of [
+    f=>fs.renameSync(f.catalog,f.catalog+'.tmp'),
+    f=>change(f.catalog,c=>c.version++),
+    f=>change(f.catalog,c=>c.accountKey='c'.repeat(64)),
+    f=>change(f.catalog,c=>c.items={}),
+    f=>change(f.state,s=>s.remote.profileId='0'.repeat(32)),
+    f=>change(f.state,s=>s.remote.workerToken=''),
+    f=>change(f.state,s=>s.cloud.base='https://changed.invalid'),
+    f=>change(f.primary,s=>s.autoLogin[f.id].accountKey='e'.repeat(64)),
+    f=>change(f.primary,s=>s.tabLayout.tabs.pop()),
+    f=>change(f.profile,s=>s.remote.accountKey=f.key),
+    f=>change(f.state,s=>s.localStoreTasks={done:{status:'finished'}}),
+    f=>change(f.state,s=>s.remoteTaskViews={done:{status:'finished'}}),
+    f=>change(f.profile,s=>s.localStoreTasks={done:{accountKey:f.key,status:'finished'}}),
+    f=>change(f.journal,j=>j.pendingTasks[0].accountKey=f.key),
+    f=>write(path.join(f.dir,'publisher-job.json'),null),
+    f=>write(path.join(f.dir,'publisher-job.json.tmp'),{}),
+    f=>write(f.feedback,[{}]), f=>write(f.feedback+'.tmp',[]),
+    f=>fs.renameSync(f.feedback,f.feedback+'.lost'),
+    ...['listing-receipts','remote-jobs','store-workers','feedback-review'].map(name=>f=>fs.mkdirSync(path.join(f.dir,name)))
+  ]){
+    const f=firstWindow();alter(f);
+    assert.equal(reviewEvidence(f.directory),null,String(alter));
+  }
+});
+
 test('review exit is explicit, checks all windows and fences the next claim synchronously',()=>{
   const f=fixture(),{activity,directory}=f;
   let closes=0;

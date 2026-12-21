@@ -1,6 +1,6 @@
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {FeedbackOutbox} from './listing-feedback.js';
+import {FeedbackOutbox,feedbackFolder} from './listing-feedback.js';
 import {quarantineFeedback} from './feedback-quarantine.js';
 
 // Deliver saved status records independently of platform submission. A
@@ -53,8 +53,7 @@ export class FeedbackDelivery {
     let outbox,finishActivity=null,guarded=true;
     try{finishActivity=this.activity?.begin()||null;}catch{guarded=false;}
     try{
-      const key=createHash('sha256').update(cloud.base).digest('hex').slice(0,16);
-      outbox=new FeedbackOutbox(path.join(this.directoryFor(accountKey),'feedback-'+key));outbox.enqueue(reports);
+      outbox=new FeedbackOutbox(path.join(this.directoryFor(accountKey),feedbackFolder(cloud.base)));outbox.enqueue(reports);
       if(!outbox.read().length){finishActivity?.();return;}
     }catch(error){
       try{

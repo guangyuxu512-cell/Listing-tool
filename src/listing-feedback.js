@@ -1,6 +1,9 @@
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {makeCheckCache} from './check-cache.js';
+
+export const feedbackFolder=base=>'feedback-'+createHash('sha256').update(base).digest('hex').slice(0,16);
 
 const clean=value=>String(value??'').replace(/https?:\/\/\S+/gi,'[链接已隐藏]')
   .replace(/pdc_[A-Za-z0-9_-]+|Bearer\s+\S+/gi,'[凭据已隐藏]')
