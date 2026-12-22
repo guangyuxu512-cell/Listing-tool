@@ -3,6 +3,13 @@
 export const CHANNEL_URL='https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index';
 export const ACCOUNT_LOGIN_URL='https://account.scm121.com/user/login?redirect='+encodeURIComponent(encodeURIComponent(CHANNEL_URL));
 export const loginStartUrl=nonce=>ACCOUNT_LOGIN_URL+'#siyu-jst-login-'+nonce;
+// Only this pre-submit phase can be rebound after the browser exits.
+export const interruptedInitialPage=x=>x.pendingLoginVerification===true&&x.submitted===false&&
+  !x.loginSubmissionVersion&&!x.loginRejected&&!x.challengeAttempted&&!x.challengeKey&&!x.challengeOutcome&&
+  !x.loginReopened&&!x.unconfirmedRetryUsed&&!x.tabId&&!x.owned&&!x.bitClosingV1&&
+  x.freshLoginIntentKind==='initial'&&x.freshLoginCreateStarted===true&&
+  x.freshLoginNavigationStarted===true&&x.freshLoginNavigationAck===true&&
+  !x.freshLoginErrorFrame&&!x.freshLoginErrorLoader;
 export const matchesLaunch=(url,nonce)=>!!nonce&&(url===loginStartUrl(nonce)||url==='about:blank#siyu-jst-login-'+nonce);
 // Chromium reports the fragment separately in Page.Frame.
 export const frameUrl=frame=>frame?.url+(frame?.urlFragment||'');
