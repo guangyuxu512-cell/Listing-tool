@@ -4,7 +4,7 @@ export const LOGIN_RECHECK_MS=5*60_000;
 export const LOGIN_IDLE_MS=120_000;
 const LOAD_MS=30_000, TOTAL_MS=30*60_000;
 const messages={
-  loading:'登录页加载超时', verification:'登录验证未完成', idle:'登录结果待确认', total:'本轮登录已超时'
+  page:'登录页创建结果待确认', loading:'登录页加载超时', verification:'登录验证未完成', idle:'登录结果待确认', total:'本轮登录已超时'
 };
 export const waitMessage=kind=>(messages[kind]||messages.idle)+'，稍后自动复查';
 

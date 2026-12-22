@@ -9,6 +9,7 @@ import {createVendorFetcher} from '../src/vendor-transport.js';
 import {createVendorAuth} from '../src/vendor-auth.js';
 import {SessionObserver} from '../src/session-observer.js';
 import {verifyLoginChallenge} from '../src/login-verification.js';
+import {loginStartUrl} from '../src/login-window.js';
 import {runLoginRound,loginWait} from '../src/login-round.js';
 
 const profile='a'.repeat(32);
@@ -649,9 +650,9 @@ test('原登录标签消失后不会接管其他标签，进程重启后仍保�
   assert.equal(reloads,0);assert.equal(submits,0);assert.equal(opens,0);
 });
 
-async function completedGenerationFixture(originalUrl=''){
-  const f=fixture();await f.service.configure({username:'a',password:'b',agreed:true});
-  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'old-tab',
+async function completedGenerationFixture(originalUrl='',windowId=profile,uid='user'){
+  const f=fixture(windowId,uid);await f.service.configure({username:'a',password:'b',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[windowId],{submitted:true,owned:true,tabId:'old-tab',
     challengeAttempted:true,challengeOutcome:'unconfirmed',challengeKey:'old',challengeAt:1,
     unconfirmedRetryUsed:true,unconfirmedRetryAt:2,unconfirmedSessionVerified:true,unconfirmedChallengeCleared:true}));
   const pages=originalUrl?[{id:'old-tab',type:'page',url:originalUrl}]:[];
@@ -696,12 +697,142 @@ async function completedGenerationFixture(originalUrl=''){
   },close(){}});
   service.closeOwned=async()=>{};
   const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
-  const invoke=async(initial=false)=>service.freshLoginPage({port:1234,profileId:profile,state:await f.store.read(),auth,
-    setting:await service.settings(profile),bit:await service.bitService(),signal:new AbortController().signal,initial});
+  const invoke=async(initial=false)=>service.freshLoginPage({port:1234,profileId:windowId,state:await f.store.read(),auth,
+    setting:await service.settings(windowId),bit:await service.bitService(),signal:new AbortController().signal,initial});
   return {...f,pages,auth,invoke,countsFresh:()=>({creates,navigations,submits}),
     loseCreate:()=>{loseCreate=true;},loseNavigate:()=>{loseNavigate=true;},keepBlank:()=>{keepBlank=true;},
     failNavigate:(mode='blank')=>{failNavigate=mode;}};
 }
+
+async function originalForm(code,windowId=profile,uid='user'){
+  const f=await completedGenerationFixture('',windowId,uid),service=f.service;
+  const nonce='aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+  const stale=jwt(uid,Math.floor(Date.now()/1000)+7200);
+  let current=stale,requests=0,waits=0,reads=0;
+  await f.credentialsStore.update(s=>{
+    const {secret,accountKey}=s.autoLogin[windowId];
+    s.autoLogin[windowId]={enabled:true,secret,accountKey,submitted:false,pendingLoginVerification:true,
+      freshLoginIntentKind:'initial',freshLoginNonce:nonce,freshLoginTarget:'fresh-tab',freshLoginCreateStarted:true,
+      freshLoginBrowser:'/devtools/browser/test-browser',freshLoginBrowserPid:4321,
+      freshLoginNavigationStarted:true,freshLoginNavigationAck:true,freshLoginFrame:'frame',freshLoginLoader:'loader'};
+  });
+  f.pages.push({id:'fresh-tab',type:'page',url:loginStartUrl(nonce)});
+  for(const key of ['retryPageReady','expiredSessionWithoutCookie','readCandidate','isCandidateCookieCurrent'])delete service[key];
+  const token=()=>f.countsFresh().submits?f.newToken:current;
+  const cookies=()=>({cookies:[{domain:'gyl.scm121.com',name:'DISTRYBUTION_TOKEN',value:token()}]});
+  service.openSession=async()=>({token:token(),env:{gwfp:'test'},account:identity(token()),close(){}});
+  service.fetchDirect=async(url,{headers})=>{
+    assert.ok(url.endsWith('/queryUserAuthShops'));
+    requests++;
+    if(headers.Authorization===stale&&code){
+      if(code===401||code===403)return new Response('',{status:code});
+      if(code==='network')throw new Error('offline');
+      return Response.json({success:false,code});
+    }
+    return Response.json({success:true,data:[]});
+  };
+  const connect=service.connectPage;
+  service.connectBrowser=async()=>({send:async method=>{
+    assert.equal(method,'Storage.getCookies');return cookies();
+  },close(){}});
+  service.connectPage=async(...args)=>{
+    const cdp=await connect(...args);
+    return {...cdp,send:async(method,...a)=>{
+      if(method!=='Network.getCookies')return cdp.send(method,...a);
+      if(++reads===f.replaceAt)current=f.newToken;
+      return cookies();
+    }};
+  };
+  service.wait=async ms=>{waits+=ms;assert.ok(waits<=30000,'recovery loop');await tick();};
+  return Object.assign(f,{stale,requests:()=>requests});
+}
+
+test('三窗口并发，平台已拒绝的同账号浏览器会话不挡原页首次登录，其他窗口独立',async()=>{
+  const windows=await Promise.all([originalForm(1006),originalForm(null,'b'.repeat(32)),originalForm(401,'c'.repeat(32),'other')]);
+  await Promise.all(windows.map(async f=>{
+    const [first,second]=await Promise.all([f.service.recover(f.auth),f.service.recover(f.auth)]);
+    assert.equal(first.token,second.token);
+    assert.equal(first.token,f===windows[1]?f.stale:f.newToken);
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:f===windows[1]?0:1});
+    assert.equal(f.requests(),f===windows[1]?1:2);
+    assert.equal(f.service.pending,null);
+  }));
+});
+
+test('重启后仅有原登录页，已存会话和同账号浏览器会话都提前被拒，实际巡检能自动继续',async()=>{
+  for(const same of [false,true]){
+    const f=await originalForm(1006),token=same?f.stale:jwt('user',Math.floor(Date.now()/1000)+5400);
+    const auth={token,accountKey:identity(token).key,gwfp:'test'};
+    await f.store.update(s=>{s.vendor.secret=f.store.encrypt(JSON.stringify(auth));});
+    f.service.openSession=async()=>{throw new Error('未找到聚水潭登录状态');};
+    let work;
+    const observer=new SessionObserver({store:f.store,vendorAuth:async()=>auth,windows:{register(){},remove(){},observe(){}},
+      hasPendingVerification:()=>true,
+      readShops:async()=>{throw Object.assign(new Error('expired'),{code:'1006'});},
+      onExpired:(value,binding)=>{work=f.service.recover(value,binding,{platformExpired:true});return work;}});
+    try{
+      await observer.check();
+      assert.ok(work);
+      assert.equal((await work).token,f.newToken);
+      assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:1});
+      assert.equal(f.requests(),2);
+      assert.equal(JSON.parse(f.store.decrypt(f.store.readCurrent().vendor.secret)).token,f.newToken);
+    }finally{observer.close();}
+  }
+});
+
+test('权限不明或断网时只复查，读回有效会话不提交',async()=>{
+  for(const code of [403,'network']){
+    const f=await originalForm(code),wait=f.service.wait;
+    f.service.wait=async ms=>{
+      if(ms===15000){
+        assert.equal(f.countsFresh().submits,0);
+        f.service.fetchDirect=async()=>Response.json({success:true,data:[]});
+      }
+      await wait(ms);
+    };
+    assert.equal((await f.service.recover(f.auth)).token,f.stale);
+    assert.equal(f.service.pending,null);
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:0});
+  }
+});
+
+test('原登录页变动时释放活动并按记录复查，不重建或提交',async()=>{
+  for(const change of ['id','url']){
+    const f=await originalForm(1006);
+    f.pages[0][change]=change==='id'?'changed':'https://example.test/other';
+    await assert.rejects(f.service.recover(f.auth),{loginTimeout:'page'});
+    assert.equal(f.service.pending,null);
+    const login=await f.service.settings(profile);
+    assert.equal(loginWait(login,Date.now()).kind,'page');
+    assert.equal(login.submitted,false);
+    f.service.failedUntil=0;
+    await assert.rejects(f.service.recover(f.auth),/稍后自动复查/);
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:0});
+    assert.equal(f.requests(),1);
+  }
+});
+
+test('预留前或提交前换成已认证同账号会话，复读该会话且不提交',async()=>{
+  for(const at of [1,2,3]){
+    const f=await originalForm(1006);
+    f.replaceAt=at;
+    assert.equal((await f.service.recover(f.auth)).token,f.newToken);
+    assert.equal(f.countsFresh().submits,0);
+  }
+});
+
+test('拒绝证据只属于本轮、同端口、原凭据，超时后必须重新核实',async()=>{
+  const f=await originalForm(1006),{service,auth,stale}=f;
+  let now=Date.now();service.now=()=>now;
+  await service.readCandidate(1234,auth);
+  assert.ok(service.candidateRejected(1234,auth,stale));
+  assert.ok(!service.candidateRejected(1235,auth,stale));
+  assert.ok(!service.candidateRejected(1234,{...auth},stale));
+  assert.ok(!service.candidateRejected(1234,auth,f.newToken));
+  now+=15001;
+  assert.ok(!service.candidateRejected(1234,auth,stale));
+});
 
 test('上次确认完成后再次到期，自建新页并保留原页面',async()=>{
   for(const originalUrl of ['', 'https://example.test/keep','https://gyl.scm121.com/channel/my/goods',
@@ -1275,7 +1406,11 @@ test('只有旧会话明确过期或拒绝且浏览器不存在其他有效账�
       mode==='partitioned'?[{...cookie(f.oldToken),partitionKey:{topLevelSite:'https://example.test'}}]:null;
     f.service.connectBrowser=async()=>({send:async()=>{if(mode==='read-error')throw new Error('offline');return {cookies:values};},close(){}});
     const auth={accountKey:identity(f.oldToken).key,token:mode==='saved-valid'||mode==='rejected'?future:f.oldToken};
-    if(mode==='rejected'){f.service.lastInvalidToken=future;f.service.lastInvalidUntil=Date.now()+10000;}
+    if(mode==='rejected'){
+      f.service.openSession=async()=>({token:future,account:identity(future),env:{gwfp:'test'},close(){}});
+      f.service.fetchDirect=async()=>Response.json({success:false,code:1006});
+      await LoginRecovery.prototype.readCandidate.call(f.service,1234,auth);
+    }
     assert.equal(await LoginRecovery.prototype.expiredSessionWithoutCookie.call(f.service,1234,auth),
       ['empty','expired','rejected'].includes(mode),mode);
   }
