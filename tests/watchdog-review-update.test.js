@@ -148,6 +148,47 @@ function firstWindow(){
   return {...f,key,id,state,dir,feedback,outbox,catalog};
 }
 
+function firstForm(){
+  const f=firstWindow(),uuid='a0000000-1111-4222-8333-444444444444';
+  change(f.primary,s=>Object.assign(s.autoLogin[f.id],{
+    enabled:true,secret:'fixture',submitted:false,pendingLoginVerification:true,pendingLoginGeneration:uuid,
+    freshLoginIntentKind:'initial',freshLoginNonce:uuid,freshLoginBrowser:'/devtools/browser/'+uuid,
+    freshLoginBrowserPid:4321,freshLoginTarget:'A'.repeat(32),freshLoginFrame:'B'.repeat(32),freshLoginLoader:'C'.repeat(32),
+    freshLoginCreateStarted:true,freshLoginNavigationStarted:true,freshLoginNavigationAck:true
+  }));
+  return f;
+}
+
+test('交接允许保留已确认导航且未提交的首次登录页，启动前重新比对快照',async()=>{
+  const f=firstForm(),snapshot=reviewEvidence(f.directory);
+  assert.match(snapshot,/^[a-f0-9]{64}$/);
+  assert.equal(hasUnresolvedWork(f.directory),true);
+  assert.equal(await f.start(null,{check:true}),true);
+  assert.equal(reviewEvidence(f.directory),snapshot);
+  assert.equal(await f.start(()=>change(f.primary,s=>s.autoLogin[f.id].freshLoginLoader='D'.repeat(32))),false);
+  assert.notEqual(reviewEvidence(f.directory),snapshot);
+});
+
+test('提交、验证、状态不完整或账号和窗口已变化，保留原记录并拒绝换包',()=>{
+  const f=firstForm(),initial=JSON.parse(fs.readFileSync(f.primary,'utf8'));
+  for(const patch of [{submitted:true},{submitted:undefined},{enabled:false},{loginSubmissionVersion:1},
+    {challengeAttempted:true},{loginRejected:'password'},{unconfirmedRetryUsed:true},{loginReopened:true},
+    {loginWaitV1:{kind:'idle'}},{owned:true},{bitOpenNonce:'pending'},{bitClosingV1:{}},
+    {freshLoginIntentKind:'verified'},{freshLoginNavigationAck:false},{freshLoginNavigationStarted:false},
+    {freshLoginCreateStarted:false},{freshLoginBrowserPid:0},{freshLoginBrowser:'/devtools/browser/bad'},
+    {freshLoginLoader:''},{freshLoginNonce:''},{freshLoginTarget:''},{freshLoginFrame:''},{freshLoginErrorLoader:'bad'},
+    {pendingLoginGeneration:''},{pendingLoginVerification:false},{accountKey:'d'.repeat(64)}]){
+    const copy=structuredClone(initial);
+    Object.assign(copy.autoLogin[f.id],patch);write(f.primary,copy);
+    const before=fs.readFileSync(f.primary);
+    assert.equal(reviewEvidence(f.directory),null,Object.keys(patch)[0]);
+    assert.deepEqual(fs.readFileSync(f.primary),before);
+  }
+  write(f.primary,initial);
+  change(f.state,s=>s.remote.profileId='d'.repeat(32));
+  assert.equal(reviewEvidence(f.directory),null);
+});
+
 test('首次登录已有货源缓存和空反馈、无任务日志，交接保持历史疑点且不写文件',async()=>{
   const f=firstWindow(),before=fs.readdirSync(f.dir),snapshot=reviewEvidence(f.directory);
   assert.match(snapshot,/^[a-f0-9]{64}$/);

@@ -224,6 +224,32 @@ function beforeFirstListing(io,dir,key,states){
   return true;
 }
 
+// A first form can be handed over without submitting it. This exception is
+// only for the review update snapshot. The new process has to find and
+// authenticate the same browser, document and account again before use.
+const uuid=/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const pageId=/^[\da-f]{32}$/i;
+const endpoint='/devtools/browser/';
+function initialForm(id,x,states){
+  if(!profile.test(id)||!digest.test(x.accountKey)||x.enabled!==true||!x.secret||
+    x.submitted!==false||x.loginSubmissionVersion||x.loginRejected||x.challengeAttempted||
+    x.challengeKey||x.challengeOutcome||x.loginReopened||x.unconfirmedRetryUsed||
+    x.tabId||x.owned||x.bitClosingV1||x.bitOpenNonce||x.bitOpenStarted||x.loginWaitV1||
+    x.pendingLoginVerification!==true||!uuid.test(x.pendingLoginGeneration)||
+    x.freshLoginIntentKind!=='initial'||!uuid.test(x.freshLoginNonce)||x.freshLoginCreateStarted!==true||
+    x.freshLoginNavigationStarted!==true||x.freshLoginNavigationAck!==true||
+    x.freshLoginErrorFrame||x.freshLoginErrorLoader||
+    ![x.freshLoginTarget,x.freshLoginFrame,x.freshLoginLoader].every(v=>pageId.test(v))||
+    !Number.isSafeInteger(x.freshLoginBrowserPid)||x.freshLoginBrowserPid<1||
+    !x.freshLoginBrowser?.startsWith(endpoint)||!uuid.test(x.freshLoginBrowser.slice(endpoint.length)))return false;
+  const root=states[0],matches=states.filter(s=>s.vendor?.profileId===id||s.remote?.accountKey===x.accountKey);
+  const state=matches[0];
+  return matches.length===1&&state.vendor?.profileId===id&&!!state.vendor.secret&&
+    state.remote?.profileId===id&&state.remote.accountKey===x.accountKey&&
+    root.tabLayout.tabs.filter(t=>t.id===(root===state?'primary':id)).length===1&&
+    Object.values(root.autoLogin).filter(row=>row.accountKey===x.accountKey).length===1;
+}
+
 // Only live state and account journals count. Old update/backup directories are
 // intentionally not traversed. An unreadable live record is never assumed safe.
 export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} = {}) {
@@ -242,8 +268,6 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
     if (rootState && unresolvedState(rootState)) return true;
     if(review){
       if(!rootState||!accountEntries.length||!rootState.bit||!rootState.cloud||!rootState.selected)return true;
-      if(Object.values(rootState.autoLogin||{}).some(x=>!x||x.submitted||x.loginWaitV1||x.bitClosingV1||
-        x.bitOpenNonce||x.freshLoginNonce||x.pendingLoginVerification))return true;
       const tabs=rootState.tabLayout?.tabs||[];
       if(tabs.some(t=>t.id!=='primary'&&!profiles.some(x=>x.name===t.id)))return true;
       review.unbound=profiles.filter(item=>{
@@ -264,6 +288,11 @@ export function hasUnresolvedWork(root, io = fs, {legacyOwner = '',review=null} 
       if (!state || unresolvedState(state)) return true;
       if(review)states.push(state);
       if(review && (!state.bit||!state.cloud||!state.selected||state.vendor.profileId!==item.name))return true;
+    }
+    if(review)for(const [id,x] of Object.entries(rootState.autoLogin||{})){
+      if(!x)return true;
+      if((x.submitted||x.loginWaitV1||x.bitClosingV1||x.bitOpenNonce||x.freshLoginNonce||x.pendingLoginVerification)&&
+        !initialForm(id,x,states))return true;
     }
     if (accountEntries.some(item=>!item.isDirectory())) return true;
     const accounts=accountEntries;

@@ -232,7 +232,7 @@ export class LoginRecovery {
     Object.assign(this,{store,credentialsStore,bitService,onStatus,onChallengeObservation,notify,activity,allowLegacyRenderRetry,consumeLegacyRenderRetry,boundProfileId:String(boundProfileId).toLowerCase(),requireLegacyReservation,openSession,fetchDirect,wait,renderWait,now,runSliderAttempt,isSliderWorkerIdle,probeChallenge,verifyChallenge,loginEvents,failureScenes});
     this.pending=null;this.controller=null;this.timer=null;this.closed=false;
     this.status='';this.current=null;this.failedSecret='';this.failedUntil=0;this.pendingProfile='';this.pendingAccount='';this.lastNotice='';
-    this.lastInvalidToken='';this.lastInvalidUntil=0;
+    this.rejectedCandidate=null;
     this.expiredEvidence=null;
     this.windowBusy=windowBusy;this.switchingWindow=false;
     this.windowInUse=windowInUse||(()=>this.windowBusy());
@@ -333,6 +333,7 @@ export class LoginRecovery {
   }
 
   reset(auth=null){
+    this.rejectedCandidate=null;
     this.windowRelease.reset();
     this.controller?.abort();this.failedSecret='';this.failedUntil=0;this.current=auth;this.lastNotice='';
     this.setStatus('');
@@ -472,7 +473,7 @@ export class LoginRecovery {
       throw error;
     }finally{
       if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
-      if(this.controller===controller){this.controller=null;this.switchingWindow=false;}
+      if(this.controller===controller){this.controller=null;this.switchingWindow=false;this.rejectedCandidate=null;}
       finishActivity?.();
     }
   }
@@ -773,6 +774,13 @@ export class LoginRecovery {
     finally{current?.close();}
   }
 
+  // A future expiry cannot overrule a fresh shop API rejection. Scope this
+  // observation to the exact recovery, browser port, and ticket that was read.
+  candidateRejected(port,expected,token){
+    const r=this.rejectedCandidate;
+    return !!r&&r.expected===expected&&r.port===port&&r.token===token&&this.now()<r.until;
+  }
+
   async readCandidate(port,expected){
     let session;
     try{session=await this.openSession(port);}
@@ -790,11 +798,12 @@ export class LoginRecovery {
       if(Number.isFinite(session.account.expires)&&session.account.expires<=Date.now()/1000)return null;
       const auth={token:session.token,gwfp:session.env.gwfp,version:session.env.version||'',
         accountKey:session.account.key,companyKey:session.account.companyKey};
-      if(auth.token===this.lastInvalidToken&&Date.now()<this.lastInvalidUntil)return null;
+      if(this.candidateRejected(port,expected,auth.token))return null;
+      this.rejectedCandidate=null;
       try{await listShops(auth,this.fetchDirect);}
       catch(error){
         if(['1006','401'].includes(String(error?.code||''))){
-          this.lastInvalidToken=auth.token;this.lastInvalidUntil=Date.now()+15000;return null;
+          this.rejectedCandidate={expected,port,token:auth.token,until:this.now()+15000};return null;
         }
         if(['10209998','RISK'].includes(String(error?.code||'')))return {waitReason:'聚水潭要求安全验证，等待确认',
           security:true,observedAt:new Date(this.now()).toISOString(),
@@ -802,7 +811,7 @@ export class LoginRecovery {
         if(String(error?.code||'')==='403')return {waitReason:'聚水潭账号权限或登录状态无法确认',observedAt:new Date(this.now()).toISOString()};
         return {waitReason:'聚水潭登录状态暂时无法确认',observedAt:new Date(this.now()).toISOString()};
       }
-      this.lastInvalidToken='';this.lastInvalidUntil=0;
+      this.rejectedCandidate=null;
       this.expiredEvidence=null;
       return {...auth,observedAt:new Date(this.now()).toISOString()};
     }finally{session.close();}
@@ -873,7 +882,7 @@ export class LoginRecovery {
     try{old=identity(auth.token);}catch{return false;}
     const knownExpired=Number.isFinite(old.expires)&&old.expires<=this.now()/1000;
     const evidence=this.expiredEvidence;
-    const knownRejected=auth.token===this.lastInvalidToken&&Date.now()<this.lastInvalidUntil||
+    const knownRejected=this.candidateRejected(port,auth,auth.token)||
       !!evidence&&evidence.profileId===profileId&&evidence.token===auth.token&&Date.now()<evidence.until;
     if(!knownExpired&&!knownRejected)return false;
     let browser;
@@ -887,7 +896,8 @@ export class LoginRecovery {
         if(cookie.partitionKey||cookie.partitionKeyOpaque||typeof cookie.value!=='string'||!cookie.value)return false;
         const account=identity(cookie.value);
         if(account.key!==auth.accountKey||!Number.isFinite(account.expires))return false;
-        if(account.expires>this.now()/1000&&!(knownRejected&&cookie.value===auth.token))return false;
+        if(account.expires>this.now()/1000&&!(knownRejected&&cookie.value===auth.token)&&
+          !this.candidateRejected(port,auth,cookie.value))return false;
       }
       return true;
     }catch{return false;}finally{browser?.close();}
@@ -1331,7 +1341,7 @@ export class LoginRecovery {
     }catch{return false;}
   }
 
-  async retryPageReady(port,page,cdp,auth,{expiredKey='',strictFrames=false}={}){
+  async retryPageReady(port,page,cdp,auth,{expiredKey='',strictFrames=false,beforeLogin=false}={}){
     try{
       const first=await this.pages(port),current=first.find(item=>item.id===page.id);
       const origin=new URL(page.url).origin;
@@ -1340,8 +1350,11 @@ export class LoginRecovery {
         strictFrames&&first.some(item=>item.id!==page.id&&isOwnedLoginForm(item)))return false;
       const snapshot=await this.probeChallenge(cdp,{origin});
       const expired=snapshot.expired&&!!expiredKey&&snapshot.key===expiredKey;
-      if(!snapshot.observed||(snapshot.visible&&!expired)||(await this.loginCookie(cdp,auth)).state!=='absent'||
-        !await this.otherChallengesClear(port,first,page.id))return false;
+      if(!snapshot.observed||(snapshot.visible&&!expired))return false;
+      const cookie=await this.loginCookie(cdp,auth);
+      if(cookie.state!=='absent'&&!(beforeLogin&&cookie.state==='present'&&
+        this.candidateRejected(port,auth,cookie.token)))return false;
+      if(!await this.otherChallengesClear(port,first,page.id))return false;
       const last=await this.pages(port);
       if(pageSignature(first)!==pageSignature(last)||strictFrames&&!await this.frameScopeClear(port,last))return false;
       return pageSignature(first)===pageSignature(await this.pages(port));
@@ -1587,6 +1600,7 @@ export class LoginRecovery {
   }
 
   async run({state,auth,profileId,setting,signal,progress=()=>{}}){
+    const defer=kind=>Object.assign(new Error(waitMessage(kind)),{code:'AUTH',loginTimeout:kind});
     const check=()=>{if(signal.aborted||this.closed)throw stopped();};
     check();
     let credentials;
@@ -1693,8 +1707,7 @@ export class LoginRecovery {
       if(next)return next;
       const pending=await this.settings(profileId);
       if(pending?.freshLoginNonce||pending?.bitOpenNonce&&pending.bitOpenStarted){
-        this.setStatus('登录页创建结果待确认，正在检查');
-        throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
+        throw defer('page');
       }
       return null;
     };
@@ -1791,7 +1804,7 @@ export class LoginRecovery {
         if(setting.freshLoginNonce&&setting.freshLoginIntentKind==='initial'){
           const next=await this.freshLoginPage({port,profileId,state,auth,setting,bit,signal,initial:true});
           if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
-          throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
+          throw defer('page');
         }
         // An existing account page belongs to the user unless the exact tab
         // was recorded by this recovery. Observe it; never fill or close it.
@@ -1804,7 +1817,7 @@ export class LoginRecovery {
         if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
         const pendingPage=await this.settings(profileId);
         if(pendingPage?.freshLoginNonce||pendingPage?.bitOpenNonce&&pendingPage.bitOpenStarted)
-          throw Object.assign(new Error('登录页创建结果待确认，正在检查'),{code:'AUTH'});
+          throw defer('page');
         this.setStatus('登录状态暂时无法确认');
         try{await this.wait(1000,undefined,{signal});}catch{check();throw stopped();}
         continue;
@@ -1933,7 +1946,7 @@ export class LoginRecovery {
           }
           if(setting.freshOwnedGeneration===true&&submissionVersion===1&&idleSubmitted&&!readSlot&&
             this.now()-idleSubmittedSince>=IDLE_LOGIN_WAIT_MS)
-            throw Object.assign(new Error('登录结果待确认，正在检查'),{code:'AUTH'});
+            throw defer('idle');
           const settledRejection=setting.owned===true&&submissionVersion===1&&submitted&&
             snapshot.observed&&!snapshot.visible&&view?.kind==='rejected'&&!!REJECTED_LOGIN_MESSAGES[view.reason]&&
             !view.submitting&&!candidate&&!waitingReason;
@@ -1971,18 +1984,20 @@ export class LoginRecovery {
             challengeReloaded=false;challengeReloadedAt=0;loginReopened=false;unconfirmedRetryUsed=false;
             setting.lastLoginVerified=false;setting.unconfirmedSessionVerified=false;setting.unconfirmedChallengeCleared=false;
           }
-          if(maintenanceReady&&view?.kind==='form'&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
+          if(maintenanceReady&&view?.kind==='form'&&!view.submitting&&!submitted&&snapshot.observed&&!challenge&&!waitingReason&&!readSlot){
+            const formCheck={strictFrames:setting.freshOwnedGeneration===true,
+              beforeLogin:setting.freshOwnedGeneration===true&&!loginReopened&&!challengeAttempted};
             let canSubmit=true;
             if(loginReopened||setting.freshOwnedGeneration===true){
               // Recheck other pages and the account immediately before the
               // single bounded retry. An unknown/new session is not absence.
-              if(!await this.retryPageReady(port,page,cdp,auth,{strictFrames:setting.freshOwnedGeneration===true})){
+              if(!await this.retryPageReady(port,page,cdp,auth,formCheck)){
                 this.setStatus('验证结果待确认，正在检查登录');
                 canSubmit=false;
               }
             }
             if(canSubmit&&setting.freshOwnedGeneration===true&&!await this.freshPageMatchesNavigation(cdp,page,setting))
-              throw Object.assign(new Error('登录页已变化，自动登录待确认'),{code:'AUTH'});
+              throw defer('page');
             if(canSubmit){
             // Mark before clicking. Restarting cannot submit the same form twice.
             await this.remember(profileId,setting.secret,{submitted:true,loginSubmissionVersion:1,loginCredentialUpdatedAfterReject:false});
@@ -1995,13 +2010,12 @@ export class LoginRecovery {
             if(!activeSetting?.enabled||activeSetting.secret!==setting.secret||activeSetting.accountKey!==auth.accountKey)throw stopped();
             // The page list is read again after reserving submission; if a
             // new page or verification appeared, consume the retry safely.
-            let ready=!(loginReopened||setting.freshOwnedGeneration===true)||await this.retryPageReady(port,page,cdp,auth,
-              {strictFrames:setting.freshOwnedGeneration===true});
+            let ready=!(loginReopened||setting.freshOwnedGeneration===true)||await this.retryPageReady(port,page,cdp,auth,formCheck);
             if(ready&&(loginReopened||setting.freshOwnedGeneration===true)){
               const finalState=await this.store.read(),finalSetting=await this.settings(profileId);
               if(finalState.vendor?.profileId!==profileId||finalState.vendor.secret!==state.vendor.secret||
                 !finalSetting?.enabled||finalSetting.secret!==setting.secret||finalSetting.accountKey!==auth.accountKey)throw stopped();
-              ready=await this.retryPageReady(port,page,cdp,auth,{strictFrames:setting.freshOwnedGeneration===true});
+              ready=await this.retryPageReady(port,page,cdp,auth,formCheck);
             }
             if(ready&&setting.freshOwnedGeneration===true)ready=await this.freshPageMatchesNavigation(cdp,page,setting);
             if(!ready&&setting.freshOwnedGeneration===true){
@@ -2155,7 +2169,7 @@ export class LoginRecovery {
             if(result.status==='passed'&&!unconfirmedRetry){
               maintenanceReady=true;
               challengePassed=true;loops=0;nextReadAt=0;waitingReason=null;readSlot=null;
-              this.lastInvalidToken='';this.lastInvalidUntil=0;
+              this.rejectedCandidate=null;
               await this.remember(profileId,setting.secret,{challengePassed:true});
               this.setStatus('验证已通过，正在确认登录');
             }
