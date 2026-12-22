@@ -14,7 +14,7 @@ import {sliderWorkersIdle} from './slider-run.js';
 import {BitWindowRelease} from './bit-window-release.js';
 import {LOGIN_RECHECK_MS,loginWait,runLoginRound,waitMessage} from './login-round.js';
 import {CHANNEL_URL,ACCOUNT_LOGIN_URL,loginStartUrl,matchesLaunch,frameUrl,pageSignature,
-  retireExpiredWindow,uniquePort} from './login-window.js';
+  interruptedInitialPage,retireExpiredWindow,uniquePort} from './login-window.js';
 const profilePattern=/^[a-f0-9]{32}$/i;
 const isLoginPage=page=>{
   try{return ['https://account.scm121.com','https://gyl.scm121.com'].includes(new URL(page.url).origin);}
@@ -1030,7 +1030,16 @@ export class LoginRecovery {
     if(nonce&&!/^[0-9a-f-]{36}$/.test(nonce))return null;
     const kind=initial?'initial':'verified';
     if(nonce&&active.freshLoginIntentKind!==kind)return null;
-    if(nonce&&(active.freshLoginBrowser!==browserId||active.freshLoginBrowserPid!==browserPid)){
+    const browserChanged=nonce&&(active.freshLoginBrowser!==browserId||active.freshLoginBrowserPid!==browserPid);
+    // A cold start opens Bit with a new ownership tag. Link that exact launch
+    // in one write below, without clearing the old evidence in between.
+    const rebind=browserChanged&&active.bitOpenNonce;
+    if(rebind){
+      if(!initial||!interruptedInitialPage(active)||active.bitOpenStarted!==true||active.bitOpenRejected||
+        active.bitOpenNonce===nonce||active.freshLoginBrowser===browserId||
+        !this.browserProcessExited(active.freshLoginBrowserPid))return null;
+      nonce='';
+    }else if(browserChanged){
       // A different endpoint alone is not evidence that the prior browser has
       // stopped. Never issue another request while that process may still run.
       if(!this.browserProcessExited(active.freshLoginBrowserPid))return null;
@@ -1074,11 +1083,19 @@ export class LoginRecovery {
           finally{cdp.close();}
           if(!frame?.id||!frame.loaderId||frameUrl(frame)!==matches[0].url||!await sameBrowser(browserId))return null;
         }
+        if(rebind&&(!direct||stoppedNow()||pages.some(p=>p.id!==matches[0].id&&
+          (isOwnedLoginForm(p)||matchesLaunch(p.url,active.freshLoginNonce)))||
+          pageSignature(pages)!==pageSignature(await this.pages(port))||
+          !this.browserProcessExited(active.freshLoginBrowserPid)))return null;
         await this.remember(profileId,setting.secret,{bitOpenNonce:'',bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0,
           freshLoginNonce:bitNonce,freshLoginIntentKind:kind,freshLoginBrowser:browserId,freshLoginBrowserPid:browserPid,
           freshLoginTarget:matches[0].id,freshLoginCreateStarted:true,freshLoginNavigationStarted:direct,
           freshLoginNavigationAck:direct,freshLoginFrame:frame?.id||'',freshLoginLoader:frame?.loaderId||'',freshLoginErrorFrame:'',freshLoginErrorLoader:''},
-          auth.accountKey,{expected:{bitOpenNonce:bitNonce,bitOpenStarted:true,freshLoginNonce:active.freshLoginNonce,
+          auth.accountKey,{expected:{...(rebind?{freshLoginBrowser:active.freshLoginBrowser,
+            freshLoginBrowserPid:active.freshLoginBrowserPid,freshLoginTarget:active.freshLoginTarget,
+            pendingLoginGeneration:active.pendingLoginGeneration,challengeAttempted:active.challengeAttempted,
+            loginSubmissionVersion:active.loginSubmissionVersion}:{}),
+            bitOpenNonce:bitNonce,bitOpenStarted:true,freshLoginNonce:active.freshLoginNonce,
             tabId:active.tabId,submitted:active.submitted}});
         active=await this.settings(profileId);nonce=active.freshLoginNonce;
       }else return null;

@@ -1,3 +1,4 @@
+import {interruptedInitialPage} from './login-window.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
@@ -232,13 +233,8 @@ const pageId=/^[\da-f]{32}$/i;
 const endpoint='/devtools/browser/';
 function initialForm(id,x,states){
   if(!profile.test(id)||!digest.test(x.accountKey)||x.enabled!==true||!x.secret||
-    x.submitted!==false||x.loginSubmissionVersion||x.loginRejected||x.challengeAttempted||
-    x.challengeKey||x.challengeOutcome||x.loginReopened||x.unconfirmedRetryUsed||
-    x.tabId||x.owned||x.bitClosingV1||x.bitOpenNonce||x.bitOpenStarted||x.loginWaitV1||
-    x.pendingLoginVerification!==true||!uuid.test(x.pendingLoginGeneration)||
-    x.freshLoginIntentKind!=='initial'||!uuid.test(x.freshLoginNonce)||x.freshLoginCreateStarted!==true||
-    x.freshLoginNavigationStarted!==true||x.freshLoginNavigationAck!==true||
-    x.freshLoginErrorFrame||x.freshLoginErrorLoader||
+    !interruptedInitialPage(x)||x.bitOpenNonce||x.bitOpenStarted||x.loginWaitV1||
+    !uuid.test(x.pendingLoginGeneration)||!uuid.test(x.freshLoginNonce)||
     ![x.freshLoginTarget,x.freshLoginFrame,x.freshLoginLoader].every(v=>pageId.test(v))||
     !Number.isSafeInteger(x.freshLoginBrowserPid)||x.freshLoginBrowserPid<1||
     !x.freshLoginBrowser?.startsWith(endpoint)||!uuid.test(x.freshLoginBrowser.slice(endpoint.length)))return false;

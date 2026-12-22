@@ -747,6 +747,77 @@ async function originalForm(code,windowId=profile,uid='user'){
   return Object.assign(f,{stale,requests:()=>requests});
 }
 
+async function coldStartWindow(){
+  const f=await originalForm(1006);f.pages.length=0;
+  let port=0,opens=0;
+  f.service.browserInstanceId=async()=>'/devtools/browser/new-browser';
+  f.service.browserProcessId=async()=>5678;
+  f.service.browserProcessExited=pid=>pid===4321;
+  f.service.bitService=async()=>({ports:async()=>port?{[profile]:port}:{},open:async(id,url)=>{
+    assert.equal(id,profile);opens++;f.pages.push({id:'fresh-tab-new',type:'page',url});return port=1234;
+  }});
+  return {...f,opens:()=>opens};
+}
+
+test('整机重启，原页未提交，三窗口各自恢复，同一窗口并发只使用本次比特直达页一次',async()=>{
+  const cold=await coldStartWindow(),warm=await originalForm(401,'b'.repeat(32),'other'),
+    valid=await originalForm(null,'c'.repeat(32),'valid');
+  await Promise.all([cold,warm,valid].map(async f=>{
+    const results=await Promise.all([f.service.recover(f.auth),f.service.recover(f.auth)]);
+    assert.ok(results.every(x=>x.token===(f===valid?f.stale:f.newToken)));
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:f===valid?0:1});
+    assert.equal(f.service.pending,null);
+  }));
+  assert.equal(cold.opens(),1);
+});
+
+test('重启遇旧进程、无归属/多登录页或窗口变化不填表，原进程退出后不重复开窗',async()=>{
+  for(const mode of ['old','missing','duplicate','foreign','port','concurrent']){
+    const f=await coldStartWindow(),service=f.service;
+    const bit=await service.bitService(),setting=await service.settings(profile);
+    const port=await service.openProfileForLogin({bit,profileId:profile,state:await f.store.read(),
+      auth:f.auth,setting,signal:new AbortController().signal});
+    assert.equal(port,1234);
+    if(mode==='old')service.browserProcessExited=()=>false;
+    if(mode==='missing')f.pages[0].url='https://account.scm121.com/user/login';
+    if(mode==='duplicate')f.pages.push({...f.pages[0],id:'other'});
+    if(mode==='foreign')f.pages.push({id:'other',url:loginStartUrl(setting.freshLoginNonce)});
+    if(mode==='port')bit.ports=async()=>({[profile]:port,['b'.repeat(32)]:port});
+    if(mode==='concurrent'){
+      const connect=service.connectPage;
+      service.connectPage=async(...args)=>{
+        await f.credentialsStore.update(s=>{s.autoLogin[profile].submitted=true;});
+        return connect(...args);
+      };
+    }
+    const check=()=>service.freshLoginPage({port,profileId:profile,state:f.store.readCurrent(),auth:f.auth,setting,bit,
+      signal:new AbortController().signal,initial:true});
+    if(mode==='concurrent')await assert.rejects(check);else assert.equal(await check(),null,mode);
+    assert.equal((await service.settings(profile)).freshLoginNonce,setting.freshLoginNonce);
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:0});
+    if(mode==='old'){
+      service.browserProcessExited=pid=>pid===4321;
+      assert.equal((await service.recover(f.auth)).token,f.newToken);
+      assert.equal(f.countsFresh().submits,1);
+    }
+    assert.equal(f.opens(),1);
+  }
+});
+
+test('旧页有提交、拒绝或验证记录，重启有新标签也不能覆盖旧证据',async()=>{
+  for(const patch of [{submitted:true},{loginSubmissionVersion:1},{challengeAttempted:true},
+    {loginRejected:'password'},{tabId:'old'},{freshLoginNavigationAck:false}]){
+    const f=await coldStartWindow(),bitNonce='bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb';
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{bitOpenNonce:bitNonce,bitOpenStarted:true},patch));
+    f.pages.push({id:'fresh-tab-new',type:'page',url:loginStartUrl(bitNonce)});
+    f.service.bitService=async()=>({ports:async()=>({[profile]:1234})});
+    const before=await f.service.settings(profile);
+    assert.equal(await f.invoke(true),null);
+    assert.deepEqual(await f.service.settings(profile),before);
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:0});
+  }
+});
+
 test('三窗口并发，平台已拒绝的同账号浏览器会话不挡原页首次登录，其他窗口独立',async()=>{
   const windows=await Promise.all([originalForm(1006),originalForm(null,'b'.repeat(32)),originalForm(401,'c'.repeat(32),'other')]);
   await Promise.all(windows.map(async f=>{
