@@ -116,6 +116,26 @@ class ClosureTests(unittest.TestCase):
             if not page["hasMore"]:
                 return rows
 
+    def test_ledger_reader_uses_assigned_attempt_and_verified_sku(self):
+        selected = self.item()
+        self.send(self.request([("11",[selected])]))
+        task = self.claim()
+        sku = {"librarySkuId":"sample","specIds":["A"],"merchantCodeDigest":fixture.digest("a")}
+        row = fixture.entry(shop="11", task_id=task["taskId"], version=VERSION, skus=[sku])
+        self.assertEqual(self.push([row])[1]["items"][0]["status"], "saved")
+        self.assertEqual(self.shop()[0],200)
+        self.assertEqual(self.verify(row,skuRows=[{"platformSkuId":"901","merchantCode":"a"}],
+                                     skuSnapshotComplete=True)[0],200)
+        path = "/trace/ledger?" + urlencode(dict(libraryBase=LIBRARY,after=0))
+        status, page = self.http("GET",path,self.read)
+        self.assertEqual(status,200)
+        item, = page["items"]
+        self.assertEqual((item["attemptId"],item["expectedVersion"]),(selected["attemptId"],VERSION))
+        self.assertEqual(item["platform"]["platformProductId"],row["vendorProductId"])
+        self.assertEqual(item["skuLinks"][0]["platformSkuId"],"901")
+        self.assertNotIn("merchantCode",json.dumps(page))
+        self.assertEqual(self.http("GET",path,self.read)[1],page)
+
     def test_three_stores_consumer_restart_late_verification_and_only_failed_target_retry(self):
         selected = {str(shop): self.item() for shop in (11, 12, 13)}
         request = self.request([(shop, [item]) for shop,item in selected.items()])

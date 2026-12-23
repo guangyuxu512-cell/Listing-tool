@@ -122,6 +122,26 @@ class ReceiptTests(unittest.TestCase):
             **({"candidates": {GROUP: candidates}} if candidates else {})})
         return task["taskId"]
 
+    def test_ledger_cursor_keeps_first_sequence_and_authority(self):
+        first = entry(state="unconfirmed")
+        self.assertEqual(self.put(first), ["saved"])
+        other = entry(shop="31")
+        self.assertEqual(self.push([other],worker=self.workers[2])[1]["items"][0]["status"],"saved")
+        path = "/trace/ledger?libraryBase=https%3A%2F%2Flibrary.example&after="
+        self.assertNotEqual(self.http("GET",path+"0",self.workers[0]["workerToken"])[0],200)
+        self.assertEqual(self.http("GET",path+"0&after=1",self.read)[0],400)
+        old, = self.http("GET",path+"0",self.narrow)[1]["items"]
+        self.assertEqual(old["status"],"unconfirmed")
+        self.assertNotIn("skuInputs",old)
+        self.assertNotIn("vendorProgressId",old)
+        self.assertEqual(self.put(entry(execution=first["executionId"])),["saved"])
+        self.assertEqual(self.shop()[0],200)
+        self.assertEqual(self.http("GET",path+str(old["cursor"]),self.narrow)[1]["items"],[])
+        latest, = self.http("GET",path+"0&receiptId="+old["receiptId"],self.narrow)[1]["items"]
+        self.assertEqual((latest["status"],latest["verifiedShopId"],latest["cursor"]),("vendor_success","101",old["cursor"]))
+        self.assertEqual(self.http("GET",path+"0&receiptId="+other["receiptId"],self.narrow)[1]["items"],[])
+        self.assertEqual(len(self.http("GET",path+"0",self.read)[1]["items"]),2)
+
     def test_receipt_shop_name_comes_from_its_own_window_and_is_frozen(self):
         worker = self.workers[0]
         with self.relay.connection() as db:

@@ -283,6 +283,48 @@ class ReceiptStore:
                 "workerId": saved["worker_id"], "outcome": saved["outcome"], "traceState": trace_state,
                 "platform": binding, "skuLinks": sku_links, "reporting": [dict(item) for item in report]}
 
+    def ledger_page(self, workers, params):
+        """Read-only projection. Cursor is the *first* receipt, even after reconciliation."""
+        if set(params) not in ({"libraryBase","after"}, {"libraryBase","after","receiptId"}) or any(
+                len(v) != 1 for v in params.values()):
+            raise ApiError(400, "请选择商品库和首次回执范围")
+        after = params["after"][0]
+        rid = params.get("receiptId", [None])[0]
+        if not after.isascii() or not after.isdigit() or len(after)>18 or rid is not None and not matches(HASH,rid):
+            raise ApiError(400, "回执范围无效")
+        base = library_base(params["libraryBase"][0])
+        clause = "AND r.receipt_id=?" if rid else ""
+        # Use the INTEGER PRIMARY KEY range for the forward scan. The library/product
+        # index would sort every product in the library on every idle heartbeat.
+        by_sequence = "" if rid else "NOT INDEXED"
+        args = [int(after), base, self.policy.filters(workers)] + ([rid] if rid else [])
+        with self.relay.connection() as db:
+            db.execute("BEGIN")
+            rows = db.execute(f"""SELECT r.*, a.attempt_id, a.product_version AS expected_version,
+                        s.platform_shop_id AS verified_shop
+                FROM listing_receipts r {by_sequence}
+                LEFT JOIN listing_closure_attempts a ON a.task_id=r.remote_task_id AND a.shop_id=r.shop_id
+                    AND a.product_id=r.product_id AND a.library_base=r.library_base AND a.worker_id=r.worker_id
+                LEFT JOIN listing_trace_shops s ON s.shop_id=r.shop_id
+                WHERE r.sequence>? AND r.library_base=? AND {SCOPE_SQL} {clause}
+                ORDER BY r.sequence LIMIT 17""", args)
+            items, size = [], 0
+            for row in rows:
+                body = json.loads(row["body"])
+                item = {k:body[k] for k in ("receiptId","executionId","listingTaskId","libraryBase","productId",
+                        "productVersion","groupId","jstShopId","saleType","status","submittedAt","observedAt",
+                        "vendorProductId","skuCount","reasonCode")}
+                item.update(cursor=row["sequence"], workerId=row["worker_id"],
+                            attemptId=row["attempt_id"] or body["executionId"], expectedVersion=row["expected_version"],
+                            verifiedShopId=row["verified_shop"], platform=json.loads(row["binding"] or "null"),
+                            skuLinks=list(json.loads(row["sku_links"]).values()))
+                length = len(encoded(item).encode("utf8"))
+                if len(items)==16 or items and size+length>1500000:
+                    return {"items":items,"more":True}
+                size += length
+                items.append(item)
+            return {"items":items,"more":False}
+
     def query(self, workers, params, *, pending=False):
         allowed = {"receiptId", "libraryBase", "productId", "platformShopId", "platformProductId", "after", "limit"}
         if set(params) - allowed or any(len(values) != 1 for values in params.values()):
