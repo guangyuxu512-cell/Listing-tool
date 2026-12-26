@@ -6,8 +6,13 @@ import {tmpdir} from 'node:os';
 import {startDesktop} from '../main.js';
 import {createStoreChecks} from './checks.mjs';
 import {photoPipeline} from '../preview/inspect.mjs';
+import {stationLogRoot} from './station-log-root.mjs';
 
 const diagnostic=process.argv.includes('--mac-self-test');
+// Finder launches do not inherit the manager's environment. Never borrow a different station.
+const route=diagnostic?null:stationLogRoot(app.getPath('appData'),process.env.SIYU_GUARD_DATA_ROOT);
+if(route)process.env.SIYU_GUARD_DATA_ROOT=route;
+else delete process.env.SIYU_GUARD_DATA_ROOT;
 const data=diagnostic?mkdtempSync(path.join(tmpdir(),'siyu-mac-test-')):path.join(app.getPath('appData'),'cn.siyu.listing.mac','desktop-v1');
 mkdirSync(data,{recursive:true,mode:0o700});
 
