@@ -328,7 +328,11 @@
       </div>
       <div class="p-5 space-y-4 text-[13px] max-h-[65vh] overflow-y-auto">
         <section class="space-y-2"><div class="flex justify-between"><h4 class="font-semibold text-slate-800">平台账号</h4><span id="vendor-status" class="text-xs text-slate-500"></span></div>
-          <div class="flex gap-2"><select id="bit-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs outline-none"><option value="">选择比特窗口</option></select><button id="refresh-profiles" class="settings-button">刷新</button><button id="vendor-connect" class="settings-primary">读取登录</button></div>
+          <div id="bit-group-field" class="space-y-1.5">
+            <label class="block text-xs text-slate-600" for="bit-group">窗口分组</label>
+            <select id="bit-group" class="saas-select w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-blue-500"><option value="">全部分组</option></select>
+          </div>
+          <div class="flex gap-2"><select aria-label="比特窗口" id="bit-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs outline-none"><option value="">选择比特窗口</option></select><button id="refresh-profiles" class="settings-button">刷新</button><button id="vendor-connect" class="settings-primary">读取登录</button></div>
           <button type="button" class="settings-button" data-login-for="bit-profile" data-preview>打开平台登录页</button>
         </section>
         <details class="border-t border-slate-100 pt-3"><summary class="text-xs font-semibold text-slate-600 cursor-pointer">自动登录 <span id="auto-login-status" class="font-normal"></span></summary>
@@ -357,7 +361,11 @@
   <div id="add-account-modal" class="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 hidden items-center justify-center p-4">
     <div class="bg-white w-full max-w-sm rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
       <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between"><h3 class="text-[15px] font-bold text-slate-900">添加比特窗口</h3><button id="btn-close-add-account" type="button" class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"><i data-lucide="x" class="w-4 h-4"></i></button></div>
-      <div class="p-5 space-y-3 text-[13px]"><label class="block text-xs font-semibold text-slate-600 mb-1.5" for="new-account-profile">比特窗口</label><div class="flex gap-2"><select id="new-account-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"><option value="">选择比特窗口</option></select><button id="refresh-add-profiles" class="settings-button">刷新</button></div><button type="button" class="settings-button" data-login-for="new-account-profile" data-preview>打开平台登录页</button><p id="add-account-status" class="text-xs text-slate-500" role="status"></p></div>
+      <div class="p-5 space-y-3 text-[13px]">
+        <div><label class="block text-xs font-semibold text-slate-600 mb-1.5" for="new-account-group">窗口分组</label>
+          <select id="new-account-group" class="saas-select w-full h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"><option value="">全部分组</option></select>
+        </div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1.5" for="new-account-profile">比特窗口</label><div class="flex gap-2"><select id="new-account-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"><option value="">选择比特窗口</option></select><button id="refresh-add-profiles" class="settings-button">刷新</button></div><button type="button" class="settings-button" data-login-for="new-account-profile" data-preview>打开平台登录页</button><p id="add-account-status" class="text-xs text-slate-500" role="status"></p></div>
       <div class="px-5 py-3 bg-slate-50 border-t border-slate-100 flex justify-end gap-2"><button id="btn-cancel-add-account" class="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-200/60 cursor-pointer">取消</button><button id="btn-confirm-add-account" class="px-4 py-1.5 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 cursor-pointer">添加</button></div>
     </div>
   </div>

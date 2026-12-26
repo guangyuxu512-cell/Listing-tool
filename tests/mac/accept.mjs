@@ -71,7 +71,8 @@ async function render(){
   const {ipcMain}=require('electron');
   const shops=['示例店铺','晨光家居','微风百货','山间小店','小筑生活'].map((name,i)=>({id:String(i+1),name,enabled:true}));
   const sample={
-    profiles:[{id:'one',name:'模拟窗口',seq:1,running:true}],
+    profiles:[{id:'one',name:'模拟窗口',seq:1,running:true,groupId:'first',groupName:'店铺运营'},
+      {id:'two',name:'模拟窗口',seq:2,running:false,groupId:'next',groupName:'选品采集'}],
     connect:{config:{profileId:'one',profileName:'1 号 · 模拟窗口',accountVersion:'a',hasVendor:true},revision:'a',shops},
     products:{history:[],items:[{key:'s',product:'sample1',title:'竹木便携餐具套装',code:'CY-316'},{key:'a',product:'sample2',title:'陶瓷双耳碗',code:'CY-204'}]},
     check:{product:'sample1',state:'checked',at:new Date().toISOString(),report:{title:'竹木便携餐具套装',shop:'示例店铺',skuCount:4,
@@ -86,13 +87,18 @@ async function render(){
   const js=code=>wc.webContents.executeJavaScript(code);
   const wait=async code=>{for(let i=0;i<50;i++){if(await js(code))return;await pause(100);}throw Error('view not ready: '+code);};
   const capture=async name=>{
-    await pause(600);
+    wc.webContents.invalidate();
+    await pause(700);
+    await wc.webContents.capturePage();
+    await pause(220);
     const snapshot=await wc.webContents.capturePage();
     fs.writeFileSync(path.join(dir,name+'.png'),snapshot.resize({width:1176}).toPNG());
   };
-  await wait('$("bit-profile").options.length===2');
+  await wait('$("bit-profile").options.length===3');
   await js('$("btn-open-settings").click()');
-  await wait('$("bit-profile").options.length===2');
+  await wait('$("bit-profile").options.length===3');
+  await js('$("bit-group").value="id:first";$("bit-group").dispatchEvent(new Event("change"))');
+  assert.equal(await js('$("bit-profile").options.length'),2);
   await js('$("bit-profile").value="one";$("vendor-connect").click()');
   await wait('document.querySelectorAll("tr[data-shop]").length===5');
   await js('document.querySelector("[data-action=read]").click()');
@@ -105,6 +111,14 @@ async function render(){
   await capture('mac-simulation');
   await js('$("btn-drawer-done").click()');
   await capture('mac-shops');
+  await js('document.querySelector("[data-action=add-tab]").click()');
+  await wait('$("new-account-group").options.length===3');
+  await js('$("new-account-group").value="id:next";$("new-account-group").dispatchEvent(new Event("change"));$("new-account-profile").value="two"');
+  assert.ok(await js('$("new-account-profile").options.length===2&&$("bit-group").value==="id:first"'));
+  assert.ok(await js('$("add-account-modal").getBoundingClientRect().height>0 && $("new-account-group").offsetWidth>200'));
+  await capture('mac-groups');
+  await js('$("btn-cancel-add-account").click()');
+
   await js('document.querySelector("[data-product-choice]").selectedIndex=1;document.querySelector("[data-product-choice]").dispatchEvent(new Event("change",{bubbles:true}))');
   assert.ok(await js('!document.querySelector("tr[data-shop]").textContent.includes("21 / 21")'));
   for(const [width,height] of [[1176,788],[920,640]]){
@@ -117,7 +131,7 @@ async function render(){
   await js('$("btn-reset-filters").click(); document.querySelector("[data-tab-id]").click()');
   await wait('!$("empty-account-workspace").classList.contains("hidden")');
   assert.ok(await js('document.querySelector("header h1").textContent==="思余上架" && !!document.querySelector("header img").naturalWidth'));
-  assert.deepEqual(demo,['profiles','profiles','connect','products','check']);
+  assert.deepEqual(demo,['profiles','profiles','connect','products','check','profiles']);
   details.ui={schema:'demo',actions:demo,checked:true};
   ipcMain.removeHandler('mac-read');
   wc.destroy();

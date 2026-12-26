@@ -59,7 +59,7 @@ function applyConfig(config,clearLogin=false){
   $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
   if(preview){
     $('concurrency-indicator').textContent=config.profileName||'等待连接';
-    $('bit-profile').value=config.profileId||'';
+    primaryPicker.choose(config.profileId||'');
     return;
   }
   if(clearLogin||changed&&!firstRead){
@@ -80,10 +80,13 @@ function applyConfig(config,clearLogin=false){
   $('remote-toggle').textContent=config.awaitingRemote?'启用 AI 接单':config.remote?.enabled?'停用':'启用';
   const bound=config.boundProfileId;
   $('bit-profile').disabled=!!bound;
+  $('bit-group-field').hidden=!!bound;
   $('refresh-profiles').hidden=!!bound;
   if(bound)$('bit-profile').innerHTML=C.option(bound,config.profileName||'当前比特窗口',bound);
 }
 const profileRequests=new WeakMap();
+const primaryPicker=C.profilePicker($('bit-group'),$('bit-profile'));
+const addPicker=C.profilePicker($('new-account-group'),$('new-account-profile'));
 async function profiles(select){
   if(select.disabled)return;
   const request=call(publisher.windows);
@@ -91,10 +94,8 @@ async function profiles(select){
   const list=await request;
   if(select.disabled||profileRequests.get(select)!==request)return;
   const primary=select.id==='bit-profile';
-  const current=select.value||(primary?state.config.profileId:'');
-  const saved=primary&&state.config.profileId&&!list.some(w=>w.id===state.config.profileId)
-    ?C.option(state.config.profileId,state.config.profileName||'当前比特窗口',current):'';
-  select.innerHTML=C.option('','选择比特窗口','')+saved+list.map(w=>C.option(w.id,(w.seq!=null?w.seq+' 号':'比特窗口')+(w.name?' · '+w.name:'')+(w.running?'（已打开）':''),current)).join('');
+  const prior=primary&&state.config.profileId?{id:state.config.profileId,name:state.config.profileName}:null;
+  (primary?primaryPicker:addPicker).update(list,prior);
 }
 function mergeShops(items,config=state.config){
   const old=state.shops,next=new Map(),chosen=new Set(config.shopIds||[]);

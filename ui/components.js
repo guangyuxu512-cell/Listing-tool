@@ -46,5 +46,45 @@
       <td class="py-3.5 px-3"><select data-field="saleType" class="${selectClass}" ${disabled?'disabled':''}>${modes.map(([v,l])=>option(v,l,settings.saleType)).join('')}</select></td>
       <td class="py-3.5 pl-3 pr-5 text-right whitespace-nowrap"><div class="inline-flex items-center justify-end gap-1.5">${action}</div></td>`;
   }
-  window.ListingComponents={esc,active,option,badge,tab,filterPill,progress,storeRow};
+  // A group is only a view filter. Only the explicit window ID goes to the host.
+  function profilePicker(group,select){
+    let rows=[],saved;
+    const key=w=>w.groupId?'id:'+w.groupId:w.groupName?'name:'+w.groupName:'none';
+    function show(current){
+      const shown=group.value?rows.filter(row=>key(row)===group.value):rows;
+      const prior=!group.value&&saved&&!rows.some(w=>w.id===saved.id)
+        ?option(saved.id,saved.name||'当前比特窗口',current):'';
+      select.innerHTML=option('','选择比特窗口',current)+prior+shown.map(w=>option(w.id,
+        (w.seq!=null?w.seq+' 号':'比特窗口')+(w.name?' · '+w.name:'')+(w.running?'（已打开）':''),current)).join('');
+      if(!select.value)select.selectedIndex=0;
+    }
+    group.onchange=()=>show(select.value);
+    return {
+      update(list,preferred){
+        const current=select.value||(!group.value&&preferred?.id)||'';
+        const last=group.value,groups=new Map();
+        rows=list;saved=preferred;
+        for(const row of list){
+          const id=key(row);
+          const entry=groups.get(id)||{id,name:row.groupName||(row.groupId?'未命名分组':'未分组'),count:0};
+          entry.count++;
+          groups.set(id,entry);
+        }
+        const sorted=[...groups.values()].sort((a,b)=>a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
+        const seen=new Map();
+        group.innerHTML=option('','全部分组（'+list.length+'）',last)+sorted.map(entry=>{
+          const n=(seen.get(entry.name)||0)+1;
+          seen.set(entry.name,n);
+          return option(entry.id,entry.name+(n>1?' · '+n:'')+'（'+entry.count+'）',last);
+        }).join('');
+        // An old group or a window moved out of this group: require a new explicit choice.
+        show(last&&!groups.has(last)?'':current);
+      },
+      choose(id){
+        if(!rows.some(row=>row.id===id&&key(row)===group.value))group.value='';
+        show(id);
+      }
+    };
+  }
+  window.ListingComponents={profilePicker,esc,active,option,badge,tab,filterPill,progress,storeRow};
 })();

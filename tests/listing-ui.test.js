@@ -18,6 +18,42 @@ function fixture(t,setup){
   return window;
 }
 
+test('两个比特分组选择器独立，重名、无组、切换与窗口移组不误选，不触发登录',async t=>{
+  const a='a'.repeat(32),b='b'.repeat(32);
+  let list=[{id:a,groupId:'g1',groupName:'运营',seq:15},{id:b,groupId:'g2',groupName:'运营',seq:41},
+    {id:'c',seq:69},{id:'d',groupId:'g2',groupName:'运营',seq:70,name:'<b>示例</b>'}];
+  let connects=0;
+  const w=fixture(t,api=>{
+    api.windows=async()=>({ok:true,data:list});
+    api.vendorConnect=api.openProfile=async()=>{connects++;return {ok:false};};
+  });
+  const el=id=>w.document.getElementById(id);
+  const set=(id,value)=>{el(id).value=value;el(id).dispatchEvent(new w.Event('change'));};
+  await until(()=>w.document.querySelector('[data-action=add-tab]'));
+  el('btn-open-settings').click();
+  await until(()=>el('bit-group').options.length===4);
+  assert.equal(el('bit-profile').value,a);
+  set('bit-group','id:g1');assert.equal(el('bit-profile').value,a);
+  w.document.querySelector('[data-action=add-tab]').click();
+  await until(()=>el('new-account-group').options.length===4);
+  const add=el('new-account-profile');
+  assert.match(el('new-account-group').textContent,/全部分组（4）/);
+  set('new-account-group','id:g2');
+  assert.deepEqual(Array.from(add.options,x=>x.value),['',b,'d']);
+  assert.equal(add.querySelector('b'),null);
+  add.value=b;
+  el('refresh-add-profiles').click();await delay();assert.equal(add.value,b);
+  set('new-account-group','none');assert.equal(add.value,'');
+  assert.equal(add.options[1].value,'c');
+  set('new-account-group','id:g2');add.value=b;
+  list=list.map(row=>row.id===b?{...row,groupId:'g1'}:row);
+  el('refresh-add-profiles').click();await until(()=>add.options.length===2);
+  assert.equal(add.value,'');assert.equal(el('bit-profile').value,a);
+  add.value='d';list=list.filter(row=>row.id!=='d');
+  el('refresh-add-profiles').click();await until(()=>el('new-account-group').value==='');
+  assert.equal(add.value,'');assert.equal(connects,0);
+});
+
 test('远程接单未开启时，照常加载分组、店铺、任务和定时刷新，启用接单不重复加载',async t=>{
   const profileId='c'.repeat(32),calls=[];
   const cfg={boundProfileId:profileId,profileId,profileName:'41 号',accountVersion:'r1',hasVendor:true,hasCloudToken:true,

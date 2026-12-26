@@ -21,7 +21,7 @@ export class PreviewWorkspace {
     const rows=await this.bit.listWindows();
     const ports=await this.bit.ports();
     this.windows=new Map(rows.map(w=>[profileRef(w.id),w]));
-    return Array.from(this.windows,([key,w])=>({key,seq:w.seq,name:w.name,online:!!ports[w.id]}))
+    return Array.from(this.windows,([key,w])=>({key,seq:w.seq,name:w.name,groupId:w.groupId,groupName:w.groupName,online:!!ports[w.id]}))
       .sort((a,b)=>Number(b.online)-Number(a.online)||a.seq-b.seq);
   }
   window(key){

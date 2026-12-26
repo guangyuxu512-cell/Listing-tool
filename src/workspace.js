@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
-import {BitBrowserService} from './bitbrowser-service.ts';
+import {BitBrowserService,profileOption} from './bitbrowser-service.ts';
 import {uniquePort} from './login-window.js';
 import {VendorSession} from './vendor.js';
 import {LoginRecovery,hasPendingLoginVerification,isInMemoryLoginPending,loginObservationEpoch,clearExpiredLogin,
@@ -612,7 +612,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   register('windows', async () => {
     const bit = await bitService();
     const [windows, ports] = await Promise.all([bit.listWindows(),bit.ports()]);
-    return windows.map(item => ({id:item.id,name:item.name,seq:item.seq,running:!!ports[item.id]}));
+    return windows.map(item => profileOption(item,!!ports[item.id]));
   });
   register('open-profile', async input => {
     const id = String(input.profileId || '');

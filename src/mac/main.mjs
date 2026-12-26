@@ -4,7 +4,7 @@ import {mkdirSync,mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {PreviewWorkspace} from '../preview/workspace.mjs';
-import {BitBrowserService} from '../bitbrowser-service.ts';
+import {BitBrowserService,profileOption} from '../bitbrowser-service.ts';
 import {photoPipeline} from '../preview/inspect.mjs';
 
 app.setName('思余上架');
@@ -33,7 +33,21 @@ function create(){
           const image=document.querySelector('header img');
           if(!image||!image.naturalWidth||document.title!=='思余上架'||typeof window.bindPublishing!=='undefined')throw Error('UI mismatch');
           while(profile.options.length<2)await new Promise(resolve=>setTimeout(resolve,100));
-          return {version:(await window.publisher.version()).data,windows:profile.options.length-1,
+          const groups=document.getElementById('bit-group');
+          const windows=profile.options.length-1;
+          document.querySelector('[data-action="add-tab"]').click();
+          const other=document.getElementById('new-account-profile');
+          const picker=document.getElementById('new-account-group');
+          while(other.options.length<2)await new Promise(resolve=>setTimeout(resolve,100));
+          const counts=[];
+          for(const group of Array.from(picker.options).slice(1)){
+            picker.value=group.value;
+            picker.dispatchEvent(new Event('change'));
+            counts.push(other.options.length-1);
+          }
+          if(profile.options.length-1!==windows||groups.value||groups.options.length!==picker.options.length||
+            counts.reduce((n,x)=>n+x,0)!==windows||other.value)throw Error('profile group mismatch');
+          return {version:(await window.publisher.version()).data,windows,groups:counts.length,counts,
             submit:typeof window.publisher.storeStart,connected:!!document.querySelector('#bit-profile option[value]:not([value=""])')};
         })()`);
         console.log('SIYU_MAC_CHECK '+JSON.stringify({...checks,arch:process.arch}));
@@ -55,7 +69,7 @@ else{
       if(!['profiles','open','connect','products','check'].includes(action))throw new Error('只支持查询');
       try{
         const rows=await work[action](value);
-        const data=action==='profiles'?rows.map(({key,seq,name,online})=>({id:key,name,seq,running:online})):rows;
+        const data=action==='profiles'?rows.map(row=>profileOption({...row,id:row.key},row.online)):rows;
         return {ok:true,data};
       }
       catch(error){
