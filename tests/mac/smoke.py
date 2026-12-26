@@ -35,6 +35,7 @@ finally:
  command('hdiutil','detach',mount)
 command('codesign','--verify','--deep','--strict',program)
 metadata=plistlib.loads((program/'Contents/Info.plist').read_bytes())
+assert metadata.get('LSUIElement') is True
 assert metadata['CFBundleShortVersionString']==want['version'] and metadata['CFBundleVersion']==str(want['build'])
 assert metadata['CFBundleDisplayName']=='思余上架' and metadata['CFBundleName']==metadata['CFBundleExecutable']
 helper=metadata['CFBundleName']+' Helper'

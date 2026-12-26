@@ -1,4 +1,5 @@
-import {app,Menu,nativeImage,WebContentsView} from 'electron';
+import {app,Menu,nativeImage,Tray,WebContentsView} from 'electron';
+import {installMenu,windowShortcut} from './menu.mjs';
 import path from 'node:path';
 import {mkdirSync,mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -13,13 +14,17 @@ mkdirSync(data,{recursive:true,mode:0o700});
 startDesktop({
   diagnostic,
   checks:createStoreChecks(data,photoPipeline({nativeImage,WebContentsView})),
-  windowOptions:{frame:true,titleBarStyle:'hiddenInset',trafficLightPosition:{x:21,y:20},show:!diagnostic},
+  windowOptions:{frame:true,titleBarStyle:'hiddenInset',trafficLightPosition:{x:21,y:20},show:false},
+  attachMenu:diagnostic?null:(win,actions)=>installMenu({app,Menu,nativeImage,Tray},win,actions),
+  bindWindowKeys(contents,win){
+    if(!diagnostic)contents.on('before-input-event',(event,input)=>windowShortcut(app,win,event,input));
+  },
   initialize(){
     app.setName('思余上架');
     app.setPath('userData',data);
     app.setPath('sessionData',data);
+    app.dock?.hide();
     if(diagnostic){
-      app.dock?.hide();
       app.setPath('logs',data);
       setTimeout(()=>app.exit(2),45000).unref();
     }

@@ -45,7 +45,7 @@ resources=contents/'Resources'
 # Electron uses CFBundleName to resolve <name> Helper.app at startup.
 plist(contents/'Info.plist',CFBundleIdentifier=pkg['bundleId'],CFBundleName=name,CFBundleDisplayName=pkg['productName'],
       CFBundleExecutable=name,CFBundleShortVersionString=ver,CFBundleVersion=str(pkg['build']),CFBundleIconFile='Siyu.icns',
-      LSApplicationCategoryType='public.app-category.business',NSHumanReadableCopyright=pkg['productName'])
+      LSUIElement=True,LSApplicationCategoryType='public.app-category.business',NSHumanReadableCopyright=pkg['productName'])
 for helper in (contents/'Frameworks').glob('Electron Helper*.app'):
     old=helper.stem
     new=old.replace('Electron',name,1)

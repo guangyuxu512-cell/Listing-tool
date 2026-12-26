@@ -168,6 +168,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   try{watchdogWindows?.register(boundProfile?.id||store.data.vendor.profileId,
     store.data.vendor.profileName||boundProfile?.name);}catch{}
   registerIpc(workspace);
+  mac?.bindWindowKeys?.(view.webContents,rootWindow);
   view.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   view.webContents.on('will-navigate',event=>event.preventDefault());
   view.webContents.once('did-finish-load',()=>{workspace.startRemote(view.webContents);tabs.notify();mac?.loaded(view.webContents,id);});
@@ -181,9 +182,8 @@ function createWindow(){
     webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
   rootWindow=win;win.on('resize',sizeViews);
   let closing=false,confirmed=false;
-  win.on('close',event=>{
-    if(confirmed)return;
-    event.preventDefault();if(closing)return;closing=true;
+  const requestQuit=()=>{
+    if(closing)return;closing=true;
     Promise.resolve().then(async()=>{
       const closed=await closeWorkspaces({items:()=>[...tabs.items.values()],confirm:async()=>{
         const result=await dialog.showMessageBox(win,{type:'info',buttons:['继续运行','停止并关闭'],defaultId:0,cancelId:0,
@@ -199,10 +199,18 @@ function createWindow(){
       confirmed=true;win.close();
     }).catch(async error=>{
       if(watchdogActivity?.updating)watchdogActivity.updating=false;
+      if(mac)showWindow();
       if(error?.code==='FEEDBACK_UNSAVED')await dialog.showMessageBox(win,{type:'warning',buttons:['知道了'],
         message:'上架反馈尚未保存，请恢复存储后再关闭软件。'});
       else console.error(safeMessage(error));
     }).finally(()=>{closing=false;});
+  };
+  const background=mac?.attachMenu?.(win,{show:showWindow,requestQuit,
+    active:()=>[...tabs.items.values()].filter(item=>item.workspace.busy).length});
+  win.on('close',event=>{
+    if(confirmed)return;
+    event.preventDefault();
+    if(background)win.hide();else requestQuit();
   });
   win.on('closed',()=>{
     for(const item of tabs.items.values()){
