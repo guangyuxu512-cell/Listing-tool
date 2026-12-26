@@ -1,18 +1,8 @@
-import {identity, liveBrowserFetch} from "./live-fetch.js";
+import {readSessionState} from './vendor-read.js';
+import {liveBrowserFetch} from "./live-fetch.js";
 import {CdpConnection, listTargets, createTargetPage} from "./cdp.js";
 
 import {CHANNEL_URL} from './login-window.js';
-
-async function readSessionState(cdp) {
-  const cookies = await cdp.send("Network.getCookies", {urls:["https://gyl.scm121.com"]});
-  const tokens = [...new Set((cookies.cookies || []).filter((cookie) => cookie.name === "DISTRYBUTION_TOKEN")
-    .map((cookie) => cookie.value).filter(Boolean))];
-  if (!tokens.length) { const error = new Error("未找到聚水潭登录状态，请在该窗口登录"); error.code="AUTH"; throw error; }
-  if (tokens.length > 1) { const error = new Error("发现多个不同的聚水潭登录状态，请核对当前窗口"); error.code="AUTH"; throw error; }
-  const token = tokens[0];
-  const env = await cdp.evaluate("(() => ({origin:location.origin,gwfp:localStorage.getItem('gwfp')||'',version:window.__APP_VERSION__||''}))()");
-  return {token, env, account: identity(token)};
-}
 
 const ALLOWED_PATHS = new Set([
   "/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList",

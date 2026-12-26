@@ -1,0 +1,140 @@
+// This lab harness is never included in the .app or the disk image.
+import {app,nativeImage,WebContentsView,BrowserWindow} from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import {crc32} from 'node:zlib';
+import assert from 'node:assert/strict';
+import {BitBrowserService} from '../../src/bitbrowser-service.ts';
+import {MacWorkspace} from '../workspace.mjs';
+import {photoPipeline} from '../inspect.mjs';
+import {LocalBook} from '../ledger.mjs';
+
+const root=fs.realpathSync(process.env.LISTING_MAC_ROOT);
+const work=fs.mkdtempSync(path.join(root,'tmp','qa-'));
+app.setPath('appData',work);
+app.setPath('userData',work);
+app.setPath('sessionData',work);
+app.setPath('logs',work);
+app.dock?.hide();
+const dir=path.join(root,'evidence');
+const observed=[];
+const pipeline=photoPipeline({nativeImage,WebContentsView});
+const bit=new BitBrowserService();
+const workspace=new MacWorkspace(path.join(work,'live'),pipeline,{bit,observe:(route,status)=>observed.push([route,status])});
+const details={arch:process.arch,electron:process.versions.electron,observed};
+const field=process.env.LISTING_MAC_QA||'offline';
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+async function exercise(){
+  const book=new LocalBook(path.join(work,'mock'));
+  const mock={type:'simulation',binding:'mock-window',account:'mock-account',product:'test',request:'1'};
+  let submitted=0,queries=0;
+  const results=new Map();
+  const tasks=Array.from({length:16},(_,i)=>({...mock,shop:String(i)}));
+  const run=async task=>{
+    submitted++;const row={...task,state:'confirmed'};results.set(task.id,row);
+    if(task.shop==='0'){await pause(120);throw Error('connection lost');}
+    return row;
+  };
+  const replies=await Promise.allSettled([...tasks,tasks[3]].map(t=>book.perform(t,{run})));
+  assert.equal(replies.filter(x=>x.status==='rejected').length,1);
+  const after=new LocalBook(path.join(work,'mock'));
+  for(const t of tasks){
+    const res=await after.perform(t,{run,lookup:async t=>{queries++;return results.get(t.id);}});
+    assert.equal(res.state,'confirmed');
+  }
+  assert.equal(submitted,16);assert.equal(queries,1);
+  details.sim={shops:tasks.length,mockWrites:submitted,queries};
+  const width=1500,height=1480;
+  const raw=Buffer.alloc(width*height*4);
+  let seed=17;
+  for(let i=0;i<raw.length;i+=4){
+    seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;
+    raw.writeUInt32LE((seed|0xff000000)>>>0,i);
+  }
+  const png=nativeImage.createFromBitmap(raw,{width,height}).toPNG();
+  const text=Buffer.from('tEXtComment\0acTL');
+  const note=Buffer.alloc(text.length+8);
+  note.writeUInt32BE(text.length-4);text.copy(note,4);note.writeUInt32BE(crc32(text),note.length-4);
+  const image=Buffer.concat([png.subarray(0,33),note,png.subarray(33)]);
+  assert.ok(image.includes('acTL'));
+  const large=await pipeline(image);
+  assert.ok(large.changed&&large.bytes<4800000);
+  const small=await pipeline(nativeImage.createFromBitmap(raw,{width,height}).resize({width:660}).toJPEG(86));
+  assert.ok(!small.changed&&small.bytes===small.original);
+  details.images=[large,small];
+}
+async function render(){
+  const wc=new BrowserWindow({width:1176,height:788,show:false,webPreferences:{
+    preload:path.resolve(__dirname,'../app/preload.cjs'),nodeIntegration:false,sandbox:true,contextIsolation:true}});
+  const demo=[];
+  const {ipcMain}=require('electron');
+  ipcMain.handle('mac-read',async(_e,action,args)=>{
+    demo.push(action);
+    if(action==='version')return '0.1.0';
+    if(action==='profiles')return [{key:'one',name:'模拟窗口',seq:1,online:true}];
+    if(action==='connect')return {revision:'a',shops:[{id:'1',name:'示例店铺'}]};
+    if(action==='products')return {history:[],items:[{key:'s',title:'竹木便携餐具套装',code:'CY-316'},{key:'a',title:'陶瓷双耳碗',code:'CY-204'}]};
+    if(action==='check')return {state:'checked',at:new Date().toISOString(),report:{title:'竹木便携餐具套装',shop:'示例店铺',skuCount:4,
+      mainCount:5,detailCount:12,skuPictureCount:4,freightCount:2,category:'模拟类目',issues:[],warnings:[],photos:{verified:21,total:21,changed:1,largest:3483340,errors:[]}}};
+    throw Error('unexpected IPC');
+  });
+  await wc.loadFile(path.resolve(__dirname,'../app/index.html'));
+  const js=code=>wc.webContents.executeJavaScript(code);
+  const wait=async code=>{for(let i=0;i<40;i++){if(await js(code))return;await pause(100);}throw Error('view not ready');};
+  await wait('document.querySelector("#profile").options.length===2');
+  await js('document.getElementById("profile").value="one";document.getElementById("profile").dispatchEvent(new Event("change"));document.getElementById("connect").click()');
+  await wait('!document.querySelector("#read").disabled');
+  await js('document.querySelector("#read").click()');
+  await wait('document.querySelectorAll("#rows>button").length===2');
+  await js('document.querySelector("#rows button").click();document.querySelector("#check").click()');
+  await wait('document.querySelector("#report").textContent.includes("未提交")');
+  await pause(350);
+  const snapshot=await wc.webContents.capturePage();
+  fs.writeFileSync(path.join(dir,'mac-simulation.png'),snapshot.resize({width:1176}).toPNG());
+  for(const [width,height] of [[1176,788],[920,640]]){
+    wc.setContentSize(width,height);await pause(160);
+    assert.ok(await js('document.documentElement.scrollWidth<=innerWidth && document.querySelector("#check").getBoundingClientRect().bottom<=innerHeight'));
+  }
+  await js('document.querySelector("#history").click()');
+  await wait('document.querySelector("#report button")!==null');
+  assert.deepEqual([...demo].sort(),['version','profiles','connect','products','check'].sort());
+  details.ui={schema:'demo',actions:demo,checked:true};
+  ipcMain.removeHandler('mac-read');
+  wc.destroy();
+}
+async function acceptance(){
+  const profiles=await workspace.profiles();
+  details.profileCount=profiles.length;
+  details.open=profiles.filter(p=>p.online).map(x=>x.seq);
+  if(field==='inventory')return;
+  const profile=profiles.find(p=>String(p.seq)===process.env.LISTING_MAC_BIT);
+  if(!profile)throw Error('没有所选比特窗口');
+  if(field==='open')return workspace.open(profile.key);
+  if(field!=='read'||!profile.online)throw Error('需先打开指定比特窗口');
+  const session=await workspace.connect(profile.key);
+  const shop=process.env.LISTING_MAC_SHOP ?session.shops.find(s=>s.name===process.env.LISTING_MAC_SHOP):session.shops[0];
+  if(!shop)throw Error('指定店铺不在可用列表');
+  details.shop=shop.name;
+  const input={revision:session.revision,shop:shop.id,page:1};
+  const page=await workspace.products(input);
+  details.available=page.items.length;
+  if(!page.items.length)throw Error('分销列表为空');
+  const {report}=await workspace.check({...input,item:page.items[0].key});
+  details.readback={...report,issues:report.issues.map(x=>x.slice(0,140)),warnings:report.warnings.length};
+}
+app.on('window-all-closed',()=>{});
+app.whenReady().then(async()=>{
+  if(field==='offline'){await exercise();await render();}
+  else await acceptance();
+}).then(()=>finish(0),error=>{
+  const m=String(error.message);
+  details.failure=/^[\u4e00-\u9fff]/.test(m)&&!/(https?:|cookie|token|[a-zA-Z0-9_-]{26})/i.test(m)?m.slice(0,140):error.name;
+  details.frame=String(error.stack).split('\n').filter(s=>s.includes('accept.cjs:')).slice(0,2).map(s=>s.match(/\d+:\d+/)?.[0]);
+  finish(1);
+});
+function finish(code){
+  details.exit=code;
+  fs.writeFileSync(path.join(dir,field+'.json'),JSON.stringify(details,null,2),{mode:0o600});
+  console.log('SIYU_MAC_RESULT '+JSON.stringify(details));app.exit(code);
+}

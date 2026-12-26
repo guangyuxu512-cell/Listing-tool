@@ -1,0 +1,12 @@
+{
+  "name": "siyu-jst-mac",
+  "productName": "思余上架",
+  "version": "0.1.0",
+  "build": 1,
+  "private": true,
+  "main": "main.cjs",
+  "type": "module",
+  "bundleId": "cn.siyu.listing.mac",
+  "electron": "45.8.2",
+  "arm64ZipSha256": "4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e"
+}
