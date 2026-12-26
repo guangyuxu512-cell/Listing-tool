@@ -7,6 +7,7 @@ function fixture(){
   const app=new EventEmitter(),win=new EventEmitter(),events=[];
   const record=what=>()=>events.push(what);
   app.getName=()=>'思余上架';app.getVersion=()=>'test';
+  app.setActivationPolicy=value=>events.push(value);
   app.quit=()=>app.emit('before-quit',{preventDefault:record('defer')});
   win.close=record('close');
   const icon={sizes:[],addRepresentation({scaleFactor,buffer}){this.sizes.push([scaleFactor,buffer.height]);},
@@ -32,6 +33,16 @@ test('Mac 菜单图标固定 18 点，打开和重新激活只显示原窗口',(
     tray.items.find(i=>i.label==='打开思余上架').click();
   }
   app.emit('activate');assert.deepEqual(events,['show','show','show']);
+});
+test('主窗口切走和最小化都保留 Dock，关窗回菜单栏，重开恢复 Dock',()=>{
+  const {win,events}=fixture();
+  assert.deepEqual(events,[]);
+  win.emit('show');win.emit('blur');win.emit('minimize');win.emit('restore');
+  assert.deepEqual(events,['regular']);
+  win.emit('close');win.emit('hide');
+  assert.deepEqual(events,['regular','accessory']);
+  win.emit('show');
+  assert.deepEqual(events,['regular','accessory','regular']);
 });
 test('退出通过原工作区收尾，取消后仍可重开，实际关闭才移除菜单',()=>{
   const {app,win,events,tray}=fixture();

@@ -31,6 +31,9 @@ export function installMenu({app,Menu,nativeImage,Tray},win,{show,requestQuit,ac
   };
   app.on('before-quit',beforeQuit);
   app.on('activate',show);
+  // Closing the main window hides it. Losing focus or minimizing must keep it switchable.
+  win.on('show',()=>app.setActivationPolicy('regular'));
+  win.on('close',()=>app.setActivationPolicy('accessory'));
   win.once('closed',()=>{
     app.off('before-quit',beforeQuit);
     app.off('activate',show);
