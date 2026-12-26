@@ -1,13 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {stationLogRoot} from '../src/mac/station-log-root.mjs';
 
 test('Finder and manager use one matching route, with no required credentials',()=>{
-  const dir=mkdtempSync(join(tmpdir(),'listing-station-'));
+  const dir=realpathSync.native(mkdtempSync(join(tmpdir(),'listing-station-')));
   function add(id,deviceId=id){
     const root=join(dir,'店群工作站','data','workstation',id);
     mkdirSync(join(root,'execution-v1'),{recursive:true});
