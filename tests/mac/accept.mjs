@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {BitBrowserService} from '../../src/bitbrowser-service.ts';
 import {VendorSession} from '../../src/vendor.js';
 import {listShops,listFreight} from '../../src/shops.js';
+import {LoginRecovery} from '../../src/login-recovery.js';
 import {uniquePort} from '../../src/login-window.js';
 import {VendorApi} from '../../src/vendor-api.js';
 import {createHash} from 'node:crypto';
@@ -97,6 +98,7 @@ async function render(){
   };
   for(const action of Object.keys(sample))ipcMain.handle('publisher:'+action,async(_e,args)=>{
     demo.push(action);
+    if(action==='shops'&&demo.filter(name=>name==='shops').length===1)return {ok:false,error:'登录验证未完成'};
     if(action==='store-start'){
       assert.equal(args.targets.length,1);
       assert.equal(args.targets[0].groupId,'g1');assert.equal(args.targets[0].freightId,'1');
@@ -114,7 +116,24 @@ async function render(){
     const snapshot=await wc.webContents.capturePage();
     fs.writeFileSync(path.join(dir,name+'.png'),snapshot.resize({width:1176}).toPNG());
   };
+  await wait('$("toast-container").textContent.includes("登录验证未完成")');
+  const observe=sessionStatus=>wc.webContents.send('publisher:tabs',{activeId:'one',tabs:[
+    {...sample['tab-list'].tabs[0],sessionStatus},{id:'two',title:'2 号 · 模拟窗口',sessionStatus:'valid'}]});
+  observe('needs_verification');
+  await wait('document.querySelector(\'[data-tab="one"]\').textContent.includes("待验证")');
+  assert.ok(await js('!document.querySelector(\'[data-tab="two"]\').textContent.includes("待验证")'));
+  assert.ok(await js('$("empty-state").textContent.includes("完成平台验证") && $("btn-reset-filters").hidden'));
+  await capture('mac-verification');
+  wc.webContents.send('publisher:login-state',{status:'登录已恢复，验证待确认'});
+  await wait('$("auto-login-status").textContent.includes("验证待确认")');
+  assert.equal(demo.filter(name=>name==='shops').length,1);
+  observe('valid');
+  wc.webContents.send('publisher:login-state',{status:'登录已恢复'});
   await wait('document.querySelectorAll("tr[data-shop]").length===5 && document.querySelector("[data-field=freightId]").value==="1"');
+  assert.ok(await js('!$("account-tabs-list").textContent.includes("待验证")'));
+  assert.equal(demo.filter(name=>name==='store-tasks').length,1);
+  assert.ok(!demo.includes('store-start'));
+  details.loginResume={simulated:true,onlyCurrentTab:true,starts:0};
   const template='document.querySelector("[data-field=freightId]")';
   const refresh='document.querySelector("[data-action=refresh-freight]")';
   const layout=async()=>{
@@ -138,7 +157,7 @@ async function render(){
   await wait(template+'.options.length===3 && !'+refresh+'.disabled');
   assert.equal(await js(template+'.value'),'1');
   assert.equal(demo.filter(name=>name==='freight').length,2);
-  assert.equal(demo.filter(name=>name==='shops').length,1);
+  assert.equal(demo.filter(name=>name==='shops').length,2);
   assert.deepEqual(await layout(),details.layout[0]);
   await capture('mac-freight');
   await js('$("btn-open-settings").click()');
@@ -214,6 +233,14 @@ async function acceptance(){
     bit.resetCache();
     assert.ok(uniquePort(await bit.ports(),w.id,ports[w.id]));
     assert.ok((await session.freshAuth()).accountKey===login.account);
+    // Exercise the recovery service's authenticated read against this existing
+    // profile only. Do not start recovery, open tabs, or persist its session.
+    const recovery=new LoginRecovery({fetchDirect:read});
+    const confirmed=await recovery.readCandidate(ports[w.id],auth);
+    assert.ok(confirmed?.token&&confirmed.accountKey===login.account&&confirmed.token===auth.token);
+    bit.resetCache();
+    assert.ok(uniquePort(await bit.ports(),w.id,ports[w.id]));
+    details.confirmedExistingSession=true;
     details.match=true;details.profile=w.seq;details.enabled=shops.filter(s=>s.enabled).length;
     details.freight=freight.items.length;
   }finally{session.close();}

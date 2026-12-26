@@ -99,7 +99,7 @@ function mergeShops(items,config=state.config){
   for(const [id,prior] of old)if(!next.has(id)&&active(prior))next.set(id,{...prior,enabled:false});
   state.shops=next;renderAll();
 }
-let refreshingShops;
+let refreshingShops,missingShops;
 async function refreshShopsInBackground(){
   if(refreshingShops===generation||vendorRead||!state.config.hasVendor)return;
   const expected=refreshingShops=generation;
@@ -110,13 +110,27 @@ async function refreshShopsInBackground(){
       return !prior||prior.name!==String(row.name||row.id)||prior.enabled!==!!row.enabled;})||
       [...state.shops].some(([id,shop])=>!ids.has(id)&&!active(shop));
     if(changed)mergeShops(rows);
+    if(missingShops===expected){
+      missingShops=undefined;
+      await loadTaskState();
+      if(expected===generation)await loadSavedFreight();
+    }
   }catch{}finally{if(refreshingShops===expected)refreshingShops=undefined;}
 }
 async function loadShops(force=false){
   const expected=generation;
-  const [shops,config]=await Promise.all([call(publisher.shops,{force}),call(publisher.config)]);
-  if(expected!==generation||vendorRead||config.profileId!==state.config.profileId||config.accountVersion!==state.config.accountVersion)return;
-  applyConfig(config);mergeShops(shops,config);
+  // A Mac shop read doesn't change settings. Reapplying a snapshot from the
+  // start of the read could overwrite a newer login event.
+  const [shops,config]=await Promise.all([call(publisher.shops,{force}),preview?null:call(publisher.config)]).catch(error=>{
+    if(preview&&expected===generation){missingShops=expected;renderEmptyState();}
+    throw error;
+  });
+  if(expected!==generation||vendorRead)return;
+  if(config){
+    if(config.profileId!==state.config.profileId||config.accountVersion!==state.config.accountVersion)return;
+    applyConfig(config);
+  }
+  mergeShops(shops);
 }
 let groupRead=0;
 async function loadGroups(){
@@ -201,7 +215,27 @@ function renderRows(){
   const list=[...state.shops.values()].filter(isFiltered);
   $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview,state.freightRequests.has(shop.id))).join('');
   $('empty-state').classList.toggle('hidden',list.length>0);
-  $('empty-state').querySelector('p').textContent=state.shops.size?'未找到匹配的店铺任务':'请先连接上架平台';
+  renderEmptyState();
+}
+function renderEmptyState(){
+  const [title,help]=$('empty-state').querySelectorAll('p');
+  const filtered=state.shops.size>0;
+  const status=state.tabs.tabs.find(tab=>tab.id===state.tabs.activeId)?.sessionStatus;
+  const prompt=preview&&!filtered&&status==='needs_verification';
+  const expired=preview&&!filtered&&status==='expired';
+  if(prompt){
+    title.textContent='请在当前比特窗口完成平台验证';
+    help.textContent='验证完成后将自动核对账号并读取店铺';
+  }else if(expired){
+    title.textContent='当前窗口登录已失效';
+    help.textContent=state.config.autoLogin?.enabled?'请在连接设置中查看自动登录状态':'请在连接设置中读取登录或启用自动登录';
+  }else{
+    title.textContent=filtered?'未找到匹配的店铺任务':preview&&state.config.hasVendor?
+      missingShops===generation?'店铺读取未完成，稍后自动刷新':'暂无店铺':'请先连接上架平台';
+    help.textContent='尝试切换状态筛选条件或清空搜索关键词';
+  }
+  help.hidden=preview&&!filtered&&!prompt&&!expired;
+  $('btn-reset-filters').hidden=preview&&!filtered;
 }
 function renderSummary(){
   const visible=[...state.shops.values()].filter(isFiltered).filter(s=>s.enabled&&!active(s)),number=visible.filter(s=>s.checked).length;
@@ -292,7 +326,7 @@ $('btn-confirm-add-account').onclick=async function(){
   };
   for(const [id,action] of [['btn-minimize','minimize'],['btn-toggle-maximize','maximize'],['btn-close-window','close']])$(id).onclick=()=>void call(publisher.windowControl,{action}).catch(handleError);
 
-  publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();icons();});
+  publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();if(preview&&!state.shops.size)renderEmptyState();icons();});
   publisher.onStoreTask(event=>{
     const shop=state.shops.get(String(event.shopId));if(!shop)return;
     if(shop.task&&shop.task.id!==event.id&&active(shop))return;
@@ -308,13 +342,20 @@ $('btn-confirm-add-account').onclick=async function(){
     if(state.drawerShop===shop.id)void drawer.refresh(shop).catch(handleError);
   });
   publisher.onVerification(event=>{if(event.state==='resolved')toast('验证完成，继续处理');else if(event.state==='cooldown')toast('上架平台限频，等待后继续');else if(['waiting','automatic'].includes(event.state))toast('上架平台安全验证处理中');});
-  publisher.onLoginState(event=>{if(typeof event?.status==='string')showLogin(event.status);});
+  publisher.onLoginState(event=>{
+    if(typeof event?.status!=='string')return;
+    showLogin(event.status);
+    if(event.status==='登录已恢复'&&missingShops===generation)void refreshShopsInBackground();
+  });
   publisher.onFeedback(event=>{if(event.attention)toast(event.message||'结果回写需处理','error');});
   publisher.onRemoteState(event=>{if(event?.installationStatus!==undefined)$('remote-status').textContent=event.installationStatus;
     if(event?.error)toast(event.error,'error');});
   setInterval(()=>{void refreshShopsInBackground();},60000);
 }
 
+async function loadSavedFreight(){
+  await Promise.allSettled(selected().map(shop=>actions.loadFreight(shop)));renderAll();
+}
 async function loadConnections(){
     const jobs=[];
     if(state.config.hasCloudToken)jobs.push(loadGroups());
@@ -322,8 +363,7 @@ async function loadConnections(){
     else if(state.config.boundProfileId)jobs.push(connectVendor(state.config.boundProfileId));
     else jobs.push(profiles($('bit-profile')));
     const results=await Promise.allSettled(jobs);for(const result of results)if(result.status==='rejected')handleError(result.reason);
-    const saved=[...state.shops.values()].filter(shop=>shop.checked&&shop.enabled&&!active(shop));
-    await Promise.allSettled(saved.map(shop=>actions.loadFreight(shop)));renderAll();
+    await loadSavedFreight();
 }
 (async()=>{
   try{

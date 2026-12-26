@@ -49,7 +49,7 @@ let publishCoordinator,watchdogActivity,watchdogWindows;
 const sessionProbeQueue=new PQueue({concurrency:1,interval:1000,intervalCap:1});
 const tabs=new WorkspaceTabs(snapshot=>{
   for(const {view} of tabs.items.values())if(!view.webContents.isDestroyed())view.webContents.send('publisher:tabs',snapshot);
-});
+},mac?id=>watchdogWindows?.status(id):undefined);
 let rootWindow=null,rootStore,dataRoot,legacyOwner,ipcRegistered=false,autoEnrollment=null;
 const engineDirectory=path.join(__dirname,'engine');
 const templatePath=path.join(engineDirectory,'shelves_target.json');
@@ -296,7 +296,7 @@ app.whenReady().then(async()=>{
     }finally{clearInterval(keepAlive);}
     app.quit();return;
   }
-  try {watchdogWindows=new WatchdogWindows(processIdentity);}
+  try {watchdogWindows=new WatchdogWindows({...processIdentity,onStatusChange:mac?()=>tabs.notify():undefined});}
   catch {watchdogWindows=null;console.error('窗口状态暂无法上报看门狗');}
   publishCoordinator=new PublishingCoordinator({activity:watchdogActivity});
   if(!mac)autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});

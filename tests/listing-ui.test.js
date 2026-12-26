@@ -451,3 +451,87 @@ test('切换账号后旧店运费刷新迟到，不能覆盖同店号的新账�
   assert.equal(template().value,'9');assert.doesNotMatch(template().textContent,/旧账号/);
   assert.ok(!w.mockUI.calls.some(([name])=>['shopSettings','storeStart'].includes(name)));
 });
+
+test('Mac 首次读店遇到验证，同窗确认后自动补齐店铺、任务与已选模板，不能开任务',async t=>{
+  let reads=0,tasks=0,templates=0;
+  const w=fixture(t,api=>{
+    api.checkOnly=true;
+    const shops=api.shops,storeTasks=api.storeTasks,freight=api.freight;
+    api.shops=async input=>++reads===1?{ok:false,error:'登录验证未完成'}:shops(input);
+    api.storeTasks=async()=>{tasks++;return storeTasks();};
+    api.freight=async args=>{templates++;return freight(args);};
+  });
+  const emit=status=>w.mockUI.emit('onLoginState',{status});
+  await until(()=>w.document.querySelector('#toast-container').textContent.includes('验证未完成'));
+  emit('等待聚水潭登录验证');emit('登录已恢复，验证待确认');await delay();
+  assert.equal(reads,1);
+  emit('登录已恢复');emit('登录已恢复');
+  await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4&&tasks===1&&templates===1);
+  assert.equal(reads,2);
+  assert.equal(w.mockUI.calls.some(([name])=>['vendorConnect','autoLogin','storeStart','remoteEnable'].includes(name)),false);
+});
+
+test('Mac 登录恢复中迟到的首次店铺响应不覆盖新登录状态',async t=>{
+  let done;
+  const w=fixture(t,api=>{
+    api.checkOnly=true;
+    const shops=api.shops;api.shops=()=>new Promise(resolve=>{done=()=>resolve(shops());});
+  });
+  await until(()=>done);
+  w.mockUI.emit('onLoginState',{status:'等待聚水潭登录验证'});done();
+  await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  assert.equal(w.document.getElementById('auto-login-status').textContent,'等待聚水潭登录验证');
+});
+
+test('Mac 标签只在对应窗口显示验证，去掉提示不能触发登录或切换窗口',async t=>{
+  const w=fixture(t,api=>{api.checkOnly=true;});
+  await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  const status=sessionStatus=>w.mockUI.emit('onTabs',{activeId:'a',tabs:[
+    {id:'a',title:'15 号'},{id:'b',title:'69 号',sessionStatus}]});
+  const tab=id=>w.document.querySelector('[data-tab="'+id+'"]');
+  status('needs_verification');
+  assert.match(tab('b').textContent,/待验证/);
+  assert.doesNotMatch(tab('a').textContent,/待验证/);
+  status('expired');assert.match(tab('b').textContent,/登录失效/);
+  for(const value of ['unknown','valid']){
+    status(value);assert.doesNotMatch(tab('b').textContent,/待验证|登录失效/);
+  }
+  assert.equal(w.mockUI.calls.some(([name])=>['vendorConnect','tabSwitch','autoLogin'].includes(name)),false);
+});
+
+test('Mac 验证期间空列表不误导重连，切换账号和旧请求返回不把原店铺写入新窗',async t=>{
+  let finish,reads=0;
+  const original='a'.repeat(32);
+  const w=fixture(t,api=>{
+    api.checkOnly=true;
+    const cfg=api.config,shops=api.shops;
+    api.shops=async input=>{
+      if(++reads===1)return {ok:false,error:'验证等待'};
+      return new Promise(resolve=>{finish=()=>resolve(shops(input));});
+    };
+    api.vendorConnect=async()=>({ok:true,data:{
+      config:{...(await cfg()).data,profileId:'b'.repeat(32),profileName:'新窗口',accountVersion:'new'},
+      shops:[{id:'999',name:'新店铺',enabled:true}]}
+    });
+  });
+  await until(()=>w.document.querySelector('#toast-container').textContent.includes('验证等待'));
+  const empty=w.document.getElementById('empty-state');
+  const set=(id,status)=>w.mockUI.emit('onTabs',{activeId:id,tabs:[
+    {id:original,title:'69 号',sessionStatus:status},{id:'other',title:'其他',sessionStatus:'valid'}]});
+  set(original,'needs_verification');
+  assert.match(empty.textContent,/完成平台验证/);
+  assert.ok(w.document.getElementById('btn-reset-filters').hidden);
+  set('other','valid');assert.doesNotMatch(empty.textContent,/完成平台验证/);
+  set(original,'expired');assert.match(empty.textContent,/登录已失效/);
+  set(original,'valid');w.mockUI.emit('onLoginState',{status:'登录已恢复'});
+  await until(()=>finish);
+  w.document.getElementById('btn-open-settings').click();
+  const select=w.document.getElementById('bit-profile');
+  await until(()=>select.querySelector('option[value="'+'b'.repeat(32)+'"]'));
+  select.value='b'.repeat(32);
+  w.document.getElementById('vendor-connect').click();
+  await until(()=>w.document.querySelector('tr[data-shop="999"]'));
+  finish();await delay();
+  assert.equal(w.document.querySelectorAll('tr[data-shop]').length,1);
+  assert.ok(w.document.querySelector('tr[data-shop="999"]'));
+});

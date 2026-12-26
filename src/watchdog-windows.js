@@ -9,12 +9,13 @@ const statuses = new Set(['valid', 'expired', 'needs_verification', 'unknown']);
 // Previous process snapshots are deliberately not loaded as fresh evidence.
 export class WatchdogWindows {
   constructor({directory, processId = process.pid, processStartedAt, executablePath = process.execPath,
-    write = writeFileAtomic.sync}) {
+    write = writeFileAtomic.sync, onStatusChange}) {
     if (!Number.isSafeInteger(processId) || processId <= 0 || !Number.isFinite(processStartedAt) ||
         processStartedAt <= 0 || !path.isAbsolute(executablePath)) throw new Error('进程身份无效');
     this.file = path.join(directory, 'watchdog-windows.json');
     this.identity = {version:1, processId, processStartedAt, executablePath};
     this.write = write;
+    this.onStatusChange = onStatusChange;
     this.windows = new Map();
     this.persist();
   }
@@ -36,6 +37,8 @@ export class WatchdogWindows {
     return true;
   }
 
+  status(id) { return this.windows.get(String(id || '').toLowerCase())?.status; }
+
   observe(id, status, observedAt) {
     const profileId = String(id || '').toLowerCase();
     const previous = this.windows.get(profileId);
@@ -47,6 +50,7 @@ export class WatchdogWindows {
     this.windows.set(profileId, {...previous, status, observedAt});
     this.persist();
     if(previous.status!==status){
+      this.onStatusChange?.();
       const outcome={valid:'ok',expired:'expired',needs_verification:'verify',unknown:'pending'}[status];
       executionLog('listing-tool','session',outcome,{windowId:profileId},outcome==='ok'?undefined:
         outcome==='pending'?'unconfirmed':outcome);
@@ -57,6 +61,7 @@ export class WatchdogWindows {
   remove(id) {
     if (!this.windows.delete(String(id || '').toLowerCase())) return false;
     this.persist();
+    this.onStatusChange?.();
     return true;
   }
 }

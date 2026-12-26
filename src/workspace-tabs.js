@@ -11,7 +11,7 @@ export function savedTabProfiles(layout){
 }
 
 export class WorkspaceTabs {
-  constructor(onChange=()=>{}){this.items=new Map();this.activeId='';this.onChange=onChange;}
+  constructor(onChange=()=>{},sessionStatus){this.sessionStatus=sessionStatus;this.items=new Map();this.activeId='';this.onChange=onChange;}
   add(id,record){
     if(this.items.has(id))throw new Error('工作区已存在');
     const profileId=String(record.profileId||'').toLowerCase();
@@ -51,7 +51,10 @@ export class WorkspaceTabs {
     if(Number.isSafeInteger(runningCount)&&runningCount>=0)item.runningCount=runningCount;
     this.notify();
   }
-  snapshot(){return {activeId:this.activeId,tabs:[...this.items.values()].filter(item=>item.visible).map(({id,title,shopCount,runningCount})=>
-    ({id,title:title||'聚水潭账号',shopCount,runningCount}))};}
+  snapshot(){return {activeId:this.activeId,tabs:[...this.items.values()].filter(item=>item.visible).map(({id,title,profileId,shopCount,runningCount})=>{
+    const row={id,title:title||'聚水潭账号',shopCount,runningCount};
+    if(this.sessionStatus)row.sessionStatus=this.sessionStatus(profileId);
+    return row;
+  })};}
   notify(){this.onChange(this.snapshot());}
 }

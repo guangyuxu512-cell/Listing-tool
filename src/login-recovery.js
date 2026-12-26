@@ -225,7 +225,7 @@ async function browserJson(port,path){
 // submission or a disappearing challenge as proof that the account is usable.
 export class LoginRecovery {
   constructor({store,credentialsStore,bitService,onStatus=()=>{},onChallengeObservation=()=>{},notify=()=>{},activity=null,
-    allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,
+    allowLegacyRenderRetry=()=>false,consumeLegacyRenderRetry=()=>false,boundProfileId='',requireLegacyReservation=false,confirmAfterRecovery=false,
     openSession=port=>VendorSession.open(port,{existingOnly:true}),windowBusy=()=>false,fetchDirect=fetch,wait=delay,renderWait=delay,now=Date.now,runSliderAttempt,
     isSliderWorkerIdle=sliderWorkersIdle,loginEvents=null,failureScenes=null,windowInUse,
     probeChallenge=loginChallengeSnapshot,verifyChallenge=verifyLoginChallenge}){
@@ -238,7 +238,7 @@ export class LoginRecovery {
     this.windowInUse=windowInUse||(()=>this.windowBusy());
     this.windowRelease=new BitWindowRelease(this);
     this.rejectedProbe=null;
-    this.verificationProbe=null;
+    this.verificationProbe=null;this.confirmAfterRecovery=confirmAfterRecovery;
   }
 
   setStatus(status,observation){
@@ -339,13 +339,15 @@ export class LoginRecovery {
     this.setStatus('');
   }
 
-  async checkExpired(){
+  async checkExpired({confirmOnly}={}){
     try{
       const state=await this.store.read(),id=String(state.vendor?.profileId||'');
       let setting=await this.settings(id);
       if(!setting||!state.vendor?.secret||this.pending)return;
       const saved=JSON.parse(this.store.decrypt(state.vendor.secret));
       const account=identity(saved.token);
+      if(confirmOnly&&(this.closed||id!==confirmOnly.profileId||saved.token!==confirmOnly.token||
+        account.key!==setting.accountKey||!setting.enabled||setting.secret!==confirmOnly.secret))return;
       if(loginPersistenceFailures.has(pendingKey(id,account.key))&&!hasPendingLoginVerification(setting,this.now())){
         const epoch=loginObservationEpoch(id,account.key);
         await this.remember(id,setting.secret,{pendingLoginVerification:true,pendingLoginVerificationAt:this.now(),pendingLoginGeneration:randomUUID()},account.key,
@@ -359,7 +361,7 @@ export class LoginRecovery {
         this.verificationProbe=probe;
         void probe.catch(()=>{}).finally(()=>{if(this.verificationProbe===probe)this.verificationProbe=null;});
       }
-      if(!setting.enabled||!setting.secret)return;
+      if(confirmOnly||!setting.enabled||!setting.secret)return;
       const waiting=loginWait(setting,this.now());
       if(waiting){this.setStatus(waitMessage(waiting.kind));return;}
       const evidence=this.expiredEvidence,observedExpired=!!evidence&&evidence.profileId===id&&
@@ -440,11 +442,12 @@ export class LoginRecovery {
     catch(error){this.setStatus('看门狗状态无法保存，自动登录未启动');throw error;}
     this.windowRelease.cancel();
     const controller=new AbortController();this.controller=controller;this.pendingProfile=profileId;this.pendingAccount=auth.accountKey;
-    let work;
+    let work,recovered;
     try{
       work=runLoginRound(controller,progress=>this.run({state,auth,profileId,setting,signal:controller.signal,progress}));
       this.pending=work;
-      return await work;
+      recovered=await work;
+      return recovered;
     }
     catch(error){
       if(error?.loginTimeout){
@@ -475,6 +478,10 @@ export class LoginRecovery {
       if(this.pending===work){this.pending=null;this.pendingProfile='';this.pendingAccount='';}
       if(this.controller===controller){this.controller=null;this.switchingWindow=false;this.rejectedCandidate=null;}
       finishActivity?.();
+      // Start the existing read-only confirmation as soon as the recovery releases
+      // this profile. It must never start a new login or take another profile's turn.
+      if(this.confirmAfterRecovery&&recovered?.token&&!this.closed)
+        void this.checkExpired({confirmOnly:{profileId,token:recovered.token,secret:setting.secret}});
     }
   }
 

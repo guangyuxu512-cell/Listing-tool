@@ -186,6 +186,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const taskBusy=()=>!!(runner||preflightRunning||starting||connecting||autoResumePending);
   const listingBusy=()=>taskBusy()||!!(localTasks.busy||remoteAgent?.executions?.size);
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,loginEvents,failureScenes,
+    confirmAfterRecovery:!!checks,
     // A background catalogue read prevents closing Bit, but can overlap a read-only shop check.
     windowBusy:()=>listingBusy()||!!carrierPreparation.active,
     windowInUse:()=>connecting,
