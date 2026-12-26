@@ -12,3 +12,9 @@ test('仅在本机能确认没有遗留验证组件时允许补偿',async()=>{
   }
   assert.equal(await sliderWorkersIdle({platform:'linux'}),false);
 });
+test('macOS 用 pgrep 确认无遗留验证组件',async()=>{
+  const run=(program,args,options,callback)=>{assert.equal(program,'pgrep');callback(Object.assign(new Error('none'),{code:1}),'');};
+  assert.equal(await sliderWorkersIdle({platform:'darwin',run}),true);
+  const busy=(p,a,o,cb)=>cb(null,'123\n');
+  assert.equal(await sliderWorkersIdle({platform:'darwin',run:busy}),false);
+});

@@ -66,6 +66,11 @@ fonts=sorted((src/'app/ui/fonts').glob('*.woff2'))
 if len(fonts)!=8: raise SystemExit('Missing UI fonts')
 (target/'ui/fonts').mkdir(parents=True)
 files=['package.json','preload.cjs','main.cjs']+['ui/'+name for name in ui]+['ui/fonts/'+p.name for p in fonts]
+slider=src/'app/engine/jst-slider'
+if slider.is_file():
+    (target/'engine').mkdir()
+    shutil.copyfile(slider,target/'engine/jst-slider')
+    os.chmod(target/'engine/jst-slider',0o755)
 for filename in files:
     shutil.copyfile(src/'app'/filename,target/filename)
     if sha(src/'app'/filename)!=sha(target/filename): raise SystemExit('application copy mismatch')

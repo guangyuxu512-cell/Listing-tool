@@ -156,7 +156,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
     buildPayload:mac?undefined:buildPayload,checks:mac?.checks,
     watchdogActivity,watchdogWindows,sessionProbeQueue,legacyRenderRetryPermit:legacyRetryPermit,reviewMode,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
-    runSliderAttempt:mac?undefined:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
+    runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,process.platform==='win32'?'jst-slider.exe':'jst-slider'),input),
     carrierPreparationEnabled:!mac,autoEnrollment,
     encodeImage:(source,signal)=>encodeListingImage(WebContentsView,source,signal),
     publisherScript:mac||process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
@@ -290,7 +290,7 @@ app.whenReady().then(async()=>{
         makeBitService:store=>async()=>{const state=await store.read();
           return new BitBrowserService(()=>({port:state.bit.port,token:state.bit.key?store.decrypt(state.bit.key):null}));},
         makeRecovery:options=>new LoginRecovery(options),
-        runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
+        runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,process.platform==='win32'?'jst-slider.exe':'jst-slider'),input),
         onStatus:status=>console.log('LOGIN_MAINTENANCE_STATUS='+safeMessage(status))});
       console.log('LOGIN_MAINTENANCE_RESULT=authenticated');
     }finally{clearInterval(keepAlive);}
