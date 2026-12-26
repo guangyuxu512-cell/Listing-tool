@@ -335,3 +335,119 @@ test('关闭比特标签不发送停止任务，并且最后一个标签可再�
   w.document.querySelector('[data-action="add-tab"]').click();
   await until(()=>!w.document.querySelector('#add-account-modal').classList.contains('hidden'));
 });
+
+test('空闲店铺只显示未开始，运行中保留进度，店名和模板名只能作为文字',async t=>{
+  const w=fixture(t,api=>{
+    const shops=api.shops;
+    api.shops=async()=>{const list=await shops();list.data[1].name='两字" <img src=1>';return list;};
+    const freight=api.freight;
+    api.freight=async data=>{const resp=await freight(data);resp.data.items[0].name='模板 </option><script>1</script>';return resp;};
+  });
+  const doc=w.document;
+  await until(()=>doc.querySelector('[data-shop="1002"] [data-field="freightId"]')?.value==='2002');
+  const idle=doc.querySelector('[data-shop="1002"]'),running=doc.querySelector('[data-shop="1001"]');
+  assert.equal(idle.querySelector('span[title]').title,'两字" <img src=1>');
+  assert.equal(idle.querySelectorAll('img,script').length,0);
+  assert.equal(idle.querySelector('[data-field=freightId]').selectedOptions[0].textContent,'模板 </option><script>1</script>');
+  assert.equal(idle.cells[0].textContent.match(/未开始/g)?.length,1);
+  assert.doesNotMatch(doc.getElementById('store-table-body').textContent,/等待启动/);
+  assert.ok(!idle.querySelector('[data-progress-bar]'));
+  assert.equal(running.querySelector('[data-progress-text]').textContent,'62/100');
+  assert.ok(running.querySelector('[data-action="refresh-freight"]').disabled);
+});
+
+test('刷新只请求当前店，保留已选 ID，更新名称和批量列表，未保存的其他店输入不被打断',async t=>{
+  const ids=[],w=fixture(t,api=>{
+    const fetch=api.freight;
+    api.freight=async input=>{
+      ids.push(input.shopId);
+      if(ids.length===1)return fetch(input);
+      return {ok:true,data:{defaultId:'3',items:[{id:'3',name:'新增模板'},{id:'2002',name:'已改名'}]}};
+    };
+    api.vendorConnect=()=>assert.fail('刷新不应重新连接账号');
+  });
+  const doc=w.document,find=sel=>doc.querySelector('[data-shop="1002"] '+sel);
+  await until(()=>find('[data-field=freightId]')?.value==='2002');
+  const other=doc.querySelector('[data-shop="1003"] [data-field=count]');
+  other.value='89';
+  find('[data-action=refresh-freight]').click();
+  await until(()=>find('[data-field=freightId]').options.length===3);
+  assert.equal(find('[data-field=freightId]').selectedOptions[0].textContent,'已改名');
+  assert.equal(find('[data-field=freightId]').value,'2002');
+  assert.equal(other.isConnected,true);
+  assert.equal(other.value,'89');
+  assert.deepEqual(ids,['1002','1002']);
+  doc.getElementById('btn-batch-fill').click();
+  await until(()=>doc.getElementById('batch-template').textContent.includes('新增模板'));
+  assert.equal(ids.length,2);
+  const select=find('[data-field=freightId]');
+  select.value='3';select.dispatchEvent(new w.Event('change',{bubbles:true}));
+  await until(()=>w.mockUI.calls.some(([method,data])=>method==='shopSettings'&&data.shopId==='1002'&&data.freightId==='3'));
+  assert.ok(!w.mockUI.calls.some(([method])=>method==='storeStart'));
+});
+
+test('刷新失败保留原选项，重试删除模板时即使存在新默认模板也不擅自替换',async t=>{
+  let times=0;
+  const w=fixture(t,api=>{
+    const first=api.freight;
+    api.freight=async input=>++times===1?first(input):times===2?{ok:false,error:'网络异常'}:
+      {ok:true,data:{defaultId:'4',items:[{id:'4',name:'新默认模板'}]}};
+  });
+  const doc=w.document,select=()=>doc.querySelector('[data-shop="1002"] [data-field=freightId]');
+  await until(()=>select()?.value==='2002');
+  const button=doc.querySelector('[data-shop="1002"] [data-action=refresh-freight]');
+  button.click();
+  await until(()=>doc.getElementById('toast-container').textContent.includes('网络异常'));
+  assert.equal(select().value,'2002');assert.equal(button.disabled,false);
+  assert.ok(!w.mockUI.calls.some(([name])=>name==='shopSettings'));
+  button.click();
+  await until(()=>select().value===''&&!button.disabled);
+  assert.match(select().textContent,/新默认模板/);
+  assert.ok(w.mockUI.calls.some(([name,p])=>name==='shopSettings'&&p.shopId==='1002'&&p.freightId===''&&p.groupId==='g2'&&p.count==='300'));
+  assert.match(doc.getElementById('toast-container').textContent,/重新选择/);
+  assert.equal(times,3);
+});
+
+test('刷新的双击合并，同店启动等最新响应，不影响其他店，空列表不使用旧模板',async t=>{
+  let finish,count=0;
+  const w=fixture(t,api=>{
+    const first=api.freight;
+    api.freight=input=>input.shopId==='1002'&&++count>1?
+      new Promise(resolve=>{finish=()=>resolve({ok:true,data:{items:[],defaultId:''}});}):first(input);
+  });
+  const cell=(id,sel)=>w.document.querySelector('[data-shop="'+id+'"] '+sel);
+  await until(()=>cell('1002','[data-field=freightId]')?.value==='2002');
+  const refresh=cell('1002','[data-action=refresh-freight]');
+  refresh.click();refresh.click();assert.equal(refresh.getAttribute('aria-busy'),'true');
+  cell('1002','[data-action=start]').click();
+  cell('1003','[data-action=refresh-freight]').click();
+  await until(()=>cell('1003','[data-field=freightId]').value==='2003');
+  assert.equal(count,2);
+  assert.ok(!w.mockUI.calls.some(([name])=>name==='storeStart'));
+  await w.mockRefreshShops();
+  finish();
+  await until(()=>cell('1002','[data-field=freightId]').value===''&&!cell('1002','[data-action=refresh-freight]').disabled);
+  await delay();
+  assert.equal(cell('1002','[data-field=freightId]').options.length,1);
+  assert.ok(!w.mockUI.calls.some(([name])=>name==='storeStart'));
+});
+
+test('切换账号后旧店运费刷新迟到，不能覆盖同店号的新账号模板',async t=>{
+  let finish,n=0;
+  const {w,select,connect}=switchingTab(t,api=>{
+    const orig=api.freight;
+    api.freight=input=>{
+      if(input.shopId!=='1002'||++n===1)return orig(input);
+      if(n===2)return new Promise(resolve=>{finish=()=>resolve({ok:true,data:{defaultId:'8',items:[{id:'8',name:'旧账号模板'}]}});});
+      return Promise.resolve({ok:true,data:{defaultId:'9',items:[{id:'9',name:'新账号模板'}]}});
+    };
+  });
+  const template=()=>w.document.querySelector('[data-shop="1002"] [data-field=freightId]');
+  const refresh=()=>w.document.querySelector('[data-shop="1002"] [data-action=refresh-freight]').click();
+  await until(()=>template()?.value==='2002');
+  refresh();await until(()=>!!finish);
+  await select();await connect();refresh();await until(()=>template().value==='9');
+  finish();await delay();
+  assert.equal(template().value,'9');assert.doesNotMatch(template().textContent,/旧账号/);
+  assert.ok(!w.mockUI.calls.some(([name])=>['shopSettings','storeStart'].includes(name)));
+});

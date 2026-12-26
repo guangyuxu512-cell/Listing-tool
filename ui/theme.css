@@ -21,6 +21,11 @@ body {
       padding-right: 2rem;
     }
 
+    @media (prefers-reduced-motion: no-preference) {
+      [data-action="refresh-freight"][aria-busy="true"] svg { animation: freight-refresh 1s linear infinite; }
+      @keyframes freight-refresh { to { transform: rotate(360deg); } }
+    }
+
     /* 自定义 Checkbox */
     .saas-checkbox {
       appearance: none;

@@ -1,20 +1,41 @@
 // Shared store form, batch settings and per-shop actions. The host owns execution.
 window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,renderAll,
   modal,handleError,toast,active,selected,isFiltered})=>{
-  async function loadFreight(shop){
-    if(shop.freight)return shop.freight;
+  function renderFreight(shop,loading){
+    const row=document.querySelector(`tr[data-shop="${CSS.escape(shop.id)}"]`);
+    if(!row)return;
+    const button=row.querySelector('[data-action="refresh-freight"]');
+    button.disabled=loading||active(shop)||!shop.enabled;
+    button.setAttribute('aria-busy',String(loading));
+    if(!loading)row.querySelector('[data-field="freightId"]').innerHTML=C.freightOptions(shop);
+  }
+  async function loadFreight(shop,{refresh=false}={}){
     if(state.freightRequests.has(shop.id))return state.freightRequests.get(shop.id);
+    if(shop.freight&&!refresh)return shop.freight;
     const expected=revision();
+    renderFreight(shop,true);
     const request=(async()=>{
       const result=await call(publisher.freight,{shopId:shop.id});
       checkCurrent(expected);
       const current=state.shops.get(shop.id);
-      if(current&&current.settings===shop.settings)current.freight=result;
-      shop.freight=result;
-      const valid=result.items.some(item=>String(item.id)===String(shop.settings.freightId));
-      if(!valid)shop.settings.freightId=result.defaultId&&result.items.some(item=>String(item.id)===String(result.defaultId))?String(result.defaultId):'';
+      if(!current||current.settings!==shop.settings)throw new Error('店铺列表已更新，请重新选择店铺');
+      const has=id=>result.items.some(item=>String(item.id)===String(id));
+      const previous=shop.settings.freightId;
+      const removed=refresh&&previous&&!has(previous);
+      if(removed){
+        shop.settings.freightId='';
+        toast(current.name+'的原运费模板已不可用，请重新选择');
+      }else if(!shop.freight&&!has(previous)){
+        shop.settings.freightId=result.defaultId&&has(result.defaultId)?String(result.defaultId):'';
+      }
+      shop.freight=current.freight=result;
+      if(removed)await saveShop(current);
       return result;
-    })().finally(()=>{if(state.freightRequests.get(shop.id)===request)state.freightRequests.delete(shop.id);});
+    })().finally(()=>{
+      if(state.freightRequests.get(shop.id)===request)state.freightRequests.delete(shop.id);
+      const current=state.shops.get(shop.id);
+      if(current?.settings===shop.settings&&!state.freightRequests.has(shop.id))renderFreight(current,false);
+    });
     state.freightRequests.set(shop.id,request);return request;
   }
   function saveSelection(){return persist(publisher.select,{shopIds:[...state.shops.values()].filter(s=>s.checked).map(s=>s.id),groupId:''});}
@@ -29,7 +50,7 @@ window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,ren
     try{
     await state.saves;
     checkCurrent(expected);
-    const needsFreight=stores.filter(shop=>!shop.freight),loaded=await Promise.allSettled(needsFreight.map(loadFreight));
+    const needsFreight=stores.filter(shop=>!shop.freight||state.freightRequests.has(shop.id)),loaded=await Promise.allSettled(needsFreight.map(shop=>loadFreight(shop)));
     checkCurrent(expected);
     const failure=loaded.findIndex(value=>value.status==='rejected');
     if(failure>=0)throw new Error(needsFreight[failure].name+'：'+(loaded[failure].reason?.message||'运费模板读取失败'));
@@ -53,20 +74,20 @@ window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,ren
   $('store-table-body').addEventListener('focusin',event=>{
     if(event.target.dataset.field!=='freightId')return;
     const shop=state.shops.get(event.target.closest('[data-shop]')?.dataset.shop);
-    if(shop&&!shop.freight)void loadFreight(shop).then(()=>{renderAll();}).catch(handleError);
+    if(shop&&!shop.freight)void loadFreight(shop).catch(handleError);
   });
   $('store-table-body').onchange=event=>{
     const row=event.target.closest('[data-shop]'),shop=state.shops.get(row?.dataset.shop),field=event.target.dataset.field;if(!shop)return;
     if(!field)return;
     if(field==='checked'){shop.checked=event.target.checked;renderAll();void saveSelection().catch(handleError);
-      if(shop.checked&&!shop.freight)void loadFreight(shop).then(renderAll).catch(handleError);return;}
+      if(shop.checked&&!shop.freight)void loadFreight(shop).catch(handleError);return;}
     shop.settings[field]=event.target.value;void saveShop(shop).catch(handleError);
   };
   $('btn-start-selected').onclick=()=>void startStores(selected()).catch(handleError);
   $('btn-batch-fill').onclick=async()=>{
     try{
       $('batch-group').innerHTML=C.option('','保持原分组不变','')+state.groups.map(g=>C.option(g.id,g.name,'')).join('');
-      const expected=revision(),stores=selected();await Promise.all(stores.map(loadFreight));
+      const expected=revision(),stores=selected();await Promise.all(stores.map(shop=>loadFreight(shop)));
       checkCurrent(expected);
       let common=stores.length?stores[0].freight.items.map(item=>item.name):[];
       for(const shop of stores.slice(1))common=common.filter(name=>shop.freight.items.some(item=>item.name===name));
@@ -88,6 +109,7 @@ window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,ren
   };
 
   async function act(shop,action){
+    if(action==='refresh-freight')return loadFreight(shop,{refresh:true});
     if(action==='start')return startStores([shop]);
     if(action==='stop'&&shop.task)return call(publisher.storeStop,{taskId:shop.task.id,windowBinding:binding()});
   }

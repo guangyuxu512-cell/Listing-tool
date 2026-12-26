@@ -79,7 +79,7 @@ async function render(){
     preload:path.resolve(__dirname,'../app/preload.cjs'),nodeIntegration:false,sandbox:true,contextIsolation:true}});
   const demo=details.actions=[];
   const {ipcMain}=require('electron');
-  const shops=['示例店铺','晨光家居','微风百货','山间小店','小筑生活'].map((name,i)=>({id:String(i+1),name,enabled:true}));
+  const shops=['示例店铺','晨光家居日用文化用品专卖店','微风','山间小店','小筑生活家居用品官方旗舰店'].map((name,i)=>({id:String(i+1),name,enabled:true}));
   const config={profileId:'one',profileName:'1 号 · 模拟窗口',accountVersion:'a',hasVendor:true,
     bitPort:54345,hasCloudToken:true,cloudBase:'https://example.test',shopIds:['1'],vendorConcurrency:4,
     shopSettings:{'1':{groupId:'g1',freightId:'1',count:'1',saleType:'2'}}};
@@ -115,6 +115,32 @@ async function render(){
     fs.writeFileSync(path.join(dir,name+'.png'),snapshot.resize({width:1176}).toPNG());
   };
   await wait('document.querySelectorAll("tr[data-shop]").length===5 && document.querySelector("[data-field=freightId]").value==="1"');
+  const template='document.querySelector("[data-field=freightId]")';
+  const refresh='document.querySelector("[data-action=refresh-freight]")';
+  const layout=async()=>{
+    const metrics=await js(`Array.from(document.querySelectorAll("tr[data-shop]"),row=>{
+      const label=row.cells[0].querySelector('span[title]'),badge=label.nextElementSibling;
+      const control=row.querySelector('[data-field=freightId]'),button=row.querySelector('[data-action=refresh-freight]');
+      return {x:badge.getBoundingClientRect().left,gap:badge.getBoundingClientRect().left-label.getBoundingClientRect().right,
+        idle:badge.textContent==='未开始',duplicate:row.textContent.includes('等待启动'),width:control.offsetWidth,
+        adjacent:control.getBoundingClientRect().right<=button.getBoundingClientRect().left,
+        icon:!!button.querySelector('svg'),clipped:label.offsetWidth<label.scrollWidth};
+    })`);
+    assert.equal(metrics.length,5);
+    assert.ok(metrics.every(m=>m.x===metrics[0].x&&m.gap>=10&&!m.duplicate&&m.adjacent&&m.icon&&m.width>=74),JSON.stringify(metrics));
+    return {width:await js('innerWidth'),badgeLeft:metrics[0].x,idle:metrics.filter(m=>m.idle).length,templateWidth:metrics[0].width};
+  };
+  await js('document.fonts.ready.then(()=>true)');
+  details.layout=[await layout()];
+  assert.equal(details.layout[0].idle,5);
+  sample.freight={defaultId:'2',items:[{id:'1',name:'全国包邮'},{id:'2',name:'新增的运费模板，偏远地区按件数计算运费'}]};
+  await js(refresh+'.click()');
+  await wait(template+'.options.length===3 && !'+refresh+'.disabled');
+  assert.equal(await js(template+'.value'),'1');
+  assert.equal(demo.filter(name=>name==='freight').length,2);
+  assert.equal(demo.filter(name=>name==='shops').length,1);
+  assert.deepEqual(await layout(),details.layout[0]);
+  await capture('mac-freight');
   await js('$("btn-open-settings").click()');
   await wait('$("bit-profile").options.length===3');
   await js('$("bit-group").value="id:first";$("bit-group").dispatchEvent(new Event("change"))');
@@ -143,6 +169,8 @@ async function render(){
 
   for(const [width,height] of [[1176,788],[920,640]]){
     wc.setContentSize(width,height);await pause(240);
+    details.layout.push(await layout());
+    if(width===1176)assert.equal(details.layout.at(-1).badgeLeft,details.layout[0].badgeLeft);
     assert.ok(await js('document.documentElement.scrollWidth<=innerWidth && document.querySelector("[data-field=groupId]").offsetWidth>60'));
     assert.ok(await js('!!$("btn-start-selected").getClientRects().length && publisher.checkOnly'));
   }

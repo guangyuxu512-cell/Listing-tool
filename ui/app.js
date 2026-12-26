@@ -199,7 +199,7 @@ function renderFilters(){
 }
 function renderRows(){
   const list=[...state.shops.values()].filter(isFiltered);
-  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview)).join('');
+  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview,state.freightRequests.has(shop.id))).join('');
   $('empty-state').classList.toggle('hidden',list.length>0);
   $('empty-state').querySelector('p').textContent=state.shops.size?'未找到匹配的店铺任务':'请先连接上架平台';
 }
@@ -323,7 +323,7 @@ async function loadConnections(){
     else jobs.push(profiles($('bit-profile')));
     const results=await Promise.allSettled(jobs);for(const result of results)if(result.status==='rejected')handleError(result.reason);
     const saved=[...state.shops.values()].filter(shop=>shop.checked&&shop.enabled&&!active(shop));
-    await Promise.allSettled(saved.map(actions.loadFreight));renderAll();
+    await Promise.allSettled(saved.map(shop=>actions.loadFreight(shop)));renderAll();
 }
 (async()=>{
   try{
