@@ -2,16 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildSync} from 'esbuild';
 
-test('两端共用查询和商品检查，Mac 入口不能引入领单、转存、发布或看门狗',()=>{
+test('两端同一桌面主程序、账号、店铺、任务和预检，Windows 不加载 Mac 适配',()=>{
   const graph=entry=>Object.keys(buildSync({entryPoints:[entry],bundle:true,platform:'node',
     write:false,metafile:true,logLevel:'silent',external:['electron','bufferutil','utf-8-validate']}).metafile.inputs)
     .map(file=>file.replaceAll('\\','/')).filter(file=>file.startsWith('src/'));
   const mac=graph('src/mac/main.mjs'),win=graph('src/main.js');
-  for(const name of ['vendor-read','vendor-queries','shops','product-images','preflight','listing-image-encode']){
+  for(const name of ['main','workspace','state','local-store-tasks','listing-inspector','login-recovery','vendor-read','vendor-queries','shops','product-images','preflight','listing-image-encode']){
     assert.ok(mac.includes('src/'+name+'.js'),name+' missing from preview');
     assert.ok(win.includes('src/'+name+'.js'),name+' missing from Windows');
   }
-  assert.deepEqual(mac.filter(file=>/^src\/(?:publisher|remote-|store-remote|listing-submission|vendor-api|watchdog-|workspace[.\-]|product-media)/.test(file)),[]);
+  assert.ok(mac.includes('src/mac/checks.mjs'));
   assert.deepEqual(win.filter(file=>/^src\/(?:mac|preview)\//.test(file)),[]);
 });
 

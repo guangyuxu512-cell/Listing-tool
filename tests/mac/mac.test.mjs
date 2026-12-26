@@ -6,9 +6,7 @@ import {join} from 'node:path';
 import {spawnSync,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {LocalBook} from '../../src/preview/ledger.mjs';
-import {PreviewWorkspace} from '../../src/preview/workspace.mjs';
-import {profileRef,bindingRef,readRoute,openLogin} from '../../src/preview/reader.mjs';
-import {inspect,checkImages} from '../../src/preview/inspect.mjs';
+import {checkImages} from '../../src/preview/inspect.mjs';
 import {animatedImage} from '../../src/listing-image-encode.js';
 
 const temp=()=>mkdtempSync(join(tmpdir(),'siyu-mac-only-'));
@@ -104,83 +102,9 @@ test('corrupt task and mismatched data format never create a replacement; rollba
   writeFileSync(file,copy);
   assert.equal((await new LocalBook(dir).perform(item,{run:never})).state,'confirmed');
 });
-test('read routes reject writes, redirect targets, method confusion and remote jobs',()=>{
-  for(const path of ['/api/goods/supplier/shelves/singleShelvesDouDian','/api/goods/goChannelGoodsDouyin/upsertPlatformData','/api/goods/oss/imageToOss','/api/worker/claim','https://example.org/api/company/shop/queryUserAuthShops','//evil.test/api/goods/goods/queryGoodsDetail'])
-    for(const method of ['POST','GET'])assert.throws(()=>readRoute(path,method));
-  assert.throws(()=>readRoute('/api/goods/goods/queryGoodsDetail','GET'));
-  assert.equal(readRoute('/api/goods/goods/queryGoodsDetail','POST'),'/api/goods/goods/queryGoodsDetail');
-});
-test('Bit port shared by two profiles must never select the wrong window',async()=>{
-  await assert.rejects(openLogin({ports:()=>({p:54346,q:54346}),resetCache(){}},'p'),/窗口/);
-});
-function fixture(){
-  const urls=[1,2,3,4].map(i=>'https://example.test/'+i);
-  const source={spu:'s',co:'c'};
-  const product={itemName:'测试收纳盒',itemSpuId:'s',styleCode:'SKU-A',itemMainImage:urls.slice(0,3),
-    itemSkuList:[{itemCode:'sku',colour:'A',spec:'默认',stock:3,supplyPrice:15,pic:urls[0]}],
-    itemDetailImages:[{imageUrl:urls[3]},{imageUrl:urls[3]}]};
-  const row={source,title:product.itemName,code:product.styleCode};
-  const reader={shops:[{id:'11',name:'隔离测试店'}],products:async()=>[row],product:async()=>product,
-    requirements:async()=>({category:['15'],freight:{items:[{}]},props:[],restrictions:{},supplier:{}})};
-  return {reader,shopId:'11',product,item:row,download:async()=>({bytes:Buffer.from('test')}),processPhoto:async bytes=>({bytes:bytes.length,changed:false})};
-}
-test('source images checked once per URL and assigned original roles, never published',async()=>{
-  const f=fixture();const before=JSON.stringify(f.product);
-  const result=await inspect(f);
-  assert.equal(result.photos.verified,4);assert.equal(result.detailCount,1);assert.equal(result.skuPictureCount,1);
-  assert.equal(result.submitted,false);assert.deepEqual(result.issues,[]);assert.equal(before,JSON.stringify(f.product));
-  f.product.itemSkuList[0].stock=-1;
-  assert.ok((await inspect(f)).issues.some(x=>x.includes('库存')));
-});
 test('one timeout keeps the failed image visible, other images complete',async()=>{
   const report=await checkImages(['one','two','three'],async()=>({bytes:13}),null,async url=>{
     if(url==='two')throw Error('504');return {bytes:Buffer.alloc(13)};
   });
   assert.equal(report.verified,2);assert.equal(report.errors[0].index,2);
-});
-test('profile and shop selection are versioned; earlier async responses cannot replace newer bindings',async()=>{
-  const f=fixture(),dir=temp();
-  let release;const waiting=new Promise(r=>{release=r;});
-  const work=new PreviewWorkspace(dir,f.processPhoto,{bit:{ports:async()=>({}),listWindows:async()=>[{id:'A',seq:1},{id:'B',seq:2}]},
-    reader:async(_,id,bound,cb)=>{
-      if(id==='A')await waiting;
-      const profile=profileRef(id);
-      return cb({...f.reader,profile,account:id,binding:bindingRef(profile,id)});
-    },download:f.download});
-  const rows=await work.profiles(),first=work.connect(rows[0].key),second=await work.connect(rows[1].key);
-  release();await assert.rejects(first,/切换/);
-  const input={revision:second.revision,shop:'11',page:1};
-  const {items}=await work.products(input);
-  const req={...input,item:items[0].key};
-  const [a,b]=await Promise.all([work.check(req),work.check(req)]);
-  assert.deepEqual(a,b);assert.equal((await work.products(input)).history.length,1);
-  await work.connect(rows[0].key);
-  await assert.rejects(work.check(req),/选择店铺/);
-  assert.equal(work.book.lastShop(profileRef('B'),bindingRef(profileRef('B'),'other')),null);
-  assert.equal(work.book.history(bindingRef(profileRef('A'),'A'),'11').length,0);
-});
-
-test('same window keeps each shop page and report independent even with reordered reads',async()=>{
-  const f=fixture(),profile=profileRef('one'),binding=bindingRef(profile,'account');
-  Object.freeze(f.item); // A catalog may return the same immutable row to two shops.
-  const shops=[{id:'11',name:'小店甲',enabled:true},{id:'22',name:'小店乙',enabled:true}];
-  let release;
-  const slow=new Promise(r=>{release=r;});
-  const work=new PreviewWorkspace(temp(),f.processPhoto,{
-    bit:{ports:async()=>({}),listWindows:async()=>[{id:'one',seq:1}]},
-    reader:async(_bit,_id,_binding,fn)=>fn({...f.reader,profile,binding,account:'account',shops,
-      async products(page){if(page===2)await slow;return [f.item];}}),download:f.download});
-  const [w]=await work.profiles(),{revision}=await work.connect(w.key);
-  const a={revision,shop:'11',page:1},b={revision,shop:'22',page:1};
-  const stale=work.products({...a,page:2});
-  const [listA,listB]=await Promise.all([work.products(a),work.products(b)]);
-  release();
-  await assert.rejects(stale,/切换/);
-  await assert.rejects(work.check({...a,item:listB.items[0].key}),/当前店铺/);
-  const [x,y]=await Promise.all([
-    work.check({...a,item:listA.items[0].key}),work.check({...b,item:listB.items[0].key})]);
-  assert.equal(x.report.shop,'小店甲');assert.equal(y.report.shop,'小店乙');
-  assert.equal(x.product,listA.items[0].product);
-  assert.deepEqual((await work.products(b)).history,[y]);
-  assert.deepEqual((await work.products(a)).history,[x]);
 });

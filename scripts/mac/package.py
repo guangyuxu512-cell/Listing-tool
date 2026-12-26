@@ -61,7 +61,7 @@ for default in ['default_app.asar','electron.icns']:
 target=resources/'app'
 target.mkdir()
 # Runtime assets only. Project sources, QA, original Windows engines stay outside the image.
-ui=['index.html','brand.svg','app.js','components.js','result-drawer.js','preflight.js','icons.js','theme.css','design.css','fonts.css','tokens.css']
+ui=['index.html','brand.svg','app.js','components.js','result-drawer.js','publishing.js','icons.js','theme.css','design.css','fonts.css','tokens.css']
 fonts=sorted((src/'app/ui/fonts').glob('*.woff2'))
 if len(fonts)!=8: raise SystemExit('Missing UI fonts')
 (target/'ui/fonts').mkdir(parents=True)

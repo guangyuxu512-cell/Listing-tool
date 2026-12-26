@@ -59,7 +59,7 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
-  remoteAgentOptions={},autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
+  remoteAgentOptions={},checks=null,autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
   watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
   function reviewBinding(nonce=reviewMode?.nonce){
     if(!nonce)return '';
@@ -102,6 +102,12 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const handlers = new Map();
   const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start','enable-new']);
   const register = (name, fn) => {
+    // The test host never delegates to a publisher, even if an old or
+    // modified renderer invokes a lower-level IPC handler directly.
+    if(checks && ['start','previous','enable-new','remote-enable','remote-pair','preflight','check-group'].includes(name)){
+      handlers.set(name,async()=>{throw new Error('本机仅执行店铺预检，不提交或领取任务');});
+      return;
+    }
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
       if((name==='vendor-connect'||name==='auto-login')&&loginRecovery.windowRelease.closing)
@@ -160,7 +166,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     }});
   const receiptDelivery=new ReceiptDelivery({store,directoryFor,activity:watchdogActivity});
   const storeProgress=new StoreProgressReporting({store,directoryFor});
-  const queueFeedback=feedbackDelivery.queue.bind(feedbackDelivery);
+  const queueFeedback=checks?()=>{}:feedbackDelivery.queue.bind(feedbackDelivery);
   let sessionObserver=null;
   const userDataDirectory=notificationStore.file?path.dirname(notificationStore.file):tmpdir();
   const loginEvents=createLoginEventLog({file:path.join(userDataDirectory,'login-events.jsonl')});
@@ -440,12 +446,24 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     return {accountKey:auth.accountKey,...windowBinding(state)};};
   const remoteTaskView=new RemoteTaskView({store,identity:taskIdentity,
     send:(channel,value)=>{if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send(channel,value);}});
-  const localTasks=new LocalStoreTasks({store,identity:taskIdentity,
+  async function checkStore(item,sender,signal){
+    const auth=await vendorAuth({requireUsable:true,signal});
+    const state=await store.read();
+    if(item.accountKey!==auth.accountKey||item.profileId!==state.vendor.profileId)
+      throw new Error('当前窗口或账号已切换');
+    const cloud=await cloudClient();
+    const transport=await vendorFetcher(auth,{isCancelled:()=>signal.aborted});
+    try{
+      return await checks.run({item,auth,cloud,fetcher:transport.fetcher,signal,
+        onProgress:value=>sender.send('publisher:progress',value)});
+    }finally{transport.close();}
+  }
+  const localTasks=new LocalStoreTasks({store,identity:taskIdentity,checkOnly:checks?checkStore:null,
     append:appendRemote,recover:recoverRemote,stopTask:stopRemoteTask,
     stopBootstrap:()=>handlers.get('stop')(),
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     canAppend:()=>!!(accountContext&&runner&&typeof runner.add==='function'),
-    onTask:item=>storeProgress.local(item),onProgress:(id,value,item)=>storeProgress.progress(id,value,item),activity:watchdogActivity,
+    ...(!checks&&{onTask:item=>storeProgress.local(item),onProgress:(id,value,item)=>storeProgress.progress(id,value,item)}),activity:watchdogActivity,
     send:(sender,channel,value)=>{if(sender&&!sender.isDestroyed())sender.send(channel,value);},
     bootstrap:async(task,sender,signal,onLaunching)=>{
       try{
@@ -738,6 +756,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try {
       const current = await store.read();
       const base = String(input.base || '').trim();
+      if(checks&&!String(input.token||'').trim()&&base.replace(/\/+$/,'')!==current.cloud.base)
+        throw new Error('商品库地址已变化，请重新填写密钥');
       const token = String(input.token || '').trim() || store.decrypt(current.cloud.secret);
       const cloud = new CloudClient(base, token);
       const groups = await cloud.groups();
@@ -988,7 +1008,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(count&&(!/^\d+$/.test(count)||!Number.isSafeInteger(Number(count))||Number(count)<1))throw new Error('发布数量无效');
     }
     const accepted=await localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
-    if(accepted.tasks.length)startReporting();
+    if(!checks&&accepted.tasks.length)startReporting();
     return accepted;
   });
   register('store-stop',async(input,event)=>{
@@ -1008,6 +1028,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(!item||item.profileId!==String(state.vendor?.profileId||''))throw new Error('找不到当前窗口的店铺任务');
     const auth=await vendorAuth({refresh:false});
     if(item.accountKey!==auth.accountKey)throw new Error('聚水潭账号已切换');
+    if(checks)return checks.result(item);
     const directory=directoryFor(auth.accountKey),files=[path.join(directory,'remote-jobs',taskId,'publisher-job.json'),path.join(directory,'publisher-job.json')];
     let job;for(const file of files){try{
       const candidate=JSON.parse(fs.readFileSync(file,'utf8'));if(candidate.remoteTaskId===taskId){job=candidate;break;}
@@ -1020,7 +1041,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
-    canClaim:()=>!awaitingRemote()&&!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
+    canClaim:()=>!checks&&!awaitingRemote()&&!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
     isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
@@ -1079,7 +1100,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       // Local use and session checks do not require permission to receive AI tasks.
       sessionObserver?.start();
       loginRecovery.start();
-      if(!awaitingRemote())startRemoteServices();
+      if(checks)void localTasks.finishInterrupted(sender).catch(()=>{});
+      else if(!awaitingRemote())startRemoteServices();
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       receiptDelivery.close();const drained=Promise.all([storeProgress.close(),feedbackDelivery.tail]);remoteAgent.stopAllByUi();remoteAgent.close();

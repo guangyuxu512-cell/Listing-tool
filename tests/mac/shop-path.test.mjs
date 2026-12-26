@@ -1,74 +1,95 @@
-import {test} from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createServer} from 'node:http';
-import {WebSocketServer} from 'ws';
-import {once} from 'node:events';
-import {runInNewContext} from 'node:vm';
+import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {mkdtempSync,readdirSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {PreviewWorkspace} from '../../src/preview/workspace.mjs';
+import {createStoreChecks} from '../../src/mac/checks.mjs';
+import {CloudClient} from '../../src/cloud.js';
+import {LocalStoreTasks} from '../../src/local-store-tasks.js';
 
-// Completely local Bit target, browser protocol and in-page fetch. Runs the real
-// login reader, same-origin route filter, shop parser, media and SKU validations.
-test('one synthetic shop through the complete CDP read path, then a changed login',async t=>{
-  const server=createServer((req,res)=>{
-    assert.equal(req.url,'/json/list');
-    res.end(JSON.stringify([{id:'tab',type:'page',url:'https://gyl.scm121.com/channel/my/myGoods/alreadyReleaseGoods/index',
-      webSocketDebuggerUrl:'ws://127.0.0.1:'+server.address().port+'/devtools/page/test'}]));
-  });
-  const ws=new WebSocketServer({server});
-  server.listen(0,'127.0.0.1');await once(server,'listening');
-  t.after(()=>{for(const client of ws.clients)client.terminate();ws.close();server.close();});
-  let user='first';
-  const paths=[],pics=['one','two','three'].map(x=>'https://example.test/'+x);
-  const responses={
-    queryUserAuthShops:[{shopId:25,shopType:'TouTiaoFXG',shopName:'测试一店'}],
-    queryChannelPartnerSpuList:[{itemSpuId:'123',itemCoId:'2',itemName:'商品',styleCode:'ABC'}],
-    queryGoodsDetail:{itemSpuId:'123',itemCoId:'2',itemName:'商品',styleCode:'ABC',itemMainImage:pics,
-      itemSkuList:[{stock:10,colour:'蓝色',supplyPrice:10,itemCode:'A'}]},
-    queryFreightTemplateList:{expressTemplateDetailVOS:[{id:'1',templateName:'模板'}]},
-    queryBaseData:{categoryData:['102','205']},getCateProperty:[],queryProductUpdateRule:{}
-  };
-  const evaluate=expression=>runInNewContext(expression,{
-    localStorage:{getItem:()=> 'mock-browser-state'},location:{origin:'https://gyl.scm121.com'},window:{},
-    AbortController,setTimeout,clearTimeout,
-    fetch:async (path,options)=>{
-      assert.ok(path.startsWith('/api/'));
-      const url=new URL(path,'https://gyl.scm121.com'),route=url.pathname.split('/').at(-1);
-      assert.ok(Object.hasOwn(responses,route));assert.equal(options.credentials,'include');
-      assert.equal(options.redirect,'error');
-      paths.push(route);
-      return {status:200,text:async()=>JSON.stringify({success:true,data:responses[route]})};
-    }
-  });
-  ws.on('connection',socket=>socket.on('message',async bytes=>{
-    const {id,method,params}=JSON.parse(bytes);
-    let result;
-    if(method==='Network.getCookies'){
-      const fake='sample.'+Buffer.from(JSON.stringify({coId:'example',uid:user})).toString('base64url')+'.example';
-      result={cookies:[{name:'DISTRYBUTION_TOKEN',value:fake}]};
-    }else{
-      assert.equal(method,'Runtime.evaluate');
-      result={result:{value:await evaluate(params.expression)}};
-    }
-    socket.send(JSON.stringify({id,result}));
-  }));
+const productId='manual:12345678',groupId='b0106bc7-e2ac-4d5b-8eb2-08fe346e97af',version='b'.repeat(64);
+const item={id:'request',profileId:'a'.repeat(32),accountKey:'allowed',shopId:'25',checkOnly:true,
+  target:{shopId:'25',groupId,freightId:'1',count:'1'},saleType:2};
+function scenario(){
   const dir=mkdtempSync(join(tmpdir(),'siyu-mac-only-'));
-  const bit={listWindows:async()=>[{id:'test',seq:7}],resetCache(){},ports:async()=>({test:server.address().port})};
-  const app=new PreviewWorkspace(dir,async()=>({changed:false,bytes:10}),{bit,download:async()=>({bytes:Buffer.alloc(10)})});
-  const [profile]=await app.profiles(),session=await app.connect(profile.key);
-  assert.equal(session.shops.length,1);
-  const input={revision:session.revision,shop:'25',page:1};
-  const page=await app.products(input);
-  const expected=await app.check({...input,item:page.items[0].key});
-  assert.equal(expected.report.submitted,false);assert.deepEqual(expected.report.issues,[]);
-  assert.equal(expected.report.photos.verified,3);
-  assert.deepEqual([...new Set(paths)],Object.keys(responses));
-  const count=paths.length;
-  user='second';await assert.rejects(app.products(input),/登录或窗口/);assert.equal(paths.length,count);
-  for(const file of readdirSync(dir,{recursive:true}).filter(f=>f.endsWith('.json'))){
-    const saved=readFileSync(join(dir,file),'utf8');
-    assert.doesNotMatch(saved,/mock-browser-state|sample\.|DISTRYBUTION_TOKEN|Authorization|Cookie/);
-  }
+  const photos=[],unexpected=[],requests=[];
+  const checks=createStoreChecks(dir,async bytes=>({changed:false,bytes:bytes.length}),{
+    download:async url=>{photos.push(url);return {bytes:Buffer.alloc(21)};}});
+  const vendor={
+    queryUserAuthShops:[{shopId:25,shopName:'店',shopType:'TouTiaoFXG'}],
+    queryFreightTemplateList:{expressTemplateDetailVOS:[{id:'1',templateName:'默认'}]},
+    getCategory:[{id:'123',name:'家居',parent_id:'0',is_leaf:true}],
+    getCateProperty:[],queryProductUpdateRule:{productSpecRule:{}}
+  };
+  const fetcher=async(url,init)=>{
+    const {pathname,hostname}=new URL(url);
+    const route=pathname.split('/').at(-1);
+    requests.push(route);
+    if(hostname==='library.example'){
+      if(route==='product-groups')return Response.json({groups:[{groupId,name:'待上架',productCount:1}]});
+      if(route==='products')return Response.json({items:[{product_id:productId,title:'商品'}],total:1});
+      if(decodeURIComponent(route)===productId)return Response.json({
+        product:{title:'商品',product_id:productId,group_id:groupId,source_platform:'douyin'},
+        images:[1,2,3,4,4].map(n=>({image_type:n===4?'detail':'main',source_url:'https://example.test/'+n+'.jpg'})),
+        targetCategory:[{id:'123',name:'家居'}]});
+      if(route==='edit')return Response.json({specGroups:[{name:'颜色',values:[{id:'v1',name:'白',url:'https://example.test/sku.jpg'}]}],
+        skus:[{price:10,stock:11,specIds:['v1']}],version});
+      if(pathname.endsWith('listing-readiness/query'))return Response.json({reports:[]});
+      if(pathname.endsWith('sku-rules/plan')){
+        const body=JSON.parse(init.body);
+        return Response.json(body.refresh?{status:'rule_missing',generation:0}:{status:'checked',productId,shopId:body.shopId,
+          version,categoryId:'123',cached:false,plan:{snapshot:{version},issues:[],unverified:[]},skuCheck:{issues:[],unverified:[]}});
+      }
+    }else if(Object.hasOwn(vendor,route))return Response.json({success:true,data:vendor[route]});
+    unexpected.push(pathname);return new Response(null,{status:403});
+  };
+  const cloud=new CloudClient('https://library.example','synthetic',fetcher);
+  const args={item,auth:{token:'mock',gwfp:'test',accountKey:'allowed'},cloud,fetcher,signal:new AbortController().signal,onProgress:()=>{}};
+  return {checks,args,photos,requests,unexpected,dir};
+}
+test('商品从商品库分组读取，预检复用类目和 SKU 规则，主图、详情和 SKU 按 URL 去重，结果归属当前窗口',async()=>{
+  const {checks,args,photos,requests,unexpected,dir}=scenario();
+  const result=await checks.run(args);
+  assert.deepEqual(unexpected,[]);
+  assert.ok(requests.includes('products')&&requests.includes('edit'),JSON.stringify(requests));
+  assert.equal(result.tasks.length,1);
+  assert.equal(result.tasks[0].status,'success',result.tasks[0].message);
+  assert.match(result.tasks[0].message,/1 个 SKU · 图片检查 5\/5/);
+  assert.equal(photos.length,5);
+  assert.deepEqual(createStoreChecks(dir).result(item).tasks,result.tasks);
+  for(const changed of [{profileId:'other'},{accountKey:'other'},{shopId:'26'},{id:'other'}])
+    assert.deepEqual(checks.result({...item,...changed}).tasks,[]);
+  await checks.run(args);
+  assert.equal(photos.length,5);
+  assert.deepEqual(unexpected,[]);
+});
+test('账号、店铺错配及中止的任务不发请求，失效模板不继续',async()=>{
+  const {checks,args,requests,photos}=scenario();
+  for(const changed of [{accountKey:'other'},{shopId:'12'},{checkOnly:false}])
+    await assert.rejects(checks.run({...args,item:{...item,...changed}}),/账号/);
+  await assert.rejects(checks.run({...args,signal:AbortSignal.abort()}),{code:'STOPPED'});
+  assert.deepEqual(requests,[]);
+  await assert.rejects(checks.run({...args,item:{...item,target:{...item.target,freightId:'33'}}}),/模板/);
+  assert.deepEqual(photos,[]);
+});
+test('原店铺队列只做本地检查，中断后不恢复为上传任务',async()=>{
+  const {profileId,accountKey}=item,accountVersion='r1';
+  const state={vendor:{profileId,revision:accountVersion},localStoreTasks:{}};
+  const store={read:async()=>state,update:async fn=>fn(state)};
+  let checked=0,writes=0;
+  const write=()=>{writes++;throw Error('unexpected business write');};
+  const queue=new LocalStoreTasks({store,identity:async()=>({profileId,accountVersion,accountKey}),
+    checkOnly:async row=>{checked++;assert.equal(row.checkOnly,true);return {status:'finished',tasks:[{status:'success'}]};},
+    append:write,bootstrap:write,recover:write,send:()=>{}});
+  await queue.start({targets:[item.target],saleType:2,windowBinding:{profileId,accountVersion}});
+  await Promise.all(queue.executions.values());
+  const [saved]=Object.values(state.localStoreTasks);
+  assert.equal(saved.status,'finished',saved.message);
+  assert.equal(saved.counts.success,1);
+  saved.status='running';
+  await queue.resume();
+  await queue.finishInterrupted();
+  assert.equal(saved.status,'stopped');
+  assert.equal(checked,1);
+  assert.equal(writes,0);
 });

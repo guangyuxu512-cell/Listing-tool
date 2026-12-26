@@ -2,10 +2,9 @@ const fs=require('node:fs');
 const path=require('node:path');
 
 // The same HTML, components, icons, fonts and styles ship on both platforms.
-module.exports=async function buildUi({project,deps,depsRoot,dist,version,preflightOnly=false}){
+module.exports=async function buildUi({project,deps,depsRoot,dist,version}){
   const esbuild=deps('esbuild');
-  const excluded=preflightOnly?'publishing.js':'preflight.js';
-  fs.cpSync(path.join(project,'ui'),path.join(dist,'ui'),{recursive:true,filter:src=>path.basename(src)!==excluded});
+  fs.cpSync(path.join(project,'ui'),path.join(dist,'ui'),{recursive:true});
   // Compile the supplied design locally; the shipped app must not load a CDN.
   const postcss=deps('postcss'),tailwind=deps('tailwindcss');
   const design=require(path.join(project,'ui','theme.config.cjs'));
@@ -33,5 +32,5 @@ module.exports=async function buildUi({project,deps,depsRoot,dist,version,prefli
   const index=path.join(dist,'ui','index.html');
   if(!/^\d+\.\d+\.\d+$/.test(version))throw new Error('版本号无效');
   fs.writeFileSync(index,fs.readFileSync(index,'utf8')
-    .replace(`<script src="${excluded}" defer></script>`,'').replace('__APP_VERSION__',version));
+    .replace('__APP_VERSION__',version));
 }

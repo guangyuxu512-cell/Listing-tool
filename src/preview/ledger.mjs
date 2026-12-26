@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import atomic from 'write-file-atomic';
 
 const key = value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stamp = ()=>new Date().toISOString();
@@ -16,12 +15,6 @@ function mkdir(dir){fs.mkdirSync(dir,{recursive:true,mode:0o700});return dir;}
 function syncDir(dir){
   const fd=fs.openSync(dir,'r');
   try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
-}
-function save(file,value){
-  const record={...value,version:1};
-  atomic.sync(file,JSON.stringify(record),{mode:0o600,fsync:true});
-  if(process.platform!=='win32')syncDir(path.dirname(file));
-  if(key(read(file))!==key(record))throw new Error('本机记录回读不一致');
 }
 // One durable intent per shop/product. No expiry, lease or retry can create a
 // second submission. An ambiguous completion may only advance by matched proof.
@@ -42,14 +35,6 @@ export class LocalBook {
     this.pending=new Map();
   }
   file(group,id){return path.join(mkdir(path.join(this.root,group)),key(id)+'.json');}
-  remember({profile,account,binding},shop){
-    save(this.file('logins',profile),{profile,account,observed:stamp()});
-    save(this.file('bindings',profile),{profile,binding,shop});
-  }
-  lastShop(profile,binding){
-    const row=read(this.file('bindings',profile));
-    return row?.binding===binding ? row.shop : null;
-  }
   history(binding,shop){
     const dir=mkdir(path.join(this.root,'receipts',key([binding,shop])));
     return fs.readdirSync(dir).filter(name=>name.endsWith('.json')).map(name=>read(path.join(dir,name)))

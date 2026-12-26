@@ -15,12 +15,11 @@ fs.mkdirSync(out,{recursive:true});
 const common={bundle:true,target:'node24',platform:'node',format:'cjs',external:['electron','bufferutil','utf-8-validate'],
   absWorkingDir:project,legalComments:'eof',minifyWhitespace:true,charset:'utf8'};
 const server=buildSync({...common,metafile:true,entryPoints:['src/mac/main.mjs'],outfile:path.join(out,'main.cjs')});
-const contents=fs.readFileSync(path.join(out,'main.cjs'),'utf8');
-for(const bad of ['singleShelvesDouDian','upsertPlatformData','/imageToOss','/imageResize','/worker/claim',
-  'watchdog-activity.json','remote-agent.js','jst-slider.exe','publisher-engine.exe','listing-api/v1/'])
-  if(contents.includes(bad))throw new Error('Mac 包包含非预检入口 '+bad);
+for(const module of ['main','workspace','local-store-tasks','cloud','login-recovery','listing-inspector']){
+  if(!Object.hasOwn(server.metafile.inputs,'src/'+module+'.js'))throw new Error('缺少共用模块 '+module);
+}
 const {version}=JSON.parse(fs.readFileSync(path.join(dir,'package.json'),'utf8'));
-await buildUi({project,deps,depsRoot:project,dist:out,version,preflightOnly:true});
+await buildUi({project,deps,depsRoot:project,dist:out,version});
 const notices=new Map();
 for(const name of ['lucide','@fontsource/inter','@fontsource/noto-sans-sc']){
   notices.set(name,fs.readFileSync(path.join(project,'node_modules',name,'LICENSE'),'utf8'));
@@ -39,7 +38,7 @@ for(const file of Object.keys(server.metafile.inputs)){
 }
 fs.writeFileSync(path.join(out,'..','dependencies.txt'),Array.from(notices,([pkg,license])=>pkg+'\n'+license).sort().join('\n\n'));
 fs.copyFileSync(path.join(dir,'package.json'),path.join(out,'package.json'));
-fs.copyFileSync(path.join(project,'src/mac/preload.cjs'),path.join(out,'preload.cjs'));
+fs.copyFileSync(path.join(project,'src/preload.cjs'),path.join(out,'preload.cjs'));
 if(process.argv.includes('--qa')){
   const qa=path.join(out,'..','qa');
   fs.mkdirSync(qa,{recursive:true});

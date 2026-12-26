@@ -41,7 +41,7 @@ helper=metadata['CFBundleName']+' Helper'
 assert (program/'Contents/Frameworks'/(helper+'.app')/'Contents/MacOS'/helper).is_file()
 ui=program/'Contents/Resources/app/ui'
 assert (ui/'brand.svg').read_bytes()==(root/'input/app/ui/brand.svg').read_bytes()
-assert (ui/'preflight.js').is_file() and not (ui/'publishing.js').exists()
+assert (ui/'publishing.js').is_file() and not (ui/'preflight.js').exists()
 assert '聚水潭' not in (ui/'index.html').read_text()
 assert (program/'Contents/Resources/app/main.cjs').read_bytes()==(root/'input/app/main.cjs').read_bytes()
 assert (program/'Contents/Resources'/metadata['CFBundleIconFile']).stat().st_size>4096
@@ -56,7 +56,7 @@ for i in range(2):
   print('boot status',proc.returncode, proc.stdout[:220] if proc.stdout.startswith('SIYU_MAC_CHECK') else 'no result')
   raise SystemExit(3)
  data=json.loads([s for s in proc.stdout.splitlines() if s.startswith('SIYU_MAC_CHECK ')][0].split(' ',1)[1])
- assert data['version']==want['version'] and data['arch']=='arm64' and data['connected'] and data['submit']=='undefined'
+ assert data['version']==want['version'] and data['arch']=='arm64' and data['connected'] and data['blocked'] and data['settings']
  runs.append(data)
  print('launch',i+1,data,flush=True)
 assert tree(program)==source_files

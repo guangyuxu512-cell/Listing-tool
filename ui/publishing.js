@@ -1,4 +1,4 @@
-// Windows publishing commands. This module is excluded from the preview build.
+// Shared store form, batch settings and per-shop actions. The host owns execution.
 window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,renderAll,
   modal,handleError,toast,active,selected,isFiltered})=>{
   async function loadFreight(shop){

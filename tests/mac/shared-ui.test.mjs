@@ -1,51 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {setTimeout as delay} from 'node:timers/promises';
 import {JSDOM} from 'jsdom';
 
-const read=file=>readFileSync(new URL('../../ui/'+file,import.meta.url),'utf8');
-const ok=data=>({ok:true,data});
-const tick=()=>new Promise(resolve=>setImmediate(resolve));
-
-test('原页面切换比特标签后，不把前一窗口的迟到商品放入同号店铺',async t=>{
-  const dom=new JSDOM(read('index.html'),{runScripts:'outside-only',pretendToBeVisual:true});
+const read=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+async function waitFor(condition){
+  for(let n=0;n<100;n++){if(condition())return;await delay(15);}
+  assert.fail('界面超时');
+}
+test('Mac 使用原 Windows 表格、自动登录和商品库连接设置，按单店选择发起预检',async t=>{
+  const dom=new JSDOM(read('../../ui/index.html'),{runScripts:'outside-only',pretendToBeVisual:true,url:'http://localhost/'});
   t.after(()=>dom.window.close());
-  const w=dom.window,el=id=>w.document.getElementById(id),find=q=>w.document.querySelector(q);
-  let release;
-  const wait=new Promise(resolve=>{release=resolve;});
-  const reads=[];
-  w.renderIcons=()=>{};
-  w.publisher={
-    preflightOnly:true,
-    windows:async()=>ok([{id:'A',seq:1},{id:'B',seq:2}]),
-    vendorConnect:async({profileId:id})=>ok({config:{profileId:id,profileName:id,accountVersion:id,hasVendor:true},
-      shops:[{id:'88',name:'示例'+id,enabled:true}]}),
-    products:async({revision})=>{
-      reads.push(revision);
-      if(revision==='A')await wait;
-      return ok({items:[{key:revision,product:revision,title:'商品'+revision}],history:[]});
-    }
-  };
-  for(const script of w.document.scripts){
-    if(!['icons.js','publishing.js'].includes(script.src))w.eval(read(script.src));
-  }
-  await tick();
-  async function add(id){
-    find('[data-action=add-tab]').click();await tick();
-    el('new-account-profile').value=id;
-    el('btn-confirm-add-account').click();await tick();
-  }
-  await add('A');find('[data-action=read]').click();
-  await add('B');find('[data-action=read]').click();await tick();release();await tick();
-  assert.equal(find('[data-product-choice]').value,'B');
-  assert.doesNotMatch(el('store-table-body').textContent,/商品A/);
-  assert.deepEqual(reads,['A','B']);
-  assert.equal(w.document.querySelectorAll('[data-tab]').length,2);
-  assert.equal(el('btn-start-selected').onclick,null);
-  assert.equal(el('remote-toggle').onclick,null);
-  assert.equal(el('toast-container').textContent,'');
-  find('[data-tab-id=B]').click();await tick();
-  assert.equal(find('[data-tab]').dataset.tab,'A');
-  assert.match(el('store-table-body').textContent,/示例A/);
-  assert.equal(el('concurrency-indicator').textContent,'A');
+  const w=dom.window,document=w.document;
+  w.CSS||={};w.CSS.escape=x=>x;w.renderIcons=()=>{};
+  w.eval(read('../fixtures/listing-ui-api-mock.js'));
+  w.publisher.checkOnly=true;
+  for(const file of ['components','result-drawer','publishing','app'])w.eval(read('../../ui/'+file+'.js'));
+  const byId=id=>document.getElementById(id),find=field=>document.querySelector('tr[data-shop="1002"] [data-field="'+field+'"]');
+  await waitFor(()=>find('freightId')?.value==='2002');
+  for(const id of ['auto-login-user','auto-login-password','bit-port','bit-group','cloud-token','cloud-base','new-account-group'])
+    assert.ok(byId(id),id);
+  assert.match(document.querySelector('thead').textContent,/商品库分组/);
+  assert.doesNotMatch(document.body.textContent,/分销商品/);
+  assert.equal(find('groupId').value,'g2');
+  const button=document.querySelector('tr[data-shop="1002"] [data-action="start"]');
+  assert.match(button.textContent,/预检/);
+  button.click();
+  const targets=()=>w.mockUI.calls.find(([name])=>name==='storeStart')?.[1].targets;
+  await waitFor(()=>targets());
+  assert.equal(targets().length,1);
+  assert.equal(targets()[0].shopId,'1002');
+  assert.equal(targets()[0].freightId,'2002');
+  assert.equal(targets()[0].groupId,'g2');
 });

@@ -27,18 +27,14 @@ function toast(message,type='info'){
 function handleError(error){toast(error?.message||'操作失败','error');}
 function modal(id,show){const node=$(id);node.classList.toggle('hidden',!show);node.classList.toggle('flex',show);}
 // Capabilities are supplied by the preload. Both modes share one view and one generation.
-const preview=publisher.preflightOnly===true?window.ListingPreflight.attach({
-  state,call,toast,handleError,render:renderAll,connect:connectVendor,drawer:shop=>drawer.open(shop),
-  reset(){
-    if(vendorRead)throw new Error('正在读取平台登录，请稍后');
-    generation++;
-    if(state.drawerShop)drawer.close();
-    state.tabs.activeId='';state.shops.clear();applyConfig({});
-  }
-}):null;
+const preview=publisher.checkOnly===true;
+if(preview){
+  document.documentElement.classList.add('preflight');
+  for(const el of document.querySelectorAll('[data-preview-label]'))el.textContent=el.dataset.previewLabel;
+}
 const revision=()=>generation;
 const drawer=window.createResultDrawer({$,C,state,preview,revision,call,handleError,toast});
-const actions=preview||window.bindPublishing({$,C,state,revision,checkCurrent,call,binding,persist,
+const actions=window.bindPublishing({$,C,state,revision,checkCurrent,call,binding,persist,
   renderAll,modal,handleError,toast,active,selected,isFiltered});
 
 function showLogin(status){
@@ -54,14 +50,9 @@ function applyConfig(config,clearLogin=false){
     !state.config.hasVendor&&config.hasVendor&&config.profileId===config.boundProfileId;
   state.config=config;
   showLogin(config.autoLogin?.status);
-  const connected=!!(config.hasVendor&&(preview||config.hasCloudToken));
+  const connected=!!(config.hasVendor&&config.hasCloudToken);
   $('settings-ping').classList.toggle('hidden',!connected);
   $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
-  if(preview){
-    $('concurrency-indicator').textContent=config.profileName||'等待连接';
-    primaryPicker.choose(config.profileId||'');
-    return;
-  }
   if(clearLogin||changed&&!firstRead){
     $('auto-login-user').value='';$('auto-login-password').value='';$('auto-login-agreed').checked=false;
   }
@@ -75,8 +66,8 @@ function applyConfig(config,clearLogin=false){
   $('feishu-webhook').value='';$('feishu-webhook').placeholder=config.feishu?.configured?'已保存':'飞书机器人 Webhook';
   $('feishu-secret').value='';$('feishu-secret').placeholder=config.feishu?.hasSigningSecret?'已保存':'签名密钥（可选）';
   $('feishu-status').textContent=config.feishu?.enabled?'已启用':'未启用';
-  $('remote-status').textContent=config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
-  $('remote-toggle').hidden=config.awaitingRemote?!config.hasVendor:!config.remote?.paired;
+  $('remote-status').textContent=preview?'本机预检，不领取任务':config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
+  $('remote-toggle').hidden=preview||(config.awaitingRemote?!config.hasVendor:!config.remote?.paired);
   $('remote-toggle').textContent=config.awaitingRemote?'启用 AI 接单':config.remote?.enabled?'停用':'启用';
   const bound=config.boundProfileId;
   $('bit-profile').disabled=!!bound;
@@ -103,7 +94,7 @@ function mergeShops(items,config=state.config){
     const id=String(row.id),prior=old.get(id),saved=config.shopSettings?.[id]||{};
     next.set(id,{id,name:String(row.name||id),enabled:!!row.enabled,checked:prior?.checked??chosen.has(id),
       settings:prior?.settings||{groupId:'',freightId:config.freightByShop?.[id]||'',count:'',saleType:'',...saved},
-      preview:preview?.empty(),freight:prior?.freight,task:prior?.task,progress:prior?.progress});
+      freight:prior?.freight,task:prior?.task,progress:prior?.progress});
   }
   for(const [id,prior] of old)if(!next.has(id)&&active(prior))next.set(id,{...prior,enabled:false});
   state.shops=next;renderAll();
@@ -161,12 +152,8 @@ async function connectVendor(profileId){
   const promise=call(publisher.vendorConnect,{profileId}).then(async result=>{
     state.shops.clear();state.startingShops=new Set();state.drawerRows=[];
     $('allow-repeat').checked=false;
-    if(preview){
-      preview.connected(result.config,result.shops);
-      state.search='';state.filter='all';$('search-store-input').value='';$('btn-clear-search').classList.add('hidden');
-    }
     applyConfig(result.config);mergeShops(result.shops,result.config);
-    if(!preview)await loadTaskState();
+    await loadTaskState();
   });
   vendorRead={profileId,promise};
   try{await promise;}finally{vendorRead=null;}
@@ -212,7 +199,7 @@ function renderFilters(){
 }
 function renderRows(){
   const list=[...state.shops.values()].filter(isFiltered);
-  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview?.cells)).join('');
+  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview)).join('');
   $('empty-state').classList.toggle('hidden',list.length>0);
   $('empty-state').querySelector('p').textContent=state.shops.size?'未找到匹配的店铺任务':'请先连接上架平台';
 }
@@ -220,10 +207,9 @@ function renderSummary(){
   const visible=[...state.shops.values()].filter(isFiltered).filter(s=>s.enabled&&!active(s)),number=visible.filter(s=>s.checked).length;
   $('checkbox-select-all').checked=visible.length>0&&number===visible.length;$('checkbox-select-all').indeterminate=number>0&&number<visible.length;
   const count=selected().length;$('btn-start-selected').disabled=count===0;
-  $('start-selected-label').textContent=`开始选中 (${count})`;$('batch-target-count').textContent=`已选 ${count} 家`;
+  $('start-selected-label').textContent=`${preview?"预检":"开始"}选中 (${count})`;$('batch-target-count').textContent=`已选 ${count} 家`;
   const all=[...state.shops.values()],total=all.reduce((n,s)=>n+(Number(s.progress?.total)||0),0),done=all.reduce((n,s)=>n+(Number(s.progress?.completed)||0),0);
   $('footer-summary').innerHTML=`<span>总进度: <strong class="text-slate-900">${done} / ${total}</strong> 件</span><span class="text-slate-300">·</span><span class="text-blue-600">${all.filter(active).length} 个运行中</span><span class="text-slate-300">·</span><span class="text-emerald-600">${all.filter(s=>s.task?.status==='finished').length} 个已完成</span>`;
-  if(preview)return;
   const meta={shopCount:all.length,runningCount:all.filter(active).length},key=JSON.stringify(meta);
   if(key!==state.metaKey){state.metaKey=key;void call(publisher.tabMeta,meta).catch(()=>{state.metaKey='';});}
 }
@@ -237,10 +223,8 @@ function updateProgressRow(shop){
 }
 $('account-tabs-list').onclick=event=>{
   const close=event.target.closest('[data-action="hide-tab"]');
-  if(preview&&close){void preview.tab(close.dataset.tabId,true).catch(handleError);return;}
   if(close){void call(publisher.tabHide,{id:close.dataset.tabId}).then(result=>{if(result.running)toast('标签已关闭，任务继续运行');}).catch(handleError);return;}
   const tab=event.target.closest('[data-tab]');
-  if(preview&&tab){void preview.tab(tab.dataset.tab).catch(handleError);return;}
   if(tab){void call(publisher.tabSwitch,{id:tab.dataset.tab}).catch(handleError);return;}
   if(event.target.closest('[data-action="add-tab"]')){$('new-account-profile').value='';modal('add-account-modal',true);void profiles($('new-account-profile')).catch(handleError);}
 };
@@ -256,7 +240,7 @@ $('store-table-body').onclick=event=>{
 $('btn-open-settings').onclick=()=>{modal('settings-modal',true);void profiles($('bit-profile')).catch(handleError);};
 $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settings-modal',false);
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
-$('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>{if(preview)modal('settings-modal',false);toast('上架平台已连接');}).catch(handleError);
+$('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>{toast('上架平台已连接');}).catch(handleError);
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
 $('btn-confirm-add-account').onclick=async function(){
@@ -264,13 +248,12 @@ $('btn-confirm-add-account').onclick=async function(){
   this.disabled=true;
   try{
     const profileId=$('new-account-profile').value;
-    if(preview)await connectVendor(profileId);
-    else await call(publisher.openProfile,{profileId});
+    await call(publisher.openProfile,{profileId});
     modal('add-account-modal',false);
   }
   catch(error){handleError(error);}finally{this.disabled=false;}
 };
-if(!preview){
+{
   async function saveConfig(method,input){
     const expected=generation,config=await call(method,input);
     if(expected===generation)applyConfig(config);
@@ -344,7 +327,6 @@ async function loadConnections(){
 }
 (async()=>{
   try{
-    if(preview){applyConfig({});renderAll();await profiles($('bit-profile'));return;}
     state.tabs=await call(publisher.tabList);applyConfig(await call(publisher.config));renderAll();
     await loadConnections();
   }catch(error){handleError(error);}

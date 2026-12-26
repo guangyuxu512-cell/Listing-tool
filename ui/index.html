@@ -111,7 +111,7 @@
             </div>
 
             <!-- 批量填充按钮与弹窗容器 -->
-            <div class="relative" id="batch-fill-wrapper" data-publish>
+            <div class="relative" id="batch-fill-wrapper">
               <button
                 id="btn-batch-fill"
                 type="button"
@@ -172,17 +172,17 @@
               </div>
             </div>
 
-            <div data-publish class="h-5 w-[1px] bg-slate-200 mx-0.5 hidden sm:block"></div>
+            <div class="h-5 w-[1px] bg-slate-200 mx-0.5 hidden sm:block"></div>
 
             <!-- 全选复选框 -->
-            <label data-publish class="inline-flex items-center gap-2 px-2.5 h-9 rounded-lg hover:bg-slate-50 cursor-pointer select-none text-[13px] font-medium text-slate-700">
+            <label class="inline-flex items-center gap-2 px-2.5 h-9 rounded-lg hover:bg-slate-50 cursor-pointer select-none text-[13px] font-medium text-slate-700">
               <input id="checkbox-select-all" type="checkbox" class="saas-checkbox" />
               <span>全选</span>
             </label>
 
             <!-- 主行动按钮：开始选中 -->
             <button
-              id="btn-start-selected" data-publish
+              id="btn-start-selected"
               type="button"
               class="h-9 px-4 rounded-lg text-[13px] font-semibold text-white bg-brand hover:bg-brand-hover active:bg-brand-active disabled:bg-slate-300 disabled:cursor-not-allowed shadow-sm shadow-blue-600/20 inline-flex items-center gap-1.5 transition-all cursor-pointer tabular-nums"
             >
@@ -198,10 +198,10 @@
             <thead class="sticky top-0 z-10">
               <tr class="bg-shell-edge border-b border-slate-200/80 text-[12.5px] font-semibold text-slate-600">
                 <th class="py-3 pl-5 pr-3 w-[32%]">店铺与进度</th>
-                <th class="py-3 px-3 w-[17%]" data-preview-label="分销商品">商品库分组</th>
+                <th class="py-3 px-3 w-[17%]">商品库分组</th>
                 <th class="py-3 px-3 w-[16%]">运费模板</th>
-                <th class="py-3 px-3 w-[10%]" data-preview-label="SKU">数量</th>
-                <th class="py-3 px-3 w-[13%]" data-preview-label="图片核验">上架方式</th>
+                <th class="py-3 px-3 w-[10%]">数量</th>
+                <th class="py-3 px-3 w-[13%]">上架方式</th>
                 <th class="py-3 pl-3 pr-5 w-[12%] text-right">操作</th>
               </tr>
             </thead>
@@ -227,7 +227,7 @@
         <footer class="shrink-0 px-4 sm:px-6 py-3 bg-shell-edge/80 border-t border-slate-200/80 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12.5px] text-slate-500">
           <div class="flex items-center gap-2">
             <i data-lucide="info" class="w-4 h-4 text-blue-500 shrink-0"></i>
-            <span><span data-preview-label="只读分销商品，图片在本机处理，不提交上架">店铺独立运行，支持中途加入与单店停止</span></span>
+            <span><span data-preview-label="本机预检 · 不领取远程任务，不提交上架">店铺独立运行，支持中途加入与单店停止</span></span>
           </div>
 
           <div id="footer-summary" class="flex items-center gap-3 font-medium text-slate-600 tabular-nums">
@@ -236,7 +236,7 @@
         </footer>
       </div>
     </main>
-    <div id="empty-account-workspace" data-preview-label="点击上方 ＋ 添加比特窗口，或从连接设置读取登录" class="hidden flex-1 items-center justify-center text-sm text-slate-500">请选择比特窗口</div>
+    <div id="empty-account-workspace" class="hidden flex-1 items-center justify-center text-sm text-slate-500">请选择比特窗口</div>
   </div>
 
   <!-- 4. 右侧滑出抽屉：店铺上架结果与日志 (Slide-Over Result & Log Drawer) -->
@@ -279,7 +279,7 @@
         <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
           <div class="text-[11px] font-medium text-slate-500 flex items-center gap-1">
             <i data-lucide="timer" class="w-3.5 h-3.5"></i>
-            <span data-preview-label="最近检查">累计耗时</span>
+            <span>累计耗时</span>
           </div>
           <div id="drawer-stat-duration" class="text-xl font-bold text-slate-800 mt-1">--:--</div>
         </div>
@@ -333,7 +333,6 @@
             <select id="bit-group" class="saas-select w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-blue-500"><option value="">全部分组</option></select>
           </div>
           <div class="flex gap-2"><select aria-label="比特窗口" id="bit-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs outline-none"><option value="">选择比特窗口</option></select><button id="refresh-profiles" class="settings-button">刷新</button><button id="vendor-connect" class="settings-primary">读取登录</button></div>
-          <button type="button" class="settings-button" data-login-for="bit-profile" data-preview>打开平台登录页</button>
         </section>
         <details class="border-t border-slate-100 pt-3"><summary class="text-xs font-semibold text-slate-600 cursor-pointer">自动登录 <span id="auto-login-status" class="font-normal"></span></summary>
           <div class="space-y-2 mt-2">
@@ -365,7 +364,7 @@
         <div><label class="block text-xs font-semibold text-slate-600 mb-1.5" for="new-account-group">窗口分组</label>
           <select id="new-account-group" class="saas-select w-full h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"><option value="">全部分组</option></select>
         </div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1.5" for="new-account-profile">比特窗口</label><div class="flex gap-2"><select id="new-account-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"><option value="">选择比特窗口</option></select><button id="refresh-add-profiles" class="settings-button">刷新</button></div><button type="button" class="settings-button" data-login-for="new-account-profile" data-preview>打开平台登录页</button><p id="add-account-status" class="text-xs text-slate-500" role="status"></p></div>
+        <label class="block text-xs font-semibold text-slate-600 mb-1.5" for="new-account-profile">比特窗口</label><div class="flex gap-2"><select id="new-account-profile" class="saas-select flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"><option value="">选择比特窗口</option></select><button id="refresh-add-profiles" class="settings-button">刷新</button></div><p id="add-account-status" class="text-xs text-slate-500" role="status"></p></div>
       <div class="px-5 py-3 bg-slate-50 border-t border-slate-100 flex justify-end gap-2"><button id="btn-cancel-add-account" class="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-200/60 cursor-pointer">取消</button><button id="btn-confirm-add-account" class="px-4 py-1.5 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 cursor-pointer">添加</button></div>
     </div>
   </div>
@@ -378,7 +377,6 @@
 <script src="components.js" defer></script>
 <script src="result-drawer.js" defer></script>
 <script src="publishing.js" defer></script>
-<script src="preflight.js" defer></script>
 <script src="app.js" defer></script>
 </body>
 </html>

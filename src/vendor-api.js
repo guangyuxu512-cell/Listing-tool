@@ -21,6 +21,8 @@ const IMAGE_PATHS=new Set(['/api/goods/oss/imageToOss','/api/goods/oss/imageResi
 export class VendorApi {
   constructor(auth,fetcher=fetch,checkImages){this.headers=authHeaders(auth);this.fetcher=fetcher;this.checkImages=checkImages;}
   async request(path,{method='GET',query,body,write=false,image=false,signal}={}){
+    if(process.platform==='darwin'&&(write||image))
+      throw Object.assign(new Error('当前 Mac 版只做提交前检查'),{beforeRequest:true});
     if(!(write?WRITE_PATHS:image?IMAGE_PATHS:READ_PATHS).has(path) || ((write||image) && method!=='POST'))throw new Error('不支持的聚水潭请求');
     const suffix=query?'?'+new URLSearchParams(Object.entries(query).filter(([,v])=>v!==undefined&&v!==null).map(([k,v])=>[k,String(v)])):'';
     let response;
