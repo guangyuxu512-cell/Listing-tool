@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" x2=".8" y1="0" y2="1">
+      <stop stop-color="#29d5b3"/><stop offset=".55" stop-color="#09998c"/><stop offset="1" stop-color="#00605d"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".6"/><stop offset=".5" stop-color="white" stop-opacity=".08"/><stop offset="1" stop-color="#102646" stop-opacity=".24"/>
+    </linearGradient>
+    <linearGradient id="ivory" x2=".1" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#e3fff1"/></linearGradient>
+  </defs>
+  <rect x="2" y="2" width="252" height="252" rx="58" fill="url(#bg)"/>
+  <rect x="3" y="3" width="250" height="250" rx="57" fill="none" stroke="url(#edge)" stroke-width="2"/>
+  <path d="M85 104V89a43 43 0 0 1 86 0v15" fill="none" stroke="#b9ffdf" stroke-width="15" stroke-linecap="round"/>
+  <path d="M72 84h112q13 0 15 16l10 84q2 24-24 24H71q-26 0-24-24l10-84q2-16 15-16z" fill="#003c42" opacity=".22"/>
+  <path d="M72 80h112q13 0 15 16l10 84q2 24-24 24H71q-26 0-24-24l10-84q2-16 15-16z" fill="url(#ivory)"/>
+  <path d="m93 145 23 23 48-50" fill="none" stroke="#008a80" stroke-linecap="round" stroke-linejoin="round" stroke-width="18"/>
+</svg>

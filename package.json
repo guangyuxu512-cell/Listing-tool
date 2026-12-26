@@ -7,7 +7,7 @@
   "siyuWatchdogDiagnostic": 1,
   "siyuWatchdogUpdate": 1,
   "siyuWatchdogReviewUpdate": 1,
-  "description": "聚水潭抖音上架工具",
+  "description": "思余上架",
   "scripts": {
     "build": "node scripts/build.cjs",
     "pretest": "python -m pip install -r remote-control/requirements.txt",

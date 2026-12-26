@@ -5,10 +5,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {LocalBook} from '../ledger.mjs';
-import {MacWorkspace} from '../workspace.mjs';
-import {profileRef,bindingRef,readRoute,openLogin} from '../reader.mjs';
-import {inspect,checkImages} from '../inspect.mjs';
+import {LocalBook} from '../../src/preview/ledger.mjs';
+import {PreviewWorkspace} from '../../src/preview/workspace.mjs';
+import {profileRef,bindingRef,readRoute,openLogin} from '../../src/preview/reader.mjs';
+import {inspect,checkImages} from '../../src/preview/inspect.mjs';
 import {animatedImage} from '../../src/listing-image-encode.js';
 
 const temp=()=>mkdtempSync(join(tmpdir(),'siyu-mac-only-'));
@@ -53,7 +53,7 @@ test('same item in two books, only first may write; no lock on unrelated item',a
   assert.equal((await b.perform(item,{run:never})).state,'confirmed');
 });
 test('four processes racing on a shared store issue exactly one simulated submission',async()=>{
-  const dir=temp(),module=new URL('../ledger.mjs',import.meta.url).href;
+  const dir=temp(),module=new URL('../../src/preview/ledger.mjs',import.meta.url).href;
   const source='import {LocalBook} from '+JSON.stringify(module)+';import {appendFileSync} from "node:fs";'+
     'const root='+JSON.stringify(dir)+';await new LocalBook(root).perform('+JSON.stringify(item)+
     ',{run:async t=>{appendFileSync(root+"/sent","1");return {...t,state:"confirmed"};}});';
@@ -74,7 +74,7 @@ test('offline after transmission, restart queries only, no proof preserves unkno
   assert.equal((await b.perform(item,net)).state,'confirmed');assert.equal(net.queries,1);assert.equal(net.calls,1);
 });
 test('real child exits between writing intent and receiving response, only a matching receipt resolves it',async()=>{
-  const dir=temp(),file=new URL('../ledger.mjs',import.meta.url).href;
+  const dir=temp(),file=new URL('../../src/preview/ledger.mjs',import.meta.url).href;
   const code='import {LocalBook} from '+JSON.stringify(file)+';await new LocalBook('+JSON.stringify(dir)+').perform('+JSON.stringify(item)+',{run:async()=>process.exit(45)});';
   const child=spawnSync(process.execPath,['--input-type=module','-e',code],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},timeout:12000});
   assert.equal(child.status,45,String(child.stderr));
@@ -141,7 +141,7 @@ test('one timeout keeps the failed image visible, other images complete',async()
 test('profile and shop selection are versioned; earlier async responses cannot replace newer bindings',async()=>{
   const f=fixture(),dir=temp();
   let release;const waiting=new Promise(r=>{release=r;});
-  const work=new MacWorkspace(dir,f.processPhoto,{bit:{ports:async()=>({}),listWindows:async()=>[{id:'A',seq:1},{id:'B',seq:2}]},
+  const work=new PreviewWorkspace(dir,f.processPhoto,{bit:{ports:async()=>({}),listWindows:async()=>[{id:'A',seq:1},{id:'B',seq:2}]},
     reader:async(_,id,bound,cb)=>{
       if(id==='A')await waiting;
       const profile=profileRef(id);
@@ -158,4 +158,29 @@ test('profile and shop selection are versioned; earlier async responses cannot r
   await assert.rejects(work.check(req),/选择店铺/);
   assert.equal(work.book.lastShop(profileRef('B'),bindingRef(profileRef('B'),'other')),null);
   assert.equal(work.book.history(bindingRef(profileRef('A'),'A'),'11').length,0);
+});
+
+test('same window keeps each shop page and report independent even with reordered reads',async()=>{
+  const f=fixture(),profile=profileRef('one'),binding=bindingRef(profile,'account');
+  Object.freeze(f.item); // A catalog may return the same immutable row to two shops.
+  const shops=[{id:'11',name:'小店甲',enabled:true},{id:'22',name:'小店乙',enabled:true}];
+  let release;
+  const slow=new Promise(r=>{release=r;});
+  const work=new PreviewWorkspace(temp(),f.processPhoto,{
+    bit:{ports:async()=>({}),listWindows:async()=>[{id:'one',seq:1}]},
+    reader:async(_bit,_id,_binding,fn)=>fn({...f.reader,profile,binding,account:'account',shops,
+      async products(page){if(page===2)await slow;return [f.item];}}),download:f.download});
+  const [w]=await work.profiles(),{revision}=await work.connect(w.key);
+  const a={revision,shop:'11',page:1},b={revision,shop:'22',page:1};
+  const stale=work.products({...a,page:2});
+  const [listA,listB]=await Promise.all([work.products(a),work.products(b)]);
+  release();
+  await assert.rejects(stale,/切换/);
+  await assert.rejects(work.check({...a,item:listB.items[0].key}),/当前店铺/);
+  const [x,y]=await Promise.all([
+    work.check({...a,item:listA.items[0].key}),work.check({...b,item:listB.items[0].key})]);
+  assert.equal(x.report.shop,'小店甲');assert.equal(y.report.shop,'小店乙');
+  assert.equal(x.product,listA.items[0].product);
+  assert.deepEqual((await work.products(b)).history,[y]);
+  assert.deepEqual((await work.products(a)).history,[x]);
 });

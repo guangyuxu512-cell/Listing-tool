@@ -1,11 +1,11 @@
-import {checkProduct} from '../src/preflight.js';
-import {selectMainImages,detailImagePlan} from '../src/product-images.js';
-import {IMAGE_LIMIT, COPY_LIMIT, imageType, readListingImage} from '../src/listing-image-reader.js';
-import {encodeListingImage} from '../src/listing-image-encode.js';
-import {supplierSkuMap} from '../src/supplier-source.js';
-import {inspectCategoryAttributes} from '../src/category-attributes.js';
-import {platformAttributes,mergePlatformAttributes} from '../src/source-data.js';
-import {platformRuleIssues} from '../src/platform-rules.js';
+import {checkProduct} from '../preflight.js';
+import {selectMainImages,detailImagePlan} from '../product-images.js';
+import {IMAGE_LIMIT, COPY_LIMIT, imageType, readListingImage} from '../listing-image-reader.js';
+import {encodeListingImage} from '../listing-image-encode.js';
+import {supplierSkuMap} from '../supplier-source.js';
+import {inspectCategoryAttributes} from '../category-attributes.js';
+import {platformAttributes,mergePlatformAttributes} from '../source-data.js';
+import {platformRuleIssues} from '../platform-rules.js';
 
 const text=value=>String(value??'').trim();
 const link=value=>text(value?.imageUrl||value?.url||value);

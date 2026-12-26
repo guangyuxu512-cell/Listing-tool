@@ -1,6 +1,6 @@
 const tokens=require('./theme-tokens.cjs');
 module.exports = {
-  content:['./ui/index.html','./ui/components.js','./ui/app.js'],
+  content:['./ui/index.html','./ui/components.js','./ui/app.js','./ui/preflight.js','./ui/result-drawer.js','./ui/publishing.js'],
   theme:{extend:{
     fontFamily:{sans:tokens.fontFamily},boxShadow:tokens.shadows,
     spacing:{13:tokens.spacing.titleBar},

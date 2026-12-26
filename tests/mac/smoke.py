@@ -35,7 +35,15 @@ finally:
  command('hdiutil','detach',mount)
 command('codesign','--verify','--deep','--strict',program)
 metadata=plistlib.loads((program/'Contents/Info.plist').read_bytes())
-assert metadata['CFBundleShortVersionString']==want['version']
+assert metadata['CFBundleShortVersionString']==want['version'] and metadata['CFBundleVersion']==str(want['build'])
+assert metadata['CFBundleDisplayName']=='思余上架' and metadata['CFBundleName']==metadata['CFBundleExecutable']
+helper=metadata['CFBundleName']+' Helper'
+assert (program/'Contents/Frameworks'/(helper+'.app')/'Contents/MacOS'/helper).is_file()
+ui=program/'Contents/Resources/app/ui'
+assert (ui/'brand.svg').read_bytes()==(root/'input/app/ui/brand.svg').read_bytes()
+assert (ui/'preflight.js').is_file() and not (ui/'publishing.js').exists()
+assert '聚水潭' not in (ui/'index.html').read_text()
+assert (program/'Contents/Resources/app/main.cjs').read_bytes()==(root/'input/app/main.cjs').read_bytes()
 assert (program/'Contents/Resources'/metadata['CFBundleIconFile']).stat().st_size>4096
 exe=program/'Contents/MacOS'/metadata['CFBundleExecutable']
 assert command('lipo','-archs',exe).strip()=='arm64'

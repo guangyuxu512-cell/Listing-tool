@@ -7,7 +7,7 @@ import {runInNewContext} from 'node:vm';
 import {tmpdir} from 'node:os';
 import {mkdtempSync,readdirSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {MacWorkspace} from '../workspace.mjs';
+import {PreviewWorkspace} from '../../src/preview/workspace.mjs';
 
 // Completely local Bit target, browser protocol and in-page fetch. Runs the real
 // login reader, same-origin route filter, shop parser, media and SKU validations.
@@ -56,7 +56,7 @@ test('one synthetic shop through the complete CDP read path, then a changed logi
   }));
   const dir=mkdtempSync(join(tmpdir(),'siyu-mac-only-'));
   const bit={listWindows:async()=>[{id:'test',seq:7}],resetCache(){},ports:async()=>({test:server.address().port})};
-  const app=new MacWorkspace(dir,async()=>({changed:false,bytes:10}),{bit,download:async()=>({bytes:Buffer.alloc(10)})});
+  const app=new PreviewWorkspace(dir,async()=>({changed:false,bytes:10}),{bit,download:async()=>({bytes:Buffer.alloc(10)})});
   const [profile]=await app.profiles(),session=await app.connect(profile.key);
   assert.equal(session.shops.length,1);
   const input={revision:session.revision,shop:'25',page:1};

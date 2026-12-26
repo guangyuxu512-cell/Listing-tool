@@ -26,6 +26,21 @@ function toast(message,type='info'){
 }
 function handleError(error){toast(error?.message||'操作失败','error');}
 function modal(id,show){const node=$(id);node.classList.toggle('hidden',!show);node.classList.toggle('flex',show);}
+// Capabilities are supplied by the preload. Both modes share one view and one generation.
+const preview=publisher.preflightOnly===true?window.ListingPreflight.attach({
+  state,call,toast,handleError,render:renderAll,connect:connectVendor,drawer:shop=>drawer.open(shop),
+  reset(){
+    if(vendorRead)throw new Error('正在读取平台登录，请稍后');
+    generation++;
+    if(state.drawerShop)drawer.close();
+    state.tabs.activeId='';state.shops.clear();applyConfig({});
+  }
+}):null;
+const revision=()=>generation;
+const drawer=window.createResultDrawer({$,C,state,preview,revision,call,handleError,toast});
+const actions=preview||window.bindPublishing({$,C,state,revision,checkCurrent,call,binding,persist,
+  renderAll,modal,handleError,toast,active,selected,isFiltered});
+
 function showLogin(status){
   const config=state.config;
   const pending=status&&!['已启用','已停用','登录已恢复'].includes(status);
@@ -39,11 +54,19 @@ function applyConfig(config,clearLogin=false){
     !state.config.hasVendor&&config.hasVendor&&config.profileId===config.boundProfileId;
   state.config=config;
   showLogin(config.autoLogin?.status);
+  const connected=!!(config.hasVendor&&(preview||config.hasCloudToken));
+  $('settings-ping').classList.toggle('hidden',!connected);
+  $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
+  if(preview){
+    $('concurrency-indicator').textContent=config.profileName||'等待连接';
+    $('bit-profile').value=config.profileId||'';
+    return;
+  }
   if(clearLogin||changed&&!firstRead){
     $('auto-login-user').value='';$('auto-login-password').value='';$('auto-login-agreed').checked=false;
   }
-  $('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'聚水潭账号';
-  $('auto-login-password').placeholder=config.autoLogin?.configured?'密码已保存':'聚水潭密码';
+  $('auto-login-user').placeholder=config.autoLogin?.configured?'账号已保存':'平台账号';
+  $('auto-login-password').placeholder=config.autoLogin?.configured?'密码已保存':'平台密码';
   $('cloud-status').textContent=config.hasCloudToken?'已保存':'未连接';
   $('cloud-base').value=config.cloudBase||'';$('cloud-token').value='';$('cloud-token').placeholder=config.hasCloudToken?'已保存':'商品库 Token';
   $('bit-port').value=config.bitPort||'';$('bit-key').value='';$('bit-key').placeholder=config.hasBitKey?'已保存':'API 密钥（可选）';
@@ -55,9 +78,6 @@ function applyConfig(config,clearLogin=false){
   $('remote-status').textContent=config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
   $('remote-toggle').hidden=config.awaitingRemote?!config.hasVendor:!config.remote?.paired;
   $('remote-toggle').textContent=config.awaitingRemote?'启用 AI 接单':config.remote?.enabled?'停用':'启用';
-  const connected=!!(config.hasVendor&&config.hasCloudToken);
-  $('settings-ping').classList.toggle('hidden',!connected);
-  $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
   const bound=config.boundProfileId;
   $('bit-profile').disabled=!!bound;
   $('refresh-profiles').hidden=!!bound;
@@ -82,7 +102,7 @@ function mergeShops(items,config=state.config){
     const id=String(row.id),prior=old.get(id),saved=config.shopSettings?.[id]||{};
     next.set(id,{id,name:String(row.name||id),enabled:!!row.enabled,checked:prior?.checked??chosen.has(id),
       settings:prior?.settings||{groupId:'',freightId:config.freightByShop?.[id]||'',count:'',saleType:'',...saved},
-      freight:prior?.freight,task:prior?.task,progress:prior?.progress});
+      preview:preview?.empty(),freight:prior?.freight,task:prior?.task,progress:prior?.progress});
   }
   for(const [id,prior] of old)if(!next.has(id)&&active(prior))next.set(id,{...prior,enabled:false});
   state.shops=next;renderAll();
@@ -111,22 +131,6 @@ async function loadGroups(){
   const id=++groupRead,groups=await call(publisher.groups);
   if(groupRead===id){state.groups=groups;renderAll();}
 }
-async function loadFreight(shop){
-  if(shop.freight)return shop.freight;
-  if(state.freightRequests.has(shop.id))return state.freightRequests.get(shop.id);
-  const expected=generation;
-  const request=(async()=>{
-    const result=await call(publisher.freight,{shopId:shop.id});
-    checkCurrent(expected);
-    const current=state.shops.get(shop.id);
-    if(current&&current.settings===shop.settings)current.freight=result;
-    shop.freight=result;
-    const valid=result.items.some(item=>String(item.id)===String(shop.settings.freightId));
-    if(!valid)shop.settings.freightId=result.defaultId&&result.items.some(item=>String(item.id)===String(result.defaultId))?String(result.defaultId):'';
-    return result;
-  })().finally(()=>{if(state.freightRequests.get(shop.id)===request)state.freightRequests.delete(shop.id);});
-  state.freightRequests.set(shop.id,request);return request;
-}
 async function loadTaskState(){
   if(!state.config.hasVendor)return;
   const expected=generation,jobs=await call(publisher.storeTasks);
@@ -146,17 +150,22 @@ async function loadTaskState(){
 }
 async function connectVendor(profileId){
   if(vendorRead){
-    if(vendorRead.profileId!==profileId)throw new Error('正在读取聚水潭登录，请稍后');
+    if(vendorRead.profileId!==profileId)throw new Error('正在读取平台登录，请稍后');
     return vendorRead.promise;
   }
   generation++;
   state.freightRequests.clear();
   $('batch-fill-popover').classList.add('hidden');
-  if(state.drawerShop)closeDrawer();
+  if(state.drawerShop)drawer.close();
   const promise=call(publisher.vendorConnect,{profileId}).then(async result=>{
     state.shops.clear();state.startingShops=new Set();state.drawerRows=[];
     $('allow-repeat').checked=false;
-    applyConfig(result.config);mergeShops(result.shops,result.config);await loadTaskState();
+    if(preview){
+      preview.connected(result.config,result.shops);
+      state.search='';state.filter='all';$('search-store-input').value='';$('btn-clear-search').classList.add('hidden');
+    }
+    applyConfig(result.config);mergeShops(result.shops,result.config);
+    if(!preview)await loadTaskState();
   });
   vendorRead={profileId,promise};
   try{await promise;}finally{vendorRead=null;}
@@ -168,7 +177,7 @@ async function saveAutoLogin(disable=false){
   $('save-auto-login').disabled=$('disable-auto-login').disabled=true;
   try{
     if(!disable&&bound&&!state.config.hasVendor)await connectVendor(bound);
-    if(profileId!==state.config.profileId||!state.config.hasVendor)throw new Error('请先连接当前比特窗口的聚水潭账号');
+    if(profileId!==state.config.profileId||!state.config.hasVendor)throw new Error('请先连接当前比特窗口的平台账号');
     const action=disable?{disable:true}:{username:$('auto-login-user').value,password:$('auto-login-password').value,
       agreed:$('auto-login-agreed').checked};
     const expected=generation;
@@ -179,8 +188,6 @@ async function saveAutoLogin(disable=false){
     toast(disable?'自动登录已停用':'自动登录已启用');
   }finally{$('save-auto-login').disabled=$('disable-auto-login').disabled=false;}
 }
-function saveSelection(){return persist(publisher.select,{shopIds:[...state.shops.values()].filter(s=>s.checked).map(s=>s.id),groupId:''});}
-function saveShop(shop){return persist(publisher.shopSettings,{shopId:shop.id,...shop.settings});}
 
 function renderTabs(){
   $('account-tabs-list').innerHTML=state.tabs.tabs.map(tab=>C.tab(tab,tab.id===state.tabs.activeId)).join('')+
@@ -204,9 +211,9 @@ function renderFilters(){
 }
 function renderRows(){
   const list=[...state.shops.values()].filter(isFiltered);
-  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index)).join('');
+  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview?.cells)).join('');
   $('empty-state').classList.toggle('hidden',list.length>0);
-  $('empty-state').querySelector('p').textContent=state.shops.size?'未找到匹配的店铺任务':'请先连接聚水潭';
+  $('empty-state').querySelector('p').textContent=state.shops.size?'未找到匹配的店铺任务':'请先连接上架平台';
 }
 function renderSummary(){
   const visible=[...state.shops.values()].filter(isFiltered).filter(s=>s.enabled&&!active(s)),number=visible.filter(s=>s.checked).length;
@@ -215,6 +222,7 @@ function renderSummary(){
   $('start-selected-label').textContent=`开始选中 (${count})`;$('batch-target-count').textContent=`已选 ${count} 家`;
   const all=[...state.shops.values()],total=all.reduce((n,s)=>n+(Number(s.progress?.total)||0),0),done=all.reduce((n,s)=>n+(Number(s.progress?.completed)||0),0);
   $('footer-summary').innerHTML=`<span>总进度: <strong class="text-slate-900">${done} / ${total}</strong> 件</span><span class="text-slate-300">·</span><span class="text-blue-600">${all.filter(active).length} 个运行中</span><span class="text-slate-300">·</span><span class="text-emerald-600">${all.filter(s=>s.task?.status==='finished').length} 个已完成</span>`;
+  if(preview)return;
   const meta={shopCount:all.length,runningCount:all.filter(active).length},key=JSON.stringify(meta);
   if(key!==state.metaKey){state.metaKey=key;void call(publisher.tabMeta,meta).catch(()=>{state.metaKey='';});}
 }
@@ -226,196 +234,102 @@ function updateProgressRow(shop){
   for(const name of [...bar.classList])if(/^progress-\d+$/.test(name))bar.classList.remove(name);
   bar.classList.add('progress-'+pct);label.textContent=done+'/'+total;renderSummary();
 }
-async function startStores(stores){
-  if(!stores.length)throw new Error('请选择店铺');
-  if(!state.config.hasVendor||!state.config.hasCloudToken){modal('settings-modal',true);throw new Error('请先连接聚水潭和商品库');}
-  if(stores.some(shop=>state.startingShops.has(shop.id)))throw new Error('店铺任务正在启动');
-  const expected=generation,starting=state.startingShops,windowBinding=binding();
-  checkCurrent(expected);
-  for(const shop of stores)starting.add(shop.id);
-  try{
-  await state.saves;
-  checkCurrent(expected);
-  const needsFreight=stores.filter(shop=>!shop.freight),loaded=await Promise.allSettled(needsFreight.map(loadFreight));
-  checkCurrent(expected);
-  const failure=loaded.findIndex(value=>value.status==='rejected');
-  if(failure>=0)throw new Error(needsFreight[failure].name+'：'+(loaded[failure].reason?.message||'运费模板读取失败'));
-  for(const shop of stores){
-    if(!shop.settings.groupId)throw new Error(shop.name+'：请选择商品库分组');
-    if(!shop.settings.freightId)throw new Error(shop.name+'：请选择运费模板');
-    if(!['0','1','2'].includes(String(shop.settings.saleType)))throw new Error(shop.name+'：请选择上架方式');
-    if(shop.settings.count&&(!/^\d+$/.test(shop.settings.count)||Number(shop.settings.count)<1))throw new Error(shop.name+'：上架数量无效');
-    await saveShop(shop);
-    checkCurrent(expected);
-  }
-  const result=await call(publisher.storeStart,{windowBinding,targets:stores.map(shop=>({shopId:shop.id,shopName:shop.name,...shop.settings})),allowRepeat:$('allow-repeat').checked});
-  if(expected!==generation)return;
-  for(const task of result.tasks||[]){const shop=state.shops.get(String(task.shopId));if(shop&&(!shop.task||shop.task.id===task.id||!active(shop)))shop.task=task;}
-  for(const failure of result.rejected||[])toast((state.shops.get(String(failure.shopId))?.name||'店铺')+'：'+failure.error,'error');
-  $('allow-repeat').checked=false;renderAll();
-  }finally{for(const shop of stores)starting.delete(shop.id);}
-}
-
-function openDrawer(store){
-  state.drawerShop=store.id;$('drawer-store-avatar').textContent=store.name.charAt(0).toUpperCase();$('drawer-store-name').textContent=store.name;
-  $('drawer-status-badge').innerHTML=C.badge(store.task?.status);$('drawer-store-meta').textContent=(state.groups.find(g=>g.id===store.settings.groupId)?.name||'')+' · '+({'0':'直接上架','1':'放入草稿箱','2':'放入仓库'})[store.settings.saleType];
-  $('result-drawer-backdrop').classList.remove('hidden');requestAnimationFrame(()=>$('result-drawer-backdrop').classList.remove('opacity-0'));
-  $('result-drawer').classList.remove('translate-x-full');updateDuration(store);
-  clearInterval(state.drawerTimer);state.drawerTimer=setInterval(()=>updateDuration(store),1000);
-  void refreshDrawer(store).catch(handleError);
-}
-function closeDrawer(){state.drawerShop='';clearInterval(state.drawerTimer);state.drawerTimer=null;$('result-drawer').classList.add('translate-x-full');$('result-drawer-backdrop').classList.add('opacity-0');setTimeout(()=>$('result-drawer-backdrop').classList.add('hidden'),200);}
-function updateDuration(store){
-  const started=Date.parse(store.task?.createdAt),finished=Date.parse(store.task?.finishedAt);
-  if(!Number.isFinite(started)){$('drawer-stat-duration').textContent='--:--';return;}
-  const seconds=Math.max(0,Math.floor(((Number.isFinite(finished)?finished:Date.now())-started)/1000));
-  const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds%3600/60),tail=String(seconds%60).padStart(2,'0');
-  $('drawer-stat-duration').textContent=(hours?String(hours).padStart(2,'0')+':':'')+String(minutes).padStart(2,'0')+':'+tail;
-}
-async function refreshDrawer(store){
-  if(!store.task)return;
-  const expected=generation,taskId=store.task.id,job=await call(publisher.storeResult,{taskId});
-  if(expected!==generation||state.drawerShop!==store.id||state.shops.get(store.id)?.task?.id!==taskId)return;
-  const rows=Array.isArray(job.tasks)?job.tasks.filter(row=>String(row.shopId)===store.id):[];
-  const review=row=>row.status==='uncertain'||row.status==='deferred';
-  rows.sort((a,b)=>Number(review(b))-Number(review(a)));state.drawerRows=rows;
-  const count=status=>rows.filter(row=>row.status===status).length;
-  $('drawer-stat-success').textContent=count('success');$('drawer-stat-failed').textContent=count('failed')+count('uncertain')+count('deferred');
-  updateDuration(store);
-  const done=rows.filter(row=>['success','failed','uncertain','deferred'].includes(row.status)).length,total=rows.length,pct=total?Math.round(done*100/total):0;
-  $('drawer-progress-text').textContent=`${done} / ${total} (${pct}%)`;
-  const bar=$('drawer-progress-bar');for(const name of [...bar.classList])if(/^progress-\d+$/.test(name))bar.classList.remove(name);bar.classList.add('progress-'+pct);
-  const labels={success:'已提交',failed:'失败',uncertain:'待确认',deferred:'暂缓',queued:'未执行',checking:'检查中',preparing:'准备中',upserting:'写入中',submitting:'提交中',watching:'等待平台结果'};
-  $('drawer-log-list').innerHTML=rows.length?rows.map(row=>`<div class="py-3 text-xs"><div class="font-medium text-slate-800">${C.esc(row.title||row.productId||'商品')}</div><div class="${review(row)?'font-medium text-amber-700':'text-slate-500'} mt-1">${C.esc(labels[row.status]||'处理中')}${row.message?'：'+C.esc(row.message):''}</div>${row.productId?`<button data-product="${C.esc(row.productId)}" class="mt-1 text-blue-600 hover:text-blue-700">打开商品库</button>`:''}</div>`).join(''):'<div class="py-6 text-xs text-slate-400">暂无处理记录</div>';
-}
-
 $('account-tabs-list').onclick=event=>{
   const close=event.target.closest('[data-action="hide-tab"]');
+  if(preview&&close){void preview.tab(close.dataset.tabId,true).catch(handleError);return;}
   if(close){void call(publisher.tabHide,{id:close.dataset.tabId}).then(result=>{if(result.running)toast('标签已关闭，任务继续运行');}).catch(handleError);return;}
-  const tab=event.target.closest('[data-tab]');if(tab){void call(publisher.tabSwitch,{id:tab.dataset.tab}).catch(handleError);return;}
+  const tab=event.target.closest('[data-tab]');
+  if(preview&&tab){void preview.tab(tab.dataset.tab).catch(handleError);return;}
+  if(tab){void call(publisher.tabSwitch,{id:tab.dataset.tab}).catch(handleError);return;}
   if(event.target.closest('[data-action="add-tab"]')){$('new-account-profile').value='';modal('add-account-modal',true);void profiles($('new-account-profile')).catch(handleError);}
 };
 $('status-filter-pills').onclick=event=>{const button=event.target.closest('[data-filter]');if(button){state.filter=button.dataset.filter;renderAll();}};
 $('search-store-input').oninput=event=>{state.search=event.target.value;$('btn-clear-search').classList.toggle('hidden',!state.search);renderAll();};
 $('btn-clear-search').onclick=()=>{$('search-store-input').value='';state.search='';$('btn-clear-search').classList.add('hidden');renderAll();};
 $('btn-reset-filters').onclick=()=>{state.filter='all';state.search='';$('search-store-input').value='';$('btn-clear-search').classList.add('hidden');renderAll();};
-$('checkbox-select-all').onchange=event=>{for(const shop of state.shops.values())if(isFiltered(shop)&&shop.enabled&&!active(shop))shop.checked=event.target.checked;renderAll();void saveSelection().catch(handleError);};
-$('store-table-body').addEventListener('focusin',event=>{
-  if(event.target.dataset.field!=='freightId')return;
-  const shop=state.shops.get(event.target.closest('[data-shop]')?.dataset.shop);
-  if(shop&&!shop.freight)void loadFreight(shop).then(()=>{renderAll();}).catch(handleError);
-});
-$('store-table-body').onchange=event=>{
-  const row=event.target.closest('[data-shop]'),shop=state.shops.get(row?.dataset.shop),field=event.target.dataset.field;if(!shop||!field)return;
-  if(field==='checked'){shop.checked=event.target.checked;renderAll();void saveSelection().catch(handleError);
-    if(shop.checked&&!shop.freight)void loadFreight(shop).then(renderAll).catch(handleError);return;}
-  shop.settings[field]=event.target.value;void saveShop(shop).catch(handleError);
-};
 $('store-table-body').onclick=event=>{
   const button=event.target.closest('[data-action]'),shop=state.shops.get(button?.closest('[data-shop]')?.dataset.shop);if(!button||!shop)return;
-  if(button.dataset.action==='start')void startStores([shop]).catch(handleError);
-  if(button.dataset.action==='stop'&&shop.task)void call(publisher.storeStop,{taskId:shop.task.id,windowBinding:binding()}).catch(handleError);
-  if(button.dataset.action==='result'&&shop.task)openDrawer(shop);
+  if(button.dataset.action==='result'){if(shop.task)drawer.open(shop);return;}
+  void actions.act(shop,button.dataset.action).catch(handleError);
 };
-$('btn-start-selected').onclick=()=>void startStores(selected()).catch(handleError);
-$('btn-batch-fill').onclick=async()=>{
-  try{
-    $('batch-group').innerHTML=C.option('','保持原分组不变','')+state.groups.map(g=>C.option(g.id,g.name,'')).join('');
-    const expected=generation,stores=selected();await Promise.all(stores.map(loadFreight));
-    checkCurrent(expected);
-    let common=stores.length?stores[0].freight.items.map(item=>item.name):[];
-    for(const shop of stores.slice(1))common=common.filter(name=>shop.freight.items.some(item=>item.name===name));
-    $('batch-template').innerHTML=C.option('','保持原模板不变','')+[...new Set(common)].map(name=>C.option(name,name,'')).join('');
-    $('batch-fill-popover').classList.toggle('hidden');renderAll();
-  }catch(error){handleError(error);}
-};
-$('btn-cancel-batch').onclick=()=>$('batch-fill-popover').classList.add('hidden');
-$('btn-apply-batch').onclick=async()=>{
-  const expected=generation;
-  try{for(const shop of selected()){
-    checkCurrent(expected);
-    if($('batch-group').value)shop.settings.groupId=$('batch-group').value;
-    if($('batch-template').value){const matches=shop.freight.items.filter(item=>item.name===$('batch-template').value);if(matches.length!==1)throw new Error(shop.name+'的同名运费模板不唯一');shop.settings.freightId=String(matches[0].id);}
-    if($('batch-qty').value)shop.settings.count=$('batch-qty').value==='__all__'?'':$('batch-qty').value;
-    if($('batch-method').value!=='')shop.settings.saleType=$('batch-method').value;
-    await saveShop(shop);
-  }$('batch-fill-popover').classList.add('hidden');renderAll();}catch(error){handleError(error);}
-};
-$('btn-close-drawer').onclick=closeDrawer;$('btn-drawer-done').onclick=closeDrawer;$('result-drawer-backdrop').onclick=closeDrawer;
-$('drawer-log-list').onclick=event=>{const button=event.target.closest('[data-product]');if(button)void call(publisher.openProduct,{productId:button.dataset.product}).catch(handleError);};
-$('btn-copy-logs').onclick=()=>void navigator.clipboard.writeText(state.drawerRows.filter(row=>row.status!=='success').map(row=>(row.title||row.productId)+'：'+(row.message||row.status)).join('\n')).then(()=>toast('已复制异常日志')).catch(handleError);
-
 $('btn-open-settings').onclick=()=>{modal('settings-modal',true);void profiles($('bit-profile')).catch(handleError);};
 $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settings-modal',false);
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
-async function saveConfig(method,input){
-  const expected=generation,config=await call(method,input);
-  if(expected===generation)applyConfig(config);
-}
-$('bit-save').onclick=()=>void saveConfig(publisher.bit,{port:$('bit-port').value,key:$('bit-key').value}).then(()=>profiles($('bit-profile'))).then(()=>toast('比特设置已保存')).catch(handleError);
-$('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>toast('聚水潭已连接')).catch(handleError);
-$('save-auto-login').onclick=()=>void saveAutoLogin().catch(handleError);
-$('disable-auto-login').onclick=()=>void saveAutoLogin(true).catch(handleError);
-$('cloud-connect').onclick=async()=>{
-  try{
-    const expected=generation;
-    const result=await call(publisher.cloudConnect,{base:$('cloud-base').value,token:$('cloud-token').value});
-    if(expected!==generation)return;
-    if(result.config.cloudBase!==state.config.cloudBase){
-      generation++;state.freightRequests.clear();$('allow-repeat').checked=false;
-      $('batch-fill-popover').classList.add('hidden');
-      if(state.drawerShop)closeDrawer();
-      for(const shop of state.shops.values())shop.settings.groupId='';
-    }
-    groupRead++;applyConfig(result.config);state.groups=result.groups;renderAll();toast('商品库已连接');
-  }catch(error){handleError(error);}
-};
-$('save-concurrency').onclick=()=>void saveConfig(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(()=>toast('并发设置已保存')).catch(handleError);
-$('save-feishu').onclick=()=>void saveConfig(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(()=>toast('飞书通知已保存')).catch(handleError);
-$('disable-feishu').onclick=()=>void saveConfig(publisher.feishu,{disable:true}).then(()=>toast('飞书通知已停用')).catch(handleError);
-$('remote-toggle').onclick=async()=>{
-  try{
-    const {awaitingRemote,profileId,accountVersion,remote}=state.config;
-    if(awaitingRemote){
-      applyConfig(await call(publisher.enableNew,{profileId,accountVersion}));
-      toast('远程调用设置已更新');
-    }else{
-      await saveConfig(publisher.remoteEnable,{enabled:!remote?.enabled,windowBinding:binding()});
-      toast('远程调用设置已更新');
-    }
-  }catch(error){handleError(error);}
-};
+$('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>{if(preview)modal('settings-modal',false);toast('上架平台已连接');}).catch(handleError);
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
 $('btn-confirm-add-account').onclick=async function(){
   if(this.disabled)return;
   this.disabled=true;
-  try{await call(publisher.openProfile,{profileId:$('new-account-profile').value});modal('add-account-modal',false);}
+  try{
+    const profileId=$('new-account-profile').value;
+    if(preview)await connectVendor(profileId);
+    else await call(publisher.openProfile,{profileId});
+    modal('add-account-modal',false);
+  }
   catch(error){handleError(error);}finally{this.disabled=false;}
 };
-for(const [id,action] of [['btn-minimize','minimize'],['btn-toggle-maximize','maximize'],['btn-close-window','close']])$(id).onclick=()=>void call(publisher.windowControl,{action}).catch(handleError);
+if(!preview){
+  async function saveConfig(method,input){
+    const expected=generation,config=await call(method,input);
+    if(expected===generation)applyConfig(config);
+  }
+  $('bit-save').onclick=()=>void saveConfig(publisher.bit,{port:$('bit-port').value,key:$('bit-key').value}).then(()=>profiles($('bit-profile'))).then(()=>toast('比特设置已保存')).catch(handleError);
+  $('save-auto-login').onclick=()=>void saveAutoLogin().catch(handleError);
+  $('disable-auto-login').onclick=()=>void saveAutoLogin(true).catch(handleError);
+  $('cloud-connect').onclick=async()=>{
+    try{
+      const expected=generation;
+      const result=await call(publisher.cloudConnect,{base:$('cloud-base').value,token:$('cloud-token').value});
+      if(expected!==generation)return;
+      if(result.config.cloudBase!==state.config.cloudBase){
+        generation++;state.freightRequests.clear();$('allow-repeat').checked=false;
+        $('batch-fill-popover').classList.add('hidden');
+        if(state.drawerShop)drawer.close();
+        for(const shop of state.shops.values())shop.settings.groupId='';
+      }
+      groupRead++;applyConfig(result.config);state.groups=result.groups;renderAll();toast('商品库已连接');
+    }catch(error){handleError(error);}
+  };
+  $('save-concurrency').onclick=()=>void saveConfig(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(()=>toast('并发设置已保存')).catch(handleError);
+  $('save-feishu').onclick=()=>void saveConfig(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(()=>toast('飞书通知已保存')).catch(handleError);
+  $('disable-feishu').onclick=()=>void saveConfig(publisher.feishu,{disable:true}).then(()=>toast('飞书通知已停用')).catch(handleError);
+  $('remote-toggle').onclick=async()=>{
+    try{
+      const {awaitingRemote,profileId,accountVersion,remote}=state.config;
+      if(awaitingRemote){
+        applyConfig(await call(publisher.enableNew,{profileId,accountVersion}));
+        toast('远程调用设置已更新');
+      }else{
+        await saveConfig(publisher.remoteEnable,{enabled:!remote?.enabled,windowBinding:binding()});
+        toast('远程调用设置已更新');
+      }
+    }catch(error){handleError(error);}
+  };
+  for(const [id,action] of [['btn-minimize','minimize'],['btn-toggle-maximize','maximize'],['btn-close-window','close']])$(id).onclick=()=>void call(publisher.windowControl,{action}).catch(handleError);
 
-publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();icons();});
-publisher.onStoreTask(event=>{
-  const shop=state.shops.get(String(event.shopId));if(!shop)return;
-  if(shop.task&&shop.task.id!==event.id&&active(shop))return;
-  shop.task={...(shop.task?.id===event.id?shop.task:{}),...event};renderAll();
-});
-publisher.onStoreProgress(event=>{
-  const shop=state.shops.get(String(event.shopId));if(!shop||shop.task?.id!==event.taskId)return;
-  if(shop.task.source==='remote'&&shop.task.status==='starting'){shop.task.status='running';renderAll();}
-  shop.progress=event;updateProgressRow(shop);
-});
-publisher.onStoreFinished(event=>{
-  const shop=state.shops.get(String(event.shopId));if(!shop||shop.task?.id!==event.taskId)return;
-  if(state.drawerShop===shop.id)void refreshDrawer(shop).catch(handleError);
-});
-publisher.onVerification(event=>{if(event.state==='resolved')toast('验证完成，继续处理');else if(event.state==='cooldown')toast('聚水潭限频，等待后继续');else if(['waiting','automatic'].includes(event.state))toast('聚水潭安全验证处理中');});
-publisher.onLoginState(event=>{if(typeof event?.status==='string')showLogin(event.status);});
-publisher.onFeedback(event=>{if(event.attention)toast(event.message||'结果回写需处理','error');});
-publisher.onRemoteState(event=>{if(event?.installationStatus!==undefined)$('remote-status').textContent=event.installationStatus;
-  if(event?.error)toast(event.error,'error');});
-setInterval(()=>{void refreshShopsInBackground();},60000);
+  publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();icons();});
+  publisher.onStoreTask(event=>{
+    const shop=state.shops.get(String(event.shopId));if(!shop)return;
+    if(shop.task&&shop.task.id!==event.id&&active(shop))return;
+    shop.task={...(shop.task?.id===event.id?shop.task:{}),...event};renderAll();
+  });
+  publisher.onStoreProgress(event=>{
+    const shop=state.shops.get(String(event.shopId));if(!shop||shop.task?.id!==event.taskId)return;
+    if(shop.task.source==='remote'&&shop.task.status==='starting'){shop.task.status='running';renderAll();}
+    shop.progress=event;updateProgressRow(shop);
+  });
+  publisher.onStoreFinished(event=>{
+    const shop=state.shops.get(String(event.shopId));if(!shop||shop.task?.id!==event.taskId)return;
+    if(state.drawerShop===shop.id)void drawer.refresh(shop).catch(handleError);
+  });
+  publisher.onVerification(event=>{if(event.state==='resolved')toast('验证完成，继续处理');else if(event.state==='cooldown')toast('上架平台限频，等待后继续');else if(['waiting','automatic'].includes(event.state))toast('上架平台安全验证处理中');});
+  publisher.onLoginState(event=>{if(typeof event?.status==='string')showLogin(event.status);});
+  publisher.onFeedback(event=>{if(event.attention)toast(event.message||'结果回写需处理','error');});
+  publisher.onRemoteState(event=>{if(event?.installationStatus!==undefined)$('remote-status').textContent=event.installationStatus;
+    if(event?.error)toast(event.error,'error');});
+  setInterval(()=>{void refreshShopsInBackground();},60000);
+}
 
 async function loadConnections(){
     const jobs=[];
@@ -425,10 +339,11 @@ async function loadConnections(){
     else jobs.push(profiles($('bit-profile')));
     const results=await Promise.allSettled(jobs);for(const result of results)if(result.status==='rejected')handleError(result.reason);
     const saved=[...state.shops.values()].filter(shop=>shop.checked&&shop.enabled&&!active(shop));
-    await Promise.allSettled(saved.map(loadFreight));renderAll();
+    await Promise.allSettled(saved.map(actions.loadFreight));renderAll();
 }
 (async()=>{
   try{
+    if(preview){applyConfig({});renderAll();await profiles($('bit-profile'));return;}
     state.tabs=await call(publisher.tabList);applyConfig(await call(publisher.config));renderAll();
     await loadConnections();
   }catch(error){handleError(error);}

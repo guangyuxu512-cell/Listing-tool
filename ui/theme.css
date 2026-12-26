@@ -80,3 +80,21 @@ header button { -webkit-app-region: no-drag; }
 .settings-button:hover { background: var(--field-background); }
 .settings-primary { flex-shrink: 0; padding: 0 .75rem; height: 2.25rem; border-radius: .5rem; background: var(--brand); color: var(--white); font-size: .75rem; font-weight: 600; cursor: pointer; }
 .settings-primary:hover { background: var(--brand-hover); }
+
+/* The same layout with space for native title bar controls. */
+html:not(.preflight) [data-preview], .preflight [data-publish],
+.preflight #settings-modal section:not(:first-of-type), .preflight #settings-modal details,
+.preflight header button + div, .preflight [data-field="checked"] {display:none}
+.preflight header {padding-left:94px}
+.preflight #workspace-main table {table-layout:fixed;min-width:846px}
+.preflight #workspace-main th:nth-child(1) {width:26%}
+.preflight #workspace-main th:nth-child(2) {width:32%}
+.preflight #workspace-main th:nth-child(3) {width:10%}
+.preflight #workspace-main th:nth-child(4) {width:7%}
+.preflight #workspace-main th:nth-child(5) {width:10%}
+.preflight #workspace-main th:last-child {width:15%}
+.preflight #drawer-log-list .report {white-space:pre-line;line-height:1.85}
+.preflight #workspace-main > div > div:first-child {flex-direction:row;align-items:center;flex-wrap:wrap}
+.preflight .settings-primary:disabled {background:var(--muted-border);cursor:default}
+.preflight #store-table-body button:disabled {cursor:default}
+.preflight #store-table-body [data-product-choice]:disabled {background:var(--field-background);cursor:default}

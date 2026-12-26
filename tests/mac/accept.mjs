@@ -5,9 +5,9 @@ import path from 'node:path';
 import {crc32} from 'node:zlib';
 import assert from 'node:assert/strict';
 import {BitBrowserService} from '../../src/bitbrowser-service.ts';
-import {MacWorkspace} from '../workspace.mjs';
-import {photoPipeline} from '../inspect.mjs';
-import {LocalBook} from '../ledger.mjs';
+import {PreviewWorkspace} from '../../src/preview/workspace.mjs';
+import {photoPipeline} from '../../src/preview/inspect.mjs';
+import {LocalBook} from '../../src/preview/ledger.mjs';
 
 const root=fs.realpathSync(process.env.LISTING_MAC_ROOT);
 const work=fs.mkdtempSync(path.join(root,'tmp','qa-'));
@@ -20,7 +20,7 @@ const dir=path.join(root,'evidence');
 const observed=[];
 const pipeline=photoPipeline({nativeImage,WebContentsView});
 const bit=new BitBrowserService();
-const workspace=new MacWorkspace(path.join(work,'live'),pipeline,{bit,observe:(route,status)=>observed.push([route,status])});
+const workspace=new PreviewWorkspace(path.join(work,'live'),pipeline,{bit,observe:(route,status)=>observed.push([route,status])});
 const details={arch:process.arch,electron:process.versions.electron,observed};
 const field=process.env.LISTING_MAC_QA||'offline';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -65,40 +65,59 @@ async function exercise(){
   details.images=[large,small];
 }
 async function render(){
-  const wc=new BrowserWindow({width:1176,height:788,show:false,webPreferences:{
+  const wc=new BrowserWindow({width:1176,height:788,titleBarStyle:'hiddenInset',show:false,webPreferences:{backgroundThrottling:false,
     preload:path.resolve(__dirname,'../app/preload.cjs'),nodeIntegration:false,sandbox:true,contextIsolation:true}});
   const demo=[];
   const {ipcMain}=require('electron');
+  const shops=['示例店铺','晨光家居','微风百货','山间小店','小筑生活'].map((name,i)=>({id:String(i+1),name,enabled:true}));
+  const sample={
+    profiles:[{id:'one',name:'模拟窗口',seq:1,running:true}],
+    connect:{config:{profileId:'one',profileName:'1 号 · 模拟窗口',accountVersion:'a',hasVendor:true},revision:'a',shops},
+    products:{history:[],items:[{key:'s',product:'sample1',title:'竹木便携餐具套装',code:'CY-316'},{key:'a',product:'sample2',title:'陶瓷双耳碗',code:'CY-204'}]},
+    check:{product:'sample1',state:'checked',at:new Date().toISOString(),report:{title:'竹木便携餐具套装',shop:'示例店铺',skuCount:4,
+      mainCount:5,detailCount:12,skuPictureCount:4,freightCount:2,category:'模拟类目',issues:[],warnings:[],photos:{verified:21,total:21,changed:1,largest:3483340,errors:[]}}}
+  };
   ipcMain.handle('mac-read',async(_e,action,args)=>{
     demo.push(action);
-    if(action==='version')return '0.1.0';
-    if(action==='profiles')return [{key:'one',name:'模拟窗口',seq:1,online:true}];
-    if(action==='connect')return {revision:'a',shops:[{id:'1',name:'示例店铺'}]};
-    if(action==='products')return {history:[],items:[{key:'s',title:'竹木便携餐具套装',code:'CY-316'},{key:'a',title:'陶瓷双耳碗',code:'CY-204'}]};
-    if(action==='check')return {state:'checked',at:new Date().toISOString(),report:{title:'竹木便携餐具套装',shop:'示例店铺',skuCount:4,
-      mainCount:5,detailCount:12,skuPictureCount:4,freightCount:2,category:'模拟类目',issues:[],warnings:[],photos:{verified:21,total:21,changed:1,largest:3483340,errors:[]}}};
-    throw Error('unexpected IPC');
+    assert.ok(Object.hasOwn(sample,action));
+    return {ok:true,data:sample[action]};
   });
-  await wc.loadFile(path.resolve(__dirname,'../app/index.html'));
+  await wc.loadFile(path.resolve(__dirname,'../app/ui/index.html'));
   const js=code=>wc.webContents.executeJavaScript(code);
-  const wait=async code=>{for(let i=0;i<40;i++){if(await js(code))return;await pause(100);}throw Error('view not ready');};
-  await wait('document.querySelector("#profile").options.length===2');
-  await js('document.getElementById("profile").value="one";document.getElementById("profile").dispatchEvent(new Event("change"));document.getElementById("connect").click()');
-  await wait('!document.querySelector("#read").disabled');
-  await js('document.querySelector("#read").click()');
-  await wait('document.querySelectorAll("#rows>button").length===2');
-  await js('document.querySelector("#rows button").click();document.querySelector("#check").click()');
-  await wait('document.querySelector("#report").textContent.includes("未提交")');
-  await pause(350);
-  const snapshot=await wc.webContents.capturePage();
-  fs.writeFileSync(path.join(dir,'mac-simulation.png'),snapshot.resize({width:1176}).toPNG());
+  const wait=async code=>{for(let i=0;i<50;i++){if(await js(code))return;await pause(100);}throw Error('view not ready: '+code);};
+  const capture=async name=>{
+    await pause(600);
+    const snapshot=await wc.webContents.capturePage();
+    fs.writeFileSync(path.join(dir,name+'.png'),snapshot.resize({width:1176}).toPNG());
+  };
+  await wait('$("bit-profile").options.length===2');
+  await js('$("btn-open-settings").click()');
+  await wait('$("bit-profile").options.length===2');
+  await js('$("bit-profile").value="one";$("vendor-connect").click()');
+  await wait('document.querySelectorAll("tr[data-shop]").length===5');
+  await js('document.querySelector("[data-action=read]").click()');
+  await wait('document.querySelector("[data-product-choice]").options.length===2');
+  await js('document.querySelector("[data-action=check]").click()');
+  await wait('$("drawer-log-list").textContent.includes("预检通过")');
+  assert.ok(await js('$("drawer-store-meta").textContent.includes("未提交")'));
+  await wait('$("result-drawer").getBoundingClientRect().right<=innerWidth+1');
+  await js('$("toast-container").replaceChildren()');
+  await capture('mac-simulation');
+  await js('$("btn-drawer-done").click()');
+  await capture('mac-shops');
+  await js('document.querySelector("[data-product-choice]").selectedIndex=1;document.querySelector("[data-product-choice]").dispatchEvent(new Event("change",{bubbles:true}))');
+  assert.ok(await js('!document.querySelector("tr[data-shop]").textContent.includes("21 / 21")'));
   for(const [width,height] of [[1176,788],[920,640]]){
-    wc.setContentSize(width,height);await pause(160);
-    assert.ok(await js('document.documentElement.scrollWidth<=innerWidth && document.querySelector("#check").getBoundingClientRect().bottom<=innerHeight'));
+    wc.setContentSize(width,height);await pause(240);
+    assert.ok(await js('document.documentElement.scrollWidth<=innerWidth && document.querySelector("[data-action=check]").getBoundingClientRect().right<=innerWidth'));
+    assert.ok(await js('!$("btn-start-selected").getClientRects().length && !publisher.storeStart && !publisher.start'));
   }
-  await js('document.querySelector("#history").click()');
-  await wait('document.querySelector("#report button")!==null');
-  assert.deepEqual([...demo].sort(),['version','profiles','connect','products','check'].sort());
+  await js('$("search-store-input").value="山间";$("search-store-input").dispatchEvent(new Event("input"))');
+  await wait('document.querySelectorAll("tr[data-shop]").length===1');
+  await js('$("btn-reset-filters").click(); document.querySelector("[data-tab-id]").click()');
+  await wait('!$("empty-account-workspace").classList.contains("hidden")');
+  assert.ok(await js('document.querySelector("header h1").textContent==="思余上架" && !!document.querySelector("header img").naturalWidth'));
+  assert.deepEqual(demo,['profiles','profiles','connect','products','check']);
   details.ui={schema:'demo',actions:demo,checked:true};
   ipcMain.removeHandler('mac-read');
   wc.destroy();

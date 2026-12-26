@@ -30,6 +30,9 @@ if dist.parent!=root/'out' or dist.name in ('.','..') or dist.exists(): raise Sy
 dist.mkdir()
 runtime=dist/'runtime'
 run('ditto','-x','-k',archive,runtime)
+images=dist/'Siyu.iconset'
+images.mkdir()
+run(runtime/'Electron.app/Contents/MacOS/Electron',src/'icon.cjs',images)
 volume=dist/'volume'
 volume.mkdir()
 name='SiyuListingMac'
@@ -38,9 +41,11 @@ app=volume/(pkg['productName']+'.app')
 contents=app/'Contents'
 resources=contents/'Resources'
 (contents/'MacOS/Electron').rename(contents/'MacOS'/name)
+
+# Electron uses CFBundleName to resolve <name> Helper.app at startup.
 plist(contents/'Info.plist',CFBundleIdentifier=pkg['bundleId'],CFBundleName=name,CFBundleDisplayName=pkg['productName'],
       CFBundleExecutable=name,CFBundleShortVersionString=ver,CFBundleVersion=str(pkg['build']),CFBundleIconFile='Siyu.icns',
-      LSApplicationCategoryType='public.app-category.business',NSHumanReadableCopyright='思余 · 聚水潭上架')
+      LSApplicationCategoryType='public.app-category.business',NSHumanReadableCopyright=pkg['productName'])
 for helper in (contents/'Frameworks').glob('Electron Helper*.app'):
     old=helper.stem
     new=old.replace('Electron',name,1)
@@ -55,15 +60,18 @@ for default in ['default_app.asar','electron.icns']:
     (resources/default).rename(runtime/default)
 target=resources/'app'
 target.mkdir()
-for filename in ['package.json','preload.cjs','main.cjs','index.html','renderer.js','app.css']:
+# Runtime assets only. Project sources, QA, original Windows engines stay outside the image.
+ui=['index.html','brand.svg','app.js','components.js','result-drawer.js','preflight.js','icons.js','theme.css','design.css','fonts.css','tokens.css']
+fonts=sorted((src/'app/ui/fonts').glob('*.woff2'))
+if len(fonts)!=8: raise SystemExit('Missing UI fonts')
+(target/'ui/fonts').mkdir(parents=True)
+files=['package.json','preload.cjs','main.cjs']+['ui/'+name for name in ui]+['ui/fonts/'+p.name for p in fonts]
+for filename in files:
     shutil.copyfile(src/'app'/filename,target/filename)
     if sha(src/'app'/filename)!=sha(target/filename): raise SystemExit('application copy mismatch')
 for filename in ['LICENSE','LICENSES.chromium.html']:
     shutil.copyfile(runtime/filename,resources/filename)
 shutil.copyfile(src/'dependencies.txt',resources/'Licenses.txt')
-images=dist/'Siyu.iconset'
-images.mkdir()
-run('swift',src/'icon.swift',images)
 run('iconutil','-c','icns',images,'-o',resources/'Siyu.icns')
 run('xattr','-cr',app)
 run('codesign','--force','--deep','--sign','-','--timestamp=none',app)

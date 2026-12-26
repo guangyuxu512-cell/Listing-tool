@@ -14,7 +14,7 @@ function fixture(t,setup){
   window.CSS ||= {};window.CSS.escape=value=>String(value).replace(/[^0-9A-Za-z_-]/g,'\\$&');
   window.renderIcons=()=>{};window.eval(read('./fixtures/listing-ui-api-mock.js'));
   setup?.(window.publisher);
-  window.eval(read('../ui/components.js'));window.eval(read('../ui/app.js'));
+  for(const name of ['components','result-drawer','publishing','app'])window.eval(read('../ui/'+name+'.js'));
   return window;
 }
 

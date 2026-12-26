@@ -1,7 +1,9 @@
+import {queryPaths} from './vendor-queries.js';
 import {checkVendorResult,isVendorFatal,vendorRateLimitError} from './vendor-fatal.js';
 import {requestTiming} from './network-timeout.js';
 import {CHANNEL_URL} from './login-window.js';
-const SHOP_API = 'https://gyl.scm121.com/api/company/shop/queryUserAuthShops';
+const origin=new URL(CHANNEL_URL).origin;
+const SHOP_API=origin+queryPaths.shops;
 const checkStatus=response=>{
   if(response.status===429)throw vendorRateLimitError();
   if(response.status===401 || response.status===403)
@@ -56,7 +58,7 @@ async function readShopMetadata(fetcher,url,auth,fallback){
 
 export async function listFreight(auth,shopId,fetcher = fetch) {
   if (!/^\d+$/.test(String(shopId || ''))) throw new Error('请选择抖音店铺');
-  const url='https://gyl.scm121.com/api/goods/goods/goGoodsDouyin/queryFreightTemplateList?'+
+  const url=origin+queryPaths.freight+'?'+
     new URLSearchParams({shopId:String(shopId)});
   const response=await readShopMetadata(fetcher,url,auth,'获取运费模板失败，请检查网络');
   if (!response.ok) throw new Error('获取运费模板失败（'+response.status+'）');
@@ -77,7 +79,7 @@ export async function listFreight(auth,shopId,fetcher = fetch) {
 export async function categoryProperties(auth,shopId,leafId,fetcher = fetch) {
   if (!/^\d+$/.test(String(shopId || '')) || !/^\d+$/.test(String(leafId || ''))) throw new Error('店铺或类目无效');
   const qs=new URLSearchParams({shopId:String(shopId),categoryLeafId:String(leafId)});
-  const response=await readShopMetadata(fetcher,'https://gyl.scm121.com/api/goods/shelves/douDianShelves/getCateProperty?'+qs,auth,'读取店铺类目属性失败');
+  const response=await readShopMetadata(fetcher,origin+queryPaths.attributes+'?'+qs,auth,'读取店铺类目属性失败');
   if(!response.ok)throw new Error('读取店铺类目属性失败（'+response.status+'）');
   let result;try{result=await response.json();}catch{throw new Error('店铺类目属性格式无效');}
   checkVendorResult(result);

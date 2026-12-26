@@ -156,7 +156,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
     publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
   workspaces.set(view.webContents.id,workspace);
   tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,
-    title:boundProfile?.name||store.data.vendor.profileName||'聚水潭账号'});
+    title:boundProfile?.name||store.data.vendor.profileName||'平台账号'});
   try{watchdogWindows?.register(boundProfile?.id||store.data.vendor.profileId,
     store.data.vendor.profileName||boundProfile?.name);}catch{}
   registerIpc(workspace);
@@ -169,7 +169,7 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
 
 function createWindow(){
   const win=new BrowserWindow({show:process.env.JST_PUBLISHER_TEST!=='1',width:1280,height:820,minWidth:960,minHeight:640,
-    frame:false,backgroundColor:designTokens.colors.canvas,title:'聚水潭抖音上架',
+    frame:false,backgroundColor:designTokens.colors.canvas,title:'思余上架',
     webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
   rootWindow=win;win.on('resize',sizeViews);
   let closing=false,confirmed=false;
@@ -231,7 +231,7 @@ app.whenReady().then(async()=>{
       processStartedAt:Date.now()/1000-process.uptime()});
     const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8">'+
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'+
-      '<title>聚水潭抖音上架</title><body style="font-family:Microsoft YaHei,sans-serif;margin:48px;color:#24324b">'+
+      '<title>思余上架</title><body style="font-family:Microsoft YaHei,sans-serif;margin:48px;color:#24324b">'+
       '<h2>上架结果待核查</h2><p>当前处于诊断模式，暂不执行上架任务。</p></body></html>';
     rootWindow=new BrowserWindow({show:process.env.JST_PUBLISHER_TEST!=='1',width:560,height:280,
       backgroundColor:'#ffffff',webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
