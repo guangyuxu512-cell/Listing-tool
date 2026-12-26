@@ -23,11 +23,11 @@ export class LocalStoreTasks {
   async list(){
     const [state,current]=await Promise.all([this.store.read(),this.identity()]);
     return Object.values(state.localStoreTasks||{}).filter(row=>row.profileId===current.profileId&&row.accountKey===current.accountKey)
-      .map(({id,shopId,shopName,status,message,counts,createdAt,finishedAt})=>
-        ({id,shopId,shopName,status,message,counts,createdAt,finishedAt}));
+      .map(({id,shopId,shopName,status,message,counts,createdAt,finishedAt,checkOnly})=>
+        ({id,shopId,shopName,status,message,counts,createdAt,finishedAt,...(checkOnly&&{checkOnly:true})}));
   }
 
-  async start({targets,saleType,allowRepeat=false,windowBinding},sender){
+  async start({targets,saleType,allowRepeat=false,windowBinding,publish=false},sender){
     // The marker must precede the durable queued tasks and any platform work.
     const finishPreparation=this.activity?.begin();
     this.preparing++;
@@ -45,7 +45,7 @@ export class LocalStoreTasks {
           rejected.push({shopId,error:'店铺已有进行中的任务'});continue;
         }
         const id=taskKey(),item={id,shopId,shopName:String(target.shopName||''),accountKey,profileId,
-          ...(this.checkOnly&&{checkOnly:true}),
+          ...(this.checkOnly&&!publish&&{checkOnly:true}),
           target:{shopId,groupId:String(target.groupId),freightId:String(target.freightId),count:target.count??''},
           saleType:Number(target.saleType??saleType),allowRepeat:allowRepeat===true,status:'queued',
           createdAt:new Date().toISOString()};
@@ -53,7 +53,7 @@ export class LocalStoreTasks {
       }
     });
     for(const item of accepted)this.launch(item,sender,false);
-    return {tasks:accepted.map(({id,shopId,shopName,status,createdAt})=>({id,shopId,shopName,status,createdAt})),rejected};
+    return {tasks:accepted.map(({id,shopId,shopName,status,createdAt,checkOnly})=>({id,shopId,shopName,status,createdAt,...(checkOnly&&{checkOnly:true})})),rejected};
     } finally { this.preparing--;finishPreparation?.(); }
   }
 
@@ -64,9 +64,9 @@ export class LocalStoreTasks {
       Object.assign(row,patch);updated=structuredClone(row);
     });
     if(updated)this.send(sender,'publisher:store-task',{
-      id:updated.id,shopId:updated.shopId,shopName:updated.shopName,status:updated.status,
+      ...(updated.checkOnly&&{checkOnly:true}),id:updated.id,shopId:updated.shopId,shopName:updated.shopName,status:updated.status,
       message:updated.message||'',counts:updated.counts||null,createdAt:updated.createdAt,finishedAt:updated.finishedAt});
-    if(updated)try{Promise.resolve(this.onTask(updated)).catch(()=>{});}catch{}
+    if(updated&&!updated.checkOnly)try{Promise.resolve(this.onTask(updated)).catch(()=>{});}catch{}
     return updated;
   }
 
@@ -133,7 +133,7 @@ export class LocalStoreTasks {
       if(ended)return;
       if(channel==='publisher:finished'){ended=true;resolveInitial(value);return;}
       if(channel==='publisher:progress'){
-        try{Promise.resolve(this.onProgress(item.id,value,item)).catch(()=>{});}catch{}
+        if(!item.checkOnly)try{Promise.resolve(this.onProgress(item.id,value,item)).catch(()=>{});}catch{}
         this.send(sender,'publisher:store-progress',{...value,taskId:item.id});return;
       }
       this.send(sender,channel,value);

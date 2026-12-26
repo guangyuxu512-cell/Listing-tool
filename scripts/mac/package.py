@@ -65,14 +65,16 @@ ui=['index.html','brand.svg','app.js','components.js','result-drawer.js','publis
 fonts=sorted((src/'app/ui/fonts').glob('*.woff2'))
 if len(fonts)!=8: raise SystemExit('Missing UI fonts')
 (target/'ui/fonts').mkdir(parents=True)
-files=['package.json','preload.cjs','main.cjs']+['ui/'+name for name in ui]+['ui/fonts/'+p.name for p in fonts]
-slider=src/'app/engine/jst-slider'
-if slider.is_file():
-    (target/'engine').mkdir()
-    shutil.copyfile(slider,target/'engine/jst-slider')
-    os.chmod(target/'engine/jst-slider',0o755)
+files=['package.json','preload.cjs','main.cjs','publisher-child.cjs','engine/shelves_target.json']+['ui/'+name for name in ui]+['ui/fonts/'+p.name for p in fonts]
+(target/'engine').mkdir()
+for binary in ['publisher-engine','jst-slider']:
+    relative='engine/'+binary
+    run('lipo',src/'app'/relative,'-verify_arch','arm64')
+    files.append(relative)
 for filename in files:
     shutil.copyfile(src/'app'/filename,target/filename)
+    if filename.startswith('engine/') and not filename.endswith('.json'):
+        os.chmod(target/filename,0o755)
     if sha(src/'app'/filename)!=sha(target/filename): raise SystemExit('application copy mismatch')
 for filename in ['LICENSE','LICENSES.chromium.html']:
     shutil.copyfile(runtime/filename,resources/filename)

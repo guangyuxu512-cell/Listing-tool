@@ -10,6 +10,7 @@ import {listShops,listFreight} from '../../src/shops.js';
 import {LoginRecovery} from '../../src/login-recovery.js';
 import {uniquePort} from '../../src/login-window.js';
 import {VendorApi} from '../../src/vendor-api.js';
+import {canPublishOnMac} from '../../src/engine-run.js';
 import {createHash} from 'node:crypto';
 import os from 'node:os';
 import {photoPipeline} from '../../src/preview/inspect.mjs';
@@ -76,8 +77,9 @@ async function exercise(){
   details.images=[large,small];
 }
 async function render(){
+  assert.ok(canPublishOnMac(path.resolve(__dirname,'../app')));
   const wc=new BrowserWindow({width:1176,height:788,titleBarStyle:'hiddenInset',show:false,webPreferences:{backgroundThrottling:false,
-    preload:path.resolve(__dirname,'../app/preload.cjs'),nodeIntegration:false,sandbox:true,contextIsolation:true}});
+    additionalArguments:['--siyu-publisher-ready'],preload:path.resolve(__dirname,'../app/preload.cjs'),nodeIntegration:false,sandbox:true,contextIsolation:true}});
   const demo=details.actions=[];
   const {ipcMain}=require('electron');
   const shops=['示例店铺','晨光家居日用文化用品专卖店','微风','山间小店','小筑生活家居用品官方旗舰店'].map((name,i)=>({id:String(i+1),name,enabled:true}));
@@ -88,18 +90,24 @@ async function render(){
     windows:[{id:'one',name:'模拟窗口',seq:1,running:true,groupId:'first',groupName:'店铺运营'},
       {id:'two',name:'模拟窗口',seq:2,running:false,groupId:'next',groupName:'选品采集'}],
     'tab-list':{activeId:'one',tabs:[{id:'one',title:config.profileName,shopCount:shops.length}]},
-    'tab-meta':true,config,shops,
+    'tab-meta':true,config,shops,'remote-status':config,
+    'remote-pair':{...config,remote:{enabled:true,paired:true,status:'已配对'}},
     groups:[{id:'g1',name:'百货待上架',count:36},{id:'g2',name:'收纳用品',count:7}],
     'shop-settings':true,
     freight:{defaultId:'1',items:[{id:'1',name:'全国包邮'}]},
     'store-tasks':[],
-    'store-start':{tasks:[{id:'t',shopId:'1',status:'finished',counts:{success:1},createdAt:new Date().toISOString()}]},
+    'store-start':{tasks:[{id:'t',shopId:'1',checkOnly:true,status:'finished',counts:{success:1},createdAt:new Date().toISOString()}]},
     'store-result':{status:'finished',tasks:[{shopId:'1',title:'竹木便携餐具套装',status:'success',message:'4 个 SKU · 图片检查 21/21 · 压缩 1 张'}]}
   };
   for(const action of Object.keys(sample))ipcMain.handle('publisher:'+action,async(_e,args)=>{
     demo.push(action);
     if(action==='shops'&&demo.filter(name=>name==='shops').length===1)return {ok:false,error:'登录验证未完成'};
+    if(action==='remote-pair'){
+      assert.equal(args.windowBinding.profileId,'one');
+      assert.equal(args.pairCode,'synthetic');
+    }
     if(action==='store-start'){
+      assert.equal(args.publish,undefined);
       assert.equal(args.targets.length,1);
       assert.equal(args.targets[0].groupId,'g1');assert.equal(args.targets[0].freightId,'1');
     }
@@ -167,9 +175,15 @@ async function render(){
   await js('$("auto-login-user").closest("details").open=true');
   assert.ok(await js('["auto-login-user","auto-login-password","cloud-token","bit-port"].every(id=>$(id).offsetWidth>0)'));
   await capture('mac-settings');
+  await js('$("remote-code").closest("details").open=true');
+  assert.ok(await js('publisher.mac&&!publisher.checkOnly&&$("remote-code").offsetWidth>0'));
+  await js('$("remote-code").value="synthetic"; $("remote-pair").click()');
+  await wait('$("remote-pair-fields").hidden&&!$("remote-toggle").hidden&&$("remote-code").value===""');
+  assert.equal(demo.filter(action=>action==='remote-pair').length,1);
   await js('$("btn-close-settings").click()');
   await js('document.querySelector("[data-action=start]").click()');
   await wait('document.querySelector("[data-action=result]")?.disabled===false');
+  assert.ok(await js('document.querySelector("[data-shop]").textContent.includes("已预检") && document.querySelector("[data-progress-text]").textContent==="1/1"'));
   await js('document.querySelector("[data-action=result]").click()');
   await wait('$("drawer-log-list").textContent.includes("预检通过")');
   assert.ok(await js('$("drawer-store-meta").textContent.includes("未提交")'));
@@ -191,7 +205,7 @@ async function render(){
     details.layout.push(await layout());
     if(width===1176)assert.equal(details.layout.at(-1).badgeLeft,details.layout[0].badgeLeft);
     assert.ok(await js('document.documentElement.scrollWidth<=innerWidth && document.querySelector("[data-field=groupId]").offsetWidth>60'));
-    assert.ok(await js('!!$("btn-start-selected").getClientRects().length && publisher.checkOnly'));
+    assert.ok(await js('!!$("btn-start-selected").getClientRects().length && $("btn-publish-selected").offsetWidth>0 && $("btn-start-selected").getBoundingClientRect().right<=innerWidth'));
   }
   await js('$("search-store-input").value="山间";$("search-store-input").dispatchEvent(new Event("input"))');
   await wait('document.querySelectorAll("tr[data-shop]").length===1');

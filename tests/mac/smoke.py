@@ -47,6 +47,11 @@ assert (program/'Contents/Resources/app/main.cjs').read_bytes()==(root/'input/ap
 assert (program/'Contents/Resources'/metadata['CFBundleIconFile']).stat().st_size>4096
 exe=program/'Contents/MacOS'/metadata['CFBundleExecutable']
 assert command('lipo','-archs',exe).strip()=='arm64'
+payload=program/'Contents/Resources/app'
+for relative in ['publisher-child.cjs','engine/shelves_target.json']:
+ assert (payload/relative).read_bytes()==(root/'input/app'/relative).read_bytes()
+for binary in ['publisher-engine','jst-slider']:
+ command('lipo',payload/'engine'/binary,'-verify_arch','arm64')
 runs=[]
 for i in range(2):
  log=root/'tmp'/('boot-'+tag+str(i)+'.log')
@@ -59,6 +64,9 @@ for i in range(2):
  assert data['version']==want['version'] and data['arch']=='arm64' and data['connected'] and data['blocked'] and data['settings']
  runs.append(data)
  print('launch',i+1,data,flush=True)
+env=dict(os.environ,ELECTRON_RUN_AS_NODE='1',LISTING_MAC_QA_APP=str(payload),TMPDIR=str(root/'tmp'))
+with (root/'evidence'/('workers-'+tag+'.txt')).open('w') as output:
+ subprocess.run([exe,root/'qa/workers.mjs'],env=env,stdout=output,stderr=subprocess.STDOUT,check=True,timeout=400)
 assert tree(program)==source_files
 # First edition rollback: move the test application back out of the isolated app folder.
 program.rename(base/'retired-test.app')

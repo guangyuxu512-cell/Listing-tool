@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readdirSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readdirSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync,execFile} from 'node:child_process';
@@ -8,8 +8,23 @@ import {promisify} from 'node:util';
 import {LocalBook} from '../../src/preview/ledger.mjs';
 import {checkImages} from '../../src/preview/inspect.mjs';
 import {animatedImage} from '../../src/listing-image-encode.js';
+import {conversionEngine,canPublishOnMac} from '../../src/engine-run.js';
 
 const temp=()=>mkdtempSync(join(tmpdir(),'siyu-mac-only-'));
+test('Mac 发布依赖缺件或空文件时保留预检，Windows 入口仍用原组件',()=>{
+  const root=temp(),dir=join(root,'engine');
+  mkdirSync(dir);
+  assert.equal(conversionEngine(dir,'win32'),join(dir,'publisher-engine.exe'));
+  const binary=conversionEngine(dir,'darwin');
+  assert.equal(binary,join(dir,'publisher-engine'));
+  for(const file of [join(root,'publisher-child.cjs'),join(dir,'shelves_target.json'),binary]){
+    writeFileSync(file,'',{mode:0o700});
+    assert.equal(canPublishOnMac(root),false);
+    writeFileSync(file,'test');
+  }
+  assert.equal(canPublishOnMac(root),true);
+});
+
 test('PNG and WebP only inspect animation chunks, never marker-like pixel bytes',()=>{
   const png=Buffer.alloc(8+12+4);
   png.writeUInt32BE(4,8);png.write('IDATacTL',12);

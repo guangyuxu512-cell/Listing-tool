@@ -13,11 +13,14 @@ if(!out||!path.isAbsolute(out)||path.basename(out)!=='app')throw new Error('LIST
 if(process.platform==='win32'&&!process.env.CI&&!/^D:\\DevTest\\Listing-tool\\[^\\]+\\out\\app$/i.test(out))throw new Error('请在 D 盘构建');
 fs.mkdirSync(out,{recursive:true});
 const common={bundle:true,target:'node24',platform:'node',format:'cjs',external:['electron','bufferutil','utf-8-validate'],
-  absWorkingDir:project,legalComments:'eof',minifyWhitespace:true,charset:'utf8'};
+  absWorkingDir:project,preserveSymlinks:true,legalComments:'eof',minifyWhitespace:true,charset:'utf8'};
 const server=buildSync({...common,metafile:true,entryPoints:['src/mac/main.mjs'],outfile:path.join(out,'main.cjs')});
 for(const module of ['main','workspace','local-store-tasks','cloud','login-recovery','listing-inspector']){
   if(!Object.hasOwn(server.metafile.inputs,'src/'+module+'.js'))throw new Error('缺少共用模块 '+module);
 }
+buildSync({...common,entryPoints:['src/publisher-child.js'],outfile:path.join(out,'publisher-child.cjs')});
+fs.mkdirSync(path.join(out,'engine'),{recursive:true});
+fs.copyFileSync(path.join(project,'engine/shelves_target.json'),path.join(out,'engine/shelves_target.json'));
 const {version}=JSON.parse(fs.readFileSync(path.join(dir,'package.json'),'utf8'));
 await buildUi({project,deps,depsRoot:project,dist:out,version});
 const notices=new Map();
@@ -43,6 +46,10 @@ if(process.argv.includes('--qa')){
   const qa=path.join(out,'..','qa');
   fs.mkdirSync(qa,{recursive:true});
   buildSync({...common,entryPoints:['tests/mac/accept.mjs'],outfile:path.join(qa,'accept.cjs')});
+  buildSync({...common,format:'esm',entryPoints:['tests/production-worker-50.test.js'],outfile:path.join(qa,'workers.mjs'),
+    banner:{js:"import {createRequire as testRequire} from 'node:module'; const require=testRequire(import.meta.url);"}});
+  fs.mkdirSync(path.join(qa,'fixtures'),{recursive:true});
+  fs.copyFileSync(path.join(project,'tests/fixtures/production-worker-cloud-mock.cjs'),path.join(qa,'fixtures/production-worker-cloud-mock.cjs'));
   fs.writeFileSync(path.join(qa,'package.json'),JSON.stringify({name:'siyu-listing-mac-test',main:'accept.cjs'}));
 }
 console.log('Mac bundle',JSON.parse(fs.readFileSync(path.join(out,'package.json'))).version);

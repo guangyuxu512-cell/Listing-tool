@@ -5,11 +5,11 @@
   const active=new Set(['queued','starting','running','recovering','stopping']);
   const modes=[['','请选择'],['2','放入仓库'],['1','放入草稿箱'],['0','直接上架']];
   function option(value,label,selected){return `<option value="${esc(value)}"${String(value)===String(selected??'')?' selected':''}>${esc(label)}</option>`;}
-  function badge(status){
+  function badge(status,checkOnly=false){
     const map={queued:['等待中','bg-blue-50 text-blue-600 border-blue-200/70'],starting:['准备中','bg-blue-50 text-blue-600 border-blue-200/70'],
-      running:['运行中','bg-blue-50 text-blue-600 border-blue-200/70'],recovering:['恢复中','bg-blue-50 text-blue-600 border-blue-200/70'],
+      running:[checkOnly?'预检中':'运行中','bg-blue-50 text-blue-600 border-blue-200/70'],recovering:['恢复中','bg-blue-50 text-blue-600 border-blue-200/70'],
       stopping:['停止中','bg-amber-50 text-amber-700 border-amber-200/70'],stopped:['已停止','bg-amber-50 text-amber-700 border-amber-200/70'],
-      finished:['已完成','bg-emerald-50 text-emerald-700 border-emerald-200/70'],
+      finished:[checkOnly?'已预检':'已完成','bg-emerald-50 text-emerald-700 border-emerald-200/70'],
       error:['异常','bg-amber-50 text-amber-700 border-amber-200/70'],attention:['待确认','bg-amber-50 text-amber-700 border-amber-200/70']};
     const [label,classes]=map[status]||['未开始','bg-slate-100 text-slate-500 border-slate-200/70'];
     return `<span class="inline-flex shrink-0 min-w-[53px] items-center justify-center whitespace-nowrap px-2 py-0.5 rounded-full text-[11px] font-medium border ${classes}">${label}</span>`;
@@ -33,7 +33,7 @@
     const selectClass='saas-select w-full h-9 px-2.5 text-[13px] rounded-lg border border-slate-200 bg-white text-slate-700 hover:border-slate-300 focus:border-blue-500 transition-colors outline-none cursor-pointer';
     return `<tr data-shop="${id}" class="group transition-colors ${store.checked?'bg-blue-50/25 hover:bg-blue-50/50':'hover:bg-slate-50/90'}">
       <td class="py-3.5 pl-5 pr-3"><div class="flex items-center gap-3"><input data-field="checked" type="checkbox" class="saas-checkbox" ${store.checked?'checked':''} ${disabled?'disabled':''}><div class="w-8 h-8 rounded-lg bg-gradient-to-br ${palettes[index%palettes.length]} text-white font-bold text-xs flex items-center justify-center shrink-0 shadow-2xs">${esc(store.name.charAt(0).toUpperCase())}</div><div class="min-w-0 flex-1 [contain:inline-size]">
-        <div class="flex items-center gap-3 ${store.task?'mb-1':''}"><span class="flex-1 font-semibold text-slate-900 truncate" title="${esc(store.name)}">${esc(store.name)}${store.enabled?'':'（停用）'}</span>${badge(store.task?.status)}</div>
+        <div class="flex items-center gap-3 ${store.task?'mb-1':''}"><span class="flex-1 font-semibold text-slate-900 truncate" title="${esc(store.name)}">${esc(store.name)}${store.enabled?'':'（停用）'}</span>${badge(store.task?.status,store.task?.checkOnly)}</div>
         ${progress(store)}
       </div></div></td>
       ${publishCells(store,groups,selectClass,running,disabled,preview,loadingFreight)}</tr>`;

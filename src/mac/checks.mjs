@@ -38,7 +38,7 @@ export function createStoreChecks(directory,processPhoto,{download}={}){
       const shops=await listShops(auth,fetcher);
       const [target]=await selectListingPlan({targets:[item.target],shops,cloud,completed:[],relatedPending:[],
         readFreight:id=>listFreight(auth,id,fetcher),allowRepeat:item.allowRepeat,ensureRunning});
-      const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher),fetcher,signal,cancelled:()=>signal.aborted});
+      const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher,undefined,{readOnly:true}),fetcher,signal,cancelled:()=>signal.aborted});
       const tasks=[];
       async function check(target,product,options){
         const receipt=await book.perform({type:'preview',binding:binding(item),account:item.accountKey,

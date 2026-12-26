@@ -1,5 +1,5 @@
 // Shared store form, batch settings and per-shop actions. The host owns execution.
-window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,renderAll,
+window.bindPublishing=({$,C,state,macPublish,applyTask,revision,checkCurrent,call,binding,persist,renderAll,
   modal,handleError,toast,active,selected,isFiltered})=>{
   function renderFreight(shop,loading){
     const row=document.querySelector(`tr[data-shop="${CSS.escape(shop.id)}"]`);
@@ -40,7 +40,7 @@ window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,ren
   }
   function saveSelection(){return persist(publisher.select,{shopIds:[...state.shops.values()].filter(s=>s.checked).map(s=>s.id),groupId:''});}
   function saveShop(shop){return persist(publisher.shopSettings,{shopId:shop.id,...shop.settings});}
-  async function startStores(stores){
+  async function startStores(stores,publish=false){
     if(!stores.length)throw new Error('请选择店铺');
     if(!state.config.hasVendor||!state.config.hasCloudToken){modal('settings-modal',true);throw new Error('请先连接上架平台和商品库');}
     if(stores.some(shop=>state.startingShops.has(shop.id)))throw new Error('店铺任务正在启动');
@@ -62,9 +62,9 @@ window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,ren
       await saveShop(shop);
       checkCurrent(expected);
     }
-    const result=await call(publisher.storeStart,{windowBinding,targets:stores.map(shop=>({shopId:shop.id,shopName:shop.name,...shop.settings})),allowRepeat:$('allow-repeat').checked});
+    const result=await call(publisher.storeStart,{windowBinding,...(publish&&{publish:true}),targets:stores.map(shop=>({shopId:shop.id,shopName:shop.name,...shop.settings})),allowRepeat:$('allow-repeat').checked});
     if(expected!==revision())return;
-    for(const task of result.tasks||[]){const shop=state.shops.get(String(task.shopId));if(shop&&(!shop.task||shop.task.id===task.id||!active(shop)))shop.task=task;}
+    for(const task of result.tasks||[]){const shop=state.shops.get(String(task.shopId));if(shop&&shop.task?.id!==task.id&&!active(shop))applyTask(shop,task);}
     for(const failure of result.rejected||[])toast((state.shops.get(String(failure.shopId))?.name||'店铺')+'：'+failure.error,'error');
     $('allow-repeat').checked=false;renderAll();
     }finally{for(const shop of stores)starting.delete(shop.id);}
@@ -83,6 +83,7 @@ window.bindPublishing=({$,C,state,revision,checkCurrent,call,binding,persist,ren
       if(shop.checked&&!shop.freight)void loadFreight(shop).catch(handleError);return;}
     shop.settings[field]=event.target.value;void saveShop(shop).catch(handleError);
   };
+  if(macPublish)$('btn-publish-selected').onclick=()=>void startStores(selected(),true).catch(handleError);
   $('btn-start-selected').onclick=()=>void startStores(selected()).catch(handleError);
   $('btn-batch-fill').onclick=async()=>{
     try{

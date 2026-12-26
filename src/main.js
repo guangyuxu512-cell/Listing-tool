@@ -9,7 +9,7 @@ import {WorkspaceTabs,savedTabProfiles} from './workspace-tabs.js';
 import {PublishingCoordinator} from './coordinator.js';
 import {accountJournal, carrierPendingElsewhere} from './account-journal.js';
 import {identity} from './live-fetch.js';
-import {runEngine} from './engine-run.js';
+import {runEngine,conversionEngine,canPublishOnMac} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {startupWindows} from './resume-windows.js';
@@ -27,7 +27,7 @@ import {BitBrowserService} from './bitbrowser-service.ts';
 import designTokens from '../ui/theme-tokens.cjs';
 
 // Both launchers use the same tabs, IPC, login and workspace. The Mac build
-// supplies its own data root, native window options and pre-submit execution.
+// supplies its own data root, native window options and local inspection.
 if(process.platform!=='darwin')startDesktop();
 export function startDesktop(mac=null){
 if(mac)mac.initialize();
@@ -52,10 +52,11 @@ const tabs=new WorkspaceTabs(snapshot=>{
 },mac?id=>watchdogWindows?.status(id):undefined);
 let rootWindow=null,rootStore,dataRoot,legacyOwner,ipcRegistered=false,autoEnrollment=null;
 const engineDirectory=path.join(__dirname,'engine');
+const publishing=!mac||(!mac.diagnostic&&canPublishOnMac(__dirname));
 const templatePath=path.join(engineDirectory,'shelves_target.json');
 const profileKey=id=>String(id||'').toLowerCase();
 const buildPayload=async input=>applySaleType(
-  await runEngine(path.join(engineDirectory,'publisher-engine.exe'),input),input.saleType);
+  await runEngine(conversionEngine(engineDirectory),input),input.saleType);
 
 function showWindow(){
   if(!rootWindow)return;
@@ -149,17 +150,18 @@ function registerIpc(workspace){
 function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   const id=boundProfile?profileKey(boundProfile.id):'primary';
   const view=new WebContentsView({webPreferences:{preload:path.join(__dirname,'preload.cjs'),
+    ...(mac&&publishing&&{additionalArguments:['--siyu-publisher-ready']}),
     contextIsolation:true,nodeIntegration:false,sandbox:true}});
   const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
     openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
     directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,
-    buildPayload:mac?undefined:buildPayload,checks:mac?.checks,
+    buildPayload:publishing?buildPayload:undefined,checks:publishing?null:mac.checks,storeChecks:mac?.checks,
     watchdogActivity,watchdogWindows,sessionProbeQueue,legacyRenderRetryPermit:legacyRetryPermit,reviewMode,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
     runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,process.platform==='win32'?'jst-slider.exe':'jst-slider'),input),
-    carrierPreparationEnabled:!mac,autoEnrollment,
+    carrierPreparationEnabled:publishing,autoEnrollment,
     encodeImage:(source,signal)=>encodeListingImage(WebContentsView,source,signal),
-    publisherScript:mac||process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
+    publisherScript:!publishing||(!mac&&process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1')?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
   workspaces.set(view.webContents.id,workspace);
   tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,
     title:boundProfile?.name||store.data.vendor.profileName||'平台账号'});
@@ -299,13 +301,13 @@ app.whenReady().then(async()=>{
   try {watchdogWindows=new WatchdogWindows({...processIdentity,onStatusChange:mac?()=>tabs.notify():undefined});}
   catch {watchdogWindows=null;console.error('窗口状态暂无法上报看门狗');}
   publishCoordinator=new PublishingCoordinator({activity:watchdogActivity});
-  if(!mac)autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
+  if(publishing)autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
   createWindow();
   for(const profile of savedTabProfiles(old.tabLayout)){
     try{await openProfile(profile,old,{background:true,persist:false});}
     catch(error){console.error(safeMessage(error));}
   }
-  if(!mac&&!reviewMode)for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
+  if(publishing&&!reviewMode)for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
     try{await openProfile(profile,old,{background,persist:false});}catch(error){console.error(safeMessage(error));}
   }
   if(Array.isArray(old.tabLayout?.tabs)){

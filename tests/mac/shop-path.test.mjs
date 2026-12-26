@@ -80,16 +80,39 @@ test('原店铺队列只做本地检查，中断后不恢复为上传任务',asy
   const write=()=>{writes++;throw Error('unexpected business write');};
   const queue=new LocalStoreTasks({store,identity:async()=>({profileId,accountVersion,accountKey}),
     checkOnly:async row=>{checked++;assert.equal(row.checkOnly,true);return {status:'finished',tasks:[{status:'success'}]};},
-    append:write,bootstrap:write,recover:write,send:()=>{}});
+    onTask:write,onProgress:write,append:write,bootstrap:write,recover:write,send:()=>{}});
   await queue.start({targets:[item.target],saleType:2,windowBinding:{profileId,accountVersion}});
   await Promise.all(queue.executions.values());
   const [saved]=Object.values(state.localStoreTasks);
   assert.equal(saved.status,'finished',saved.message);
   assert.equal(saved.counts.success,1);
+  assert.equal((await queue.list())[0].checkOnly,true);
   saved.status='running';
   await queue.resume();
   await queue.finishInterrupted();
   assert.equal(saved.status,'stopped');
   assert.equal(checked,1);
   assert.equal(writes,0);
+});
+
+test('同一窗口先预检再提交，只有真实执行回传，重复点击不会再提交',async()=>{
+  const {profileId,accountKey}=item,accountVersion='r1',reports=[];
+  const state={vendor:{profileId,revision:accountVersion}};
+  const store={read:async()=>state,update:async fn=>fn(state)};
+  let submitted=0,checked=0;
+  const gate=Promise.withResolvers();
+  const queue=new LocalStoreTasks({store,identity:async()=>({profileId,accountVersion,accountKey}),
+    checkOnly:async()=>{checked++;return {status:'finished',tasks:[{status:'success'}]};},
+    onTask:row=>reports.push(row.id),send:()=>{},append:async(task,_sender,_signal,started)=>{
+      await started();await gate.promise;submitted++;
+      return {status:'finished',tasks:[{status:'success'}]};
+    }});
+  const input={targets:[item.target],saleType:2,windowBinding:{profileId,accountVersion}};
+  await queue.start(input);await Promise.all(queue.executions.values());
+  assert.equal(checked,1);assert.equal(reports.length,0);
+  const [job]=(await queue.start({...input,publish:true})).tasks;
+  assert.equal((await queue.start({...input,publish:true})).rejected.length,1);
+  gate.resolve();await Promise.all(queue.executions.values());
+  assert.equal(submitted,1);assert.deepEqual([...new Set(reports)],[job.id]);
+  assert.equal(state.localStoreTasks[job.id].checkOnly,undefined);
 });

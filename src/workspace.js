@@ -59,7 +59,7 @@ function profileName(window) {
 
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
-  remoteAgentOptions={},checks=null,autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
+  remoteAgentOptions={},checks=null,storeChecks=checks,autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
   watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
   function reviewBinding(nonce=reviewMode?.nonce){
     if(!nonce)return '';
@@ -75,6 +75,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   let confirmed=reviewMode&&reviewMode.confirmed.has(reviewBinding(reviewMode.bindingNonce))?reviewBinding():'';
   const awaitingRemote=()=>!!reviewMode&&(!confirmed||confirmed!==reviewBinding());
   async function enrollWindow(target){
+    if(pairing||storeChecks&&!(await target.read()).cloud?.secret)return false;
     if(!reviewMode)return autoEnrollment.enroll(target);
     if(awaitingRemote())return false;
     const before=target.readCurrent(),binding=confirmed;
@@ -88,7 +89,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   let runner=null;
   let accountContext=null;
   const extraJobs=new Map();
-  let preflightRunning=false,preflightCancelled=false,preflightController=null,prepared=null,starting=false,startCancelled=false,connecting=false,startController=null;
+  let preflightRunning=false,preflightCancelled=false,preflightController=null,prepared=null,starting=false,startCancelled=false,connecting=false,pairing=false,startController=null;
   let remoteAgent=null,remoteSender=null;
   let remoteClosed=false;
   let carrierTimer=null;
@@ -126,9 +127,15 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   }
   function requireConnectionIdle(){
     requireIdle();
+    if(pairing)throw new Error('窗口配对中，请稍后');
     if(feedbackDelivery.pendingDeliveries)throw new Error('上架反馈同步中，请稍后');
     if(remoteAgent?.claiming)throw new Error('远程任务连接处理中，请稍后');
     if(localTasks.busy||remoteAgent?.executions?.size)throw new Error('任务进行中，请先停止或等待完成');
+  }
+  function pairedWindow(state){
+    const remote=state.remote;
+    return !!remote?.workerToken&&(!storeChecks||remote.profileId===state.vendor.profileId&&
+      !!remote.accountKey&&remote.accountKey===vendorAccountKey(store,state));
   }
   async function config() {
     const [state, shared] = await Promise.all([store.read(), notificationStore.read(),vendorPacerReady]);
@@ -148,7 +155,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       vendorConcurrency:vendorPacer.concurrency(),
       autoLogin:{configured:!!login.secret&&autoLoginMatches,enabled:!!login.enabled&&autoLoginMatches,
         status:login.secret&&!autoLoginMatches?'账号已变化，请重新设置':loginRecovery.status||''},
-      remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:!!state.remote?.workerToken,
+      remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:pairedWindow(state),
         enabled:!!state.remote?.enabled,status:remoteAgent?.installationStatus||remoteAgent?.status||'未配对'}};
   }
   async function bitService() {
@@ -186,7 +193,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   const taskBusy=()=>!!(runner||preflightRunning||starting||connecting||autoResumePending);
   const listingBusy=()=>taskBusy()||!!(localTasks.busy||remoteAgent?.executions?.size);
   const loginRecovery=new LoginRecovery({store,credentialsStore:notificationStore,bitService,runSliderAttempt,activity:watchdogActivity,boundProfileId,loginEvents,failureScenes,
-    confirmAfterRecovery:!!checks,
+    confirmAfterRecovery:!!storeChecks,
     // A background catalogue read prevents closing Bit, but can overlap a read-only shop check.
     windowBusy:()=>listingBusy()||!!carrierPreparation.active,
     windowInUse:()=>connecting,
@@ -414,7 +421,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         template,prepared:chosen,directory,engineDirectory,vendorLastStartedAt:vendorPacer.lastStartedAt(),useParentVendor:true};
     }else{
       if(chosen.resumeJob)throw new Error('当前版本无法恢复多店任务');
-      runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher,checkImages),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
+      runner=new PublisherRunner({cloud,api:new VendorApi(auth,transport.fetcher,checkImages,{readOnly:false}),auth,template,engine:buildPayload,directory,fetcher:transport.fetcher,
         acquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,false,sharedCarrierLock),
         tryAcquireCarrier:(key,signal)=>acquireCarrier(auth.accountKey,key,signal,true,sharedCarrierLock),onProgress,onCheck,onRecover});
     }
@@ -455,11 +462,11 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const cloud=await cloudClient();
     const transport=await vendorFetcher(auth,{isCancelled:()=>signal.aborted});
     try{
-      return await checks.run({item,auth,cloud,fetcher:transport.fetcher,signal,
+      return await storeChecks.run({item,auth,cloud,fetcher:transport.fetcher,signal,
         onProgress:value=>sender.send('publisher:progress',value)});
     }finally{transport.close();}
   }
-  const localTasks=new LocalStoreTasks({store,identity:taskIdentity,checkOnly:checks?checkStore:null,
+  const localTasks=new LocalStoreTasks({store,identity:taskIdentity,checkOnly:storeChecks?checkStore:null,
     append:appendRemote,recover:recoverRemote,stopTask:stopRemoteTask,
     stopBootstrap:()=>handlers.get('stop')(),
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
@@ -757,7 +764,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try {
       const current = await store.read();
       const base = String(input.base || '').trim();
-      if(checks&&!String(input.token||'').trim()&&base.replace(/\/+$/,'')!==current.cloud.base)
+      if(storeChecks&&!String(input.token||'').trim()&&base.replace(/\/+$/,'')!==current.cloud.base)
         throw new Error('商品库地址已变化，请重新填写密钥');
       const token = String(input.token || '').trim() || store.decrypt(current.cloud.secret);
       const cloud = new CloudClient(base, token);
@@ -1008,8 +1015,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const count=String(target.count??'');
       if(count&&(!/^\d+$/.test(count)||!Number.isSafeInteger(Number(count))||Number(count)<1))throw new Error('发布数量无效');
     }
-    const accepted=await localTasks.start({targets,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
-    if(!checks&&accepted.tasks.length)startReporting();
+    // Old Mac renderers and interrupted previews must never turn into a publication.
+    const publish=!checks&&(!storeChecks||input.publish===true);
+    const accepted=await localTasks.start({targets,publish,saleType:Number(input.saleType),allowRepeat:input.allowRepeat===true,windowBinding:input.windowBinding},event.sender);
+    if(publish&&accepted.tasks.length)startReporting();
     return accepted;
   });
   register('store-stop',async(input,event)=>{
@@ -1029,7 +1038,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     if(!item||item.profileId!==String(state.vendor?.profileId||''))throw new Error('找不到当前窗口的店铺任务');
     const auth=await vendorAuth({refresh:false});
     if(item.accountKey!==auth.accountKey)throw new Error('聚水潭账号已切换');
-    if(checks)return checks.result(item);
+    if(item.checkOnly){
+      if(!storeChecks)throw new Error('当前版本无法读取本机预检记录');
+      return storeChecks.result(item);
+    }
     const directory=directoryFor(auth.accountKey),files=[path.join(directory,'remote-jobs',taskId,'publisher-job.json'),path.join(directory,'publisher-job.json')];
     let job;for(const file of files){try{
       const candidate=JSON.parse(fs.readFileSync(file,'utf8'));if(candidate.remoteTaskId===taskId){job=candidate;break;}
@@ -1039,10 +1051,10 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     return {status:job.status,stopReason:job.stopReason||null,tasks:job.tasks||[]};
   });
 
-  remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,
+  remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,requireLibrary:!!storeChecks,
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
-    canClaim:()=>!checks&&!awaitingRemote()&&!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
+    canClaim:()=>!checks&&!pairing&&!awaitingRemote()&&!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
     isConnecting:()=>connecting,
     busyShops:()=>accountContext?publishCoordinator.busyShops(accountContext.vendor.profileId):[],
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
@@ -1055,9 +1067,21 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   register('remote-pair',async input=>{
     if(awaitingRemote())throw new Error('远程调用尚未启用');
     requireConnectionIdle();
-    await vendorAuth({refresh:true});
-    await vendorAuth({requireUsable:true});
-    await remoteAgent.pair(input.base||DEFAULT_REMOTE_BASE,input.pairCode);return config();
+    pairing=true;
+    try{
+      const before=await store.read();
+      assertWindow(before,input.windowBinding);
+      if(storeChecks){
+        if(!input.windowBinding)throw new Error('请确认当前窗口后配对');
+        if(!before.cloud?.secret)throw new Error('请先连接商品库');
+        if(pairedWindow(before))throw new Error('当前窗口已有配对，请刷新设置');
+      }
+      await vendorAuth({refresh:true});
+      await vendorAuth({requireUsable:true});
+      assertWindow(await store.read(),windowBinding(before));
+      await remoteAgent.pair(storeChecks?DEFAULT_REMOTE_BASE:input.base||DEFAULT_REMOTE_BASE,input.pairCode);
+      return config();
+    }finally{pairing=false;}
   });
   register('remote-enable',async input=>{
     if(awaitingRemote())throw new Error('远程调用尚未启用');
@@ -1101,8 +1125,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       // Local use and session checks do not require permission to receive AI tasks.
       sessionObserver?.start();
       loginRecovery.start();
-      if(checks)void localTasks.finishInterrupted(sender).catch(()=>{});
-      else if(!awaitingRemote())startRemoteServices();
+      if(storeChecks)void localTasks.finishInterrupted(sender).catch(()=>{});
+      if(!checks&&!awaitingRemote())startRemoteServices();
     },
     closeRemote:()=>{resumeCancelled=true;remoteClosed=true;loginRecovery.close();try{sessionObserver?.close();}catch{}if(resumeTimer)clearTimeout(resumeTimer);resumeTimer=null;
       receiptDelivery.close();const drained=Promise.all([storeProgress.close(),feedbackDelivery.tail]);remoteAgent.stopAllByUi();remoteAgent.close();

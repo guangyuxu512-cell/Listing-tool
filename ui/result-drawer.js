@@ -1,8 +1,11 @@
 // Results share one panel. Only the publisher has asynchronous platform results.
 window.createResultDrawer=({$,C,state,preview,revision,call,handleError,toast})=>{
+  const headings=Array.from($('result-drawer').querySelectorAll('[data-preview-label]'),node=>[node,node.textContent]);
   function openDrawer(store){
     state.drawerShop=store.id;$('drawer-store-avatar').textContent=store.name.charAt(0).toUpperCase();$('drawer-store-name').textContent=store.name;
-    $('drawer-status-badge').innerHTML=C.badge(store.task?.status);$('drawer-store-meta').textContent=preview?'本机预检 · 未提交':(state.groups.find(g=>g.id===store.settings.groupId)?.name||'')+' · '+({'0':'直接上架','1':'放入草稿箱','2':'放入仓库'})[store.settings.saleType];
+    const checking=preview||store.task?.checkOnly;
+    for(const [node,normal] of headings)node.textContent=checking?node.dataset.previewLabel:normal;
+    $('drawer-status-badge').innerHTML=C.badge(store.task?.status,checking);$('drawer-store-meta').textContent=checking?'本机预检 · 未提交':(state.groups.find(g=>g.id===store.settings.groupId)?.name||'')+' · '+({'0':'直接上架','1':'放入草稿箱','2':'放入仓库'})[store.settings.saleType];
     $('result-drawer-backdrop').classList.remove('hidden');requestAnimationFrame(()=>$('result-drawer-backdrop').classList.remove('opacity-0'));
     $('result-drawer').classList.remove('translate-x-full');updateDuration(store);
     clearInterval(state.drawerTimer);state.drawerTimer=setInterval(()=>updateDuration(store),1000);
@@ -30,7 +33,7 @@ window.createResultDrawer=({$,C,state,preview,revision,call,handleError,toast})=
     const done=rows.filter(row=>['success','failed','uncertain','deferred'].includes(row.status)).length,total=rows.length,pct=total?Math.round(done*100/total):0;
     $('drawer-progress-text').textContent=`${done} / ${total} (${pct}%)`;
     const bar=$('drawer-progress-bar');for(const name of [...bar.classList])if(/^progress-\d+$/.test(name))bar.classList.remove(name);bar.classList.add('progress-'+pct);
-    const labels=preview?{success:'预检通过',failed:'需核对',uncertain:'待确认',deferred:'暂缓'}:{success:'已提交',failed:'失败',uncertain:'待确认',deferred:'暂缓',queued:'未执行',checking:'检查中',preparing:'准备中',upserting:'写入中',submitting:'提交中',watching:'等待平台结果'};
+    const labels=preview||store.task?.checkOnly?{success:'预检通过',failed:'需核对',uncertain:'待确认',deferred:'暂缓'}:{success:'已提交',failed:'失败',uncertain:'待确认',deferred:'暂缓',queued:'未执行',checking:'检查中',preparing:'准备中',upserting:'写入中',submitting:'提交中',watching:'等待平台结果'};
     $('drawer-log-list').innerHTML=rows.length?rows.map(row=>`<div class="py-3 text-xs"><div class="font-medium text-slate-800">${C.esc(row.title||row.productId||'商品')}</div><div class="report ${review(row)?'font-medium text-amber-700':'text-slate-500'} mt-1">${C.esc(labels[row.status]||'处理中')}${row.message?'：'+C.esc(row.message):''}</div>${row.productId?`<button data-product="${C.esc(row.productId)}" class="mt-1 text-blue-600 hover:text-blue-700">打开商品库</button>`:''}</div>`).join(''):'<div class="py-6 text-xs text-slate-400">'+C.esc(job.error||'暂无处理记录')+'</div>';
   }
 

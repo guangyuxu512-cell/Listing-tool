@@ -12,17 +12,25 @@ import {PublishingCoordinator} from '../src/coordinator.js';
 import {createVendorPacer} from '../src/vendor-pacer.js';
 import {receiptsDirectory} from '../src/listing-receipts.js';
 
-const require=createRequire(import.meta.url),esbuild=require('esbuild');
+const macApp=process.platform==='darwin'&&process.env.LISTING_MAC_QA_APP;
+const supported=process.platform==='win32'||!!macApp;
 const preload=fileURLToPath(new URL('./fixtures/production-worker-cloud-mock.cjs',import.meta.url));
+const engineDirectory=macApp?path.join(macApp,'engine'):path.resolve('runtime');
+const templatePath=macApp?path.join(engineDirectory,'shelves_target.json'):'engine/shelves_target.json';
+function childScript(directory){
+  if(macApp)return path.join(macApp,'publisher-child.cjs');
+  const script=path.join(directory,'publisher-child.cjs');
+  createRequire(import.meta.url)('esbuild').buildSync({entryPoints:['src/publisher-child.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
+    external:['electron','bufferutil','utf-8-validate'],outfile:script,logLevel:'silent'});
+  return script;
+}
 const success=data=>new Response(JSON.stringify({success:true,data}),{status:200,headers:{'content-type':'application/json'}});
 
 test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
-  {timeout:180000,skip:process.platform!=='win32'},async t=>{
+  {timeout:180000,skip:!supported},async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'production-worker-50-'));
   t.diagnostic('50 店图片模拟记录 '+directory);
-  const script=path.join(directory,'publisher-child.cjs');
-  esbuild.buildSync({entryPoints:['src/publisher-child.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
-    external:['electron','bufferutil','utf-8-validate'],outfile:script,logLevel:'silent'});
+  const script=childScript(directory);
   const shops=Array.from({length:50},(_,i)=>String(i+1));
   const plan=shops.map(id=>({shop:{id,name:'店'+id},groupId:'group',freightId:'77',productIds:['manual:'+id]}));
   const results=plan.map(target=>({shopId:target.shop.id,reports:[{id:target.productIds[0],title:'商品-'+target.shop.id,
@@ -86,10 +94,10 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
   const prior=process.env.NODE_OPTIONS;process.env.NODE_OPTIONS=(prior?prior+' ':'')+'--require='+preload;
   let job;
   try{
-    job=await runner.run({directory,engineDirectory:path.resolve('runtime'),useParentVendor:true,
+    job=await runner.run({directory,engineDirectory,useParentVendor:true,
       auth:{accountKey:'a'.repeat(64),token:'test',gwfp:'test'},cloud:{base:'https://example.test',token:'test'},
       prepared:{saleType:1,plan,results,carrierCandidates:candidates},
-      template:JSON.parse(fs.readFileSync('engine/shelves_target.json','utf8'))});
+      template:JSON.parse(fs.readFileSync(templatePath,'utf8'))});
   }finally{if(prior===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=prior;}
   assert.equal(job.status,'finished');assert.equal(job.tasks.length,50);assert.equal(startedBeforeFirst,50);
   assert.deepEqual(job.tasks.filter(row=>row.status!=='success').map(row=>({shop:row.shopId,status:row.status,message:row.message})),[]);
@@ -101,13 +109,11 @@ test('真实账号 Worker 和转换组件并发处理 50 家模拟店铺',
 });
 
 test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
-  {timeout:180000,skip:process.platform!=='win32'},async t=>{
+  {timeout:180000,skip:!supported},async t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'production-worker-shared-')),accountKey='a'.repeat(64);
   const directory=path.join(root,'account-jobs',accountKey);
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
-  const script=path.join(root,'publisher-child.cjs');
-  esbuild.buildSync({entryPoints:['src/publisher-child.js'],bundle:true,platform:'node',format:'cjs',target:'node20',
-    external:['electron','bufferutil','utf-8-validate'],outfile:script,logLevel:'silent'});
+  const script=childScript(root);
   const productId='manual:12345678',shops=Array.from({length:50},(_,i)=>String(i+1));
   const groupId='12345678-1234-1234-1234-123456789012';
   const plan=shops.map(id=>({shop:{id,name:'店'+id},groupId,freightId:String(Number(id)+700),productIds:[productId]}));
@@ -154,12 +160,12 @@ test('真实账号 Worker 让 50 店复用旧通过标记并分别提交',
   process.env.JST_TEST_GROUP=groupId;
   let job;
   try{
-    job=await runner.run({directory,engineDirectory:path.resolve('runtime'),useParentVendor:true,
+    job=await runner.run({directory,engineDirectory,useParentVendor:true,
       auth:{accountKey,token:'test',gwfp:'test'},cloud:{base:'https://example.test',token:'test'},
       prepared:{saleType:1,plan,results,streamChecks:true,carrierCandidates:candidates,
         receiptScope:{profileId:'b'.repeat(32),workerId:'c'.repeat(32),libraryBase:'https://example.test',
           relayBase:'https://relay.test/listing-api/v1',source:'desktop'}},
-      template:JSON.parse(fs.readFileSync('engine/shelves_target.json','utf8'))});
+      template:JSON.parse(fs.readFileSync(templatePath,'utf8'))});
   }finally{
     if(priorOptions===undefined)delete process.env.NODE_OPTIONS;else process.env.NODE_OPTIONS=priorOptions;
     if(priorShared===undefined)delete process.env.JST_TEST_SHARED_CHECK;else process.env.JST_TEST_SHARED_CHECK=priorShared;

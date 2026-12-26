@@ -28,13 +28,16 @@ function handleError(error){toast(error?.message||'操作失败','error');}
 function modal(id,show){const node=$(id);node.classList.toggle('hidden',!show);node.classList.toggle('flex',show);}
 // Capabilities are supplied by the preload. Both modes share one view and one generation.
 const preview=publisher.checkOnly===true;
+const mac=publisher.mac===true||preview;
+const macPublish=mac&&!preview;
+if(mac)document.documentElement.classList.add('preflight');
 if(preview){
-  document.documentElement.classList.add('preflight');
   for(const el of document.querySelectorAll('[data-preview-label]'))el.textContent=el.dataset.previewLabel;
 }
+$('btn-publish-selected').hidden=!macPublish;
 const revision=()=>generation;
 const drawer=window.createResultDrawer({$,C,state,preview,revision,call,handleError,toast});
-const actions=window.bindPublishing({$,C,state,revision,checkCurrent,call,binding,persist,
+const actions=window.bindPublishing({$,C,state,macPublish,applyTask,revision,checkCurrent,call,binding,persist,
   renderAll,modal,handleError,toast,active,selected,isFiltered});
 
 function showLogin(status){
@@ -66,14 +69,24 @@ function applyConfig(config,clearLogin=false){
   $('feishu-webhook').value='';$('feishu-webhook').placeholder=config.feishu?.configured?'已保存':'飞书机器人 Webhook';
   $('feishu-secret').value='';$('feishu-secret').placeholder=config.feishu?.hasSigningSecret?'已保存':'签名密钥（可选）';
   $('feishu-status').textContent=config.feishu?.enabled?'已启用':'未启用';
-  $('remote-status').textContent=preview?'本机预检，不领取任务':config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
-  $('remote-toggle').hidden=preview||(config.awaitingRemote?!config.hasVendor:!config.remote?.paired);
-  $('remote-toggle').textContent=config.awaitingRemote?'启用 AI 接单':config.remote?.enabled?'停用':'启用';
+  showRemote(config,changed);
   const bound=config.boundProfileId;
   $('bit-profile').disabled=!!bound;
   $('bit-group-field').hidden=!!bound;
   $('refresh-profiles').hidden=!!bound;
   if(bound)$('bit-profile').innerHTML=C.option(bound,config.profileName||'当前比特窗口',bound);
+}
+function showRemote(config,changed=false){
+  const connected=!!(config.hasVendor&&config.hasCloudToken);
+  const firstPair=macPublish&&!config.remote?.paired;
+  $('remote-pair-fields').hidden=!firstPair;
+  $('remote-pair').disabled=!connected;
+  if(!firstPair||changed)$('remote-code').value='';
+  $('remote-status').textContent=preview?'仅本机预检，未加载上架组件':
+    firstPair?!connected?'请先连接聚水潭和商品库':'等待配对或自动接入':
+    config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
+  $('remote-toggle').hidden=preview||(config.awaitingRemote?!config.hasVendor:!config.remote?.paired);
+  $('remote-toggle').textContent=config.awaitingRemote?'启用 AI 接单':config.remote?.enabled?'停用':'启用';
 }
 const profileRequests=new WeakMap();
 const primaryPicker=C.profilePicker($('bit-group'),$('bit-profile'));
@@ -121,8 +134,8 @@ async function loadShops(force=false){
   const expected=generation;
   // A Mac shop read doesn't change settings. Reapplying a snapshot from the
   // start of the read could overwrite a newer login event.
-  const [shops,config]=await Promise.all([call(publisher.shops,{force}),preview?null:call(publisher.config)]).catch(error=>{
-    if(preview&&expected===generation){missingShops=expected;renderEmptyState();}
+  const [shops,config]=await Promise.all([call(publisher.shops,{force}),mac?null:call(publisher.config)]).catch(error=>{
+    if(mac&&expected===generation){missingShops=expected;renderEmptyState();}
     throw error;
   });
   if(expected!==generation||vendorRead)return;
@@ -137,14 +150,21 @@ async function loadGroups(){
   const id=++groupRead,groups=await call(publisher.groups);
   if(groupRead===id){state.groups=groups;renderAll();}
 }
+function applyTask(shop,task){
+  if(shop.task?.id!==task.id)shop.progress=null;
+  shop.task=task;
+  if(task.counts){
+    const n=task.counts;
+    shop.progress={completed:['success','failed','uncertain','deferred'].reduce((sum,key)=>sum+(Number(n[key])||0),0),
+      total:Object.values(n).reduce((sum,value)=>sum+(Number(value)||0),0),...n};
+  }
+}
 async function loadTaskState(){
   if(!state.config.hasVendor)return;
   const expected=generation,jobs=await call(publisher.storeTasks);
   if(expected!==generation)return;
   for(const item of jobs.sort((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt)))){
-    const shop=state.shops.get(String(item.shopId));if(shop){shop.task=item;const n=item.counts||{};
-      shop.progress={completed:['success','failed','uncertain','deferred'].reduce((sum,key)=>sum+(Number(n[key])||0),0),
-        total:Object.values(n).reduce((sum,value)=>sum+(Number(value)||0),0),...n};}
+    const shop=state.shops.get(String(item.shopId));if(shop)applyTask(shop,item);
   }
   await Promise.allSettled([...state.shops.values()].filter(shop=>shop.task).map(async shop=>{
     const taskId=shop.task.id,job=await call(publisher.storeResult,{taskId});
@@ -213,7 +233,7 @@ function renderFilters(){
 }
 function renderRows(){
   const list=[...state.shops.values()].filter(isFiltered);
-  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,preview,state.freightRequests.has(shop.id))).join('');
+  $('store-table-body').innerHTML=list.map((shop,index)=>C.storeRow(shop,state.groups,index,mac,state.freightRequests.has(shop.id))).join('');
   $('empty-state').classList.toggle('hidden',list.length>0);
   renderEmptyState();
 }
@@ -221,8 +241,8 @@ function renderEmptyState(){
   const [title,help]=$('empty-state').querySelectorAll('p');
   const filtered=state.shops.size>0;
   const status=state.tabs.tabs.find(tab=>tab.id===state.tabs.activeId)?.sessionStatus;
-  const prompt=preview&&!filtered&&status==='needs_verification';
-  const expired=preview&&!filtered&&status==='expired';
+  const prompt=mac&&!filtered&&status==='needs_verification';
+  const expired=mac&&!filtered&&status==='expired';
   if(prompt){
     title.textContent='请在当前比特窗口完成平台验证';
     help.textContent='验证完成后将自动核对账号并读取店铺';
@@ -230,18 +250,19 @@ function renderEmptyState(){
     title.textContent='当前窗口登录已失效';
     help.textContent=state.config.autoLogin?.enabled?'请在连接设置中查看自动登录状态':'请在连接设置中读取登录或启用自动登录';
   }else{
-    title.textContent=filtered?'未找到匹配的店铺任务':preview&&state.config.hasVendor?
+    title.textContent=filtered?'未找到匹配的店铺任务':mac&&state.config.hasVendor?
       missingShops===generation?'店铺读取未完成，稍后自动刷新':'暂无店铺':'请先连接上架平台';
     help.textContent='尝试切换状态筛选条件或清空搜索关键词';
   }
-  help.hidden=preview&&!filtered&&!prompt&&!expired;
-  $('btn-reset-filters').hidden=preview&&!filtered;
+  help.hidden=mac&&!filtered&&!prompt&&!expired;
+  $('btn-reset-filters').hidden=mac&&!filtered;
 }
 function renderSummary(){
   const visible=[...state.shops.values()].filter(isFiltered).filter(s=>s.enabled&&!active(s)),number=visible.filter(s=>s.checked).length;
   $('checkbox-select-all').checked=visible.length>0&&number===visible.length;$('checkbox-select-all').indeterminate=number>0&&number<visible.length;
   const count=selected().length;$('btn-start-selected').disabled=count===0;
-  $('start-selected-label').textContent=`${preview?"预检":"开始"}选中 (${count})`;$('batch-target-count').textContent=`已选 ${count} 家`;
+  $('btn-publish-selected').disabled=count===0;
+  $('start-selected-label').textContent=`${mac?"预检":"开始"}选中 (${count})`;$('batch-target-count').textContent=`已选 ${count} 家`;
   const all=[...state.shops.values()],total=all.reduce((n,s)=>n+(Number(s.progress?.total)||0),0),done=all.reduce((n,s)=>n+(Number(s.progress?.completed)||0),0);
   $('footer-summary').innerHTML=`<span>总进度: <strong class="text-slate-900">${done} / ${total}</strong> 件</span><span class="text-slate-300">·</span><span class="text-blue-600">${all.filter(active).length} 个运行中</span><span class="text-slate-300">·</span><span class="text-emerald-600">${all.filter(s=>s.task?.status==='finished').length} 个已完成</span>`;
   const meta={shopCount:all.length,runningCount:all.filter(active).length},key=JSON.stringify(meta);
@@ -271,7 +292,17 @@ $('store-table-body').onclick=event=>{
   if(button.dataset.action==='result'){if(shop.task)drawer.open(shop);return;}
   void actions.act(shop,button.dataset.action).catch(handleError);
 };
-$('btn-open-settings').onclick=()=>{modal('settings-modal',true);void profiles($('bit-profile')).catch(handleError);};
+$('btn-open-settings').onclick=()=>{
+  modal('settings-modal',true);void profiles($('bit-profile')).catch(handleError);
+  if(macPublish){
+    const expected=generation;
+    void call(publisher.remoteStatus).then(config=>{
+      if(expected===generation&&config.profileId===state.config.profileId&&config.accountVersion===state.config.accountVersion){
+        state.config.remote=config.remote;showRemote(state.config);
+      }
+    }).catch(handleError);
+  }
+};
 $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settings-modal',false);
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
 $('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>{toast('上架平台已连接');}).catch(handleError);
@@ -312,6 +343,20 @@ $('btn-confirm-add-account').onclick=async function(){
   $('save-concurrency').onclick=()=>void saveConfig(publisher.vendorConcurrency,{value:Number($('vendor-concurrency').value)}).then(()=>toast('并发设置已保存')).catch(handleError);
   $('save-feishu').onclick=()=>void saveConfig(publisher.feishu,{webhook:$('feishu-webhook').value,signingSecret:$('feishu-secret').value}).then(()=>toast('飞书通知已保存')).catch(handleError);
   $('disable-feishu').onclick=()=>void saveConfig(publisher.feishu,{disable:true}).then(()=>toast('飞书通知已停用')).catch(handleError);
+  $('remote-pair').onclick=async()=>{
+    const button=$('remote-pair'),input=$('remote-code');
+    if(button.disabled||!macPublish)return;
+    const expected=generation;
+    button.disabled=true;
+    try{
+      checkCurrent(expected);
+      const config=await call(publisher.remotePair,{pairCode:input.value.trim(),windowBinding:binding()});
+      checkCurrent(expected);
+      applyConfig(config);
+      toast('当前窗口已配对，AI 接单已启用');
+    }catch(error){handleError(error);}
+    finally{input.value='';button.disabled=!(state.config.hasVendor&&state.config.hasCloudToken);}
+  };
   $('remote-toggle').onclick=async()=>{
     try{
       const {awaitingRemote,profileId,accountVersion,remote}=state.config;
@@ -326,11 +371,11 @@ $('btn-confirm-add-account').onclick=async function(){
   };
   for(const [id,action] of [['btn-minimize','minimize'],['btn-toggle-maximize','maximize'],['btn-close-window','close']])$(id).onclick=()=>void call(publisher.windowControl,{action}).catch(handleError);
 
-  publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();if(preview&&!state.shops.size)renderEmptyState();icons();});
+  publisher.onTabs(snapshot=>{state.tabs=snapshot;renderTabs();if(mac&&!state.shops.size)renderEmptyState();icons();});
   publisher.onStoreTask(event=>{
     const shop=state.shops.get(String(event.shopId));if(!shop)return;
     if(shop.task&&shop.task.id!==event.id&&active(shop))return;
-    shop.task={...(shop.task?.id===event.id?shop.task:{}),...event};renderAll();
+    applyTask(shop,{...(shop.task?.id===event.id?shop.task:{}),...event});renderAll();
   });
   publisher.onStoreProgress(event=>{
     const shop=state.shops.get(String(event.shopId));if(!shop||shop.task?.id!==event.taskId)return;

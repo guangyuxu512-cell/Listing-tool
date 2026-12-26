@@ -11,6 +11,7 @@ const data=diagnostic?mkdtempSync(path.join(tmpdir(),'siyu-mac-test-')):path.joi
 mkdirSync(data,{recursive:true,mode:0o700});
 
 startDesktop({
+  diagnostic,
   checks:createStoreChecks(data,photoPipeline({nativeImage,WebContentsView})),
   windowOptions:{frame:true,titleBarStyle:'hiddenInset',trafficLightPosition:{x:21,y:20},show:!diagnostic},
   initialize(){
