@@ -1,6 +1,14 @@
 import { BitBrowser } from 'bitbrowser'
 import { bitError } from './bit-errors.js'
-import type { BitBrowserGroup, BitBrowserWindow } from '../../shared/contracts'
+
+type BitBrowserGroup = { id: string; name: string }
+type BitBrowserWindow = { id: string; name: string; seq: number | null; groupId: string | null; groupName: string | null }
+
+// Send display fields only. Browser secrets, ports and proxy settings stay in the main process.
+export function profileOption(item: BitBrowserWindow, running: boolean) {
+  const {id, name, seq, groupId, groupName} = item
+  return {id, name, seq, running, groupId, groupName}
+}
 
 export type BitBrowserConnection = { port: number; token: string | null }
 type GroupResponse = { success?: boolean; msg?: string; data?: { list?: unknown; totalNum?: unknown } }

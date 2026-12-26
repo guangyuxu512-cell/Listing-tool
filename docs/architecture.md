@@ -2,13 +2,40 @@
 
 本文记录当前实现的职责和维护约束。它不是平台接口规范，也不保证商品能够通过平台审核。
 
-## 数据流
+## 目录与调用方向
+
+桌面端只维护一份页面。两种应用从同一份 HTML 加载店铺表格、标签页、筛选、登录设置和结果抽屉。构建时按主进程能力装配动作，界面不能授予自己上架权限。
+
+| 需要修改 | 入口 | 负责什么 |
+| --- | --- | --- |
+| 名称、布局、图标与样式 | `ui/index.html`、`brand.svg`、`theme.css`、`theme-tokens.cjs` | 两端共用。图标源文件随页面打包，Mac 的 ICNS 也从同一矢量文件生成 |
+| 通用组件 | `ui/components.js`、`ui/result-drawer.js` | 前者渲染标签、行和进度，后者按店展示明细。界面通过明确的主进程接口取得数据 |
+| 窗口状态与联动 | `ui/app.js` | 当前窗口、登录设置、店铺集合、筛选和异步响应的归属。切换窗口后旧响应不能更新新店铺 |
+| 界面操作 | `ui/publishing.js`、`src/preload.cjs` | 两端共用批量填充、分组、运费、方式和数量。预加载层向界面提供运行模式，执行能力由主进程决定 |
+| 本机后端与权限 | `src/main.js`、`src/mac/main.mjs` | 共用桌面窗口和进程通信。Mac 入口注入本机目录、系统菜单和预检执行器，不加载 Windows 的更新、领取及后台恢复流程 |
+| 业务编排 | `src/workspace.js`、`src/local-store-tasks.js` | 两端共用比特登录、商品库、窗口归属和店铺任务。Mac 将本店检查交给 `src/mac/checks.mjs`，中断的预检不自动续传 |
+| 平台读取 | `src/vendor.js`、`src/vendor-api.js`、`src/shops.js` | 同一套账号识别、店铺授权、运费与类目查询。平台写入和转存请求在 Mac 出网前被拒绝 |
+| 商品规则 | `src/listing-selection.js`、`src/listing-inspector.js`、`src/listing-checks.js` | 在商品库选择分组，读取详情、规格及规则。Mac 调用 `src/preview/inspect.mjs` 核对图片，复用图片选择和压缩逻辑，处理后不上传 |
+| 存储 | `src/state.js`、`src/preview/ledger.mjs` | 主窗口和各工作区用原状态存储。Mac 独立用户目录，凭据由系统加密，预检意图和结果按窗口、账号、店铺及任务分开保留。Windows 发布记录仍由 `account-journal.js`、`listing-receipts.js` 管理 |
+| 服务端 | `remote-control/` | 独立 Python 中转和 SQLite 任务库。受控派单、结果与经营上报仅接原有通道。Mac 预检不连接中转 |
+| 构建 | `scripts/build-ui.cjs`、`scripts/build.cjs`、`scripts/mac/` | 共享页面和预加载脚本，Windows 仍带原有引擎，Mac 打包 arm64 Electron、图标与本地预检入口 |
+| 验收 | `tests/architecture-boundaries.test.js`、`tests/listing-ui.test.js`、`tests/mac/` | 检查真实依赖图、原界面交互、跨店隔离、丢回执、断网重启、实物包与回退。模拟用例不进入用户应用 |
+
+### 两条执行路径
+
+- Windows 沿用下文的任务流。程序文件名、工作区标识、原数据根目录和看门狗路径维持兼容。对外显示名称独立于安装标识。
+- Mac 选择比特窗口 → 读取登录和授权店铺 → 连接商品库 → 选分组、模板、数量、上架方式 → 逐店预检和记录。预检不会启动真正的上架进程。
+- 登录、授权、库存、图片等跨进程结果必须保留账号、窗口和店铺归属。共享代码只定义请求或解释结果。浏览器控制、网络、磁盘写入各归所属进程和适配器。
+
+详见 [Mac 预检与回退](mac-preview.md)。
+
+## Windows 数据流
 
 桌面界面或远程任务提出请求 → 工作区核对当前窗口和店铺 → 选择商品 → 检查商品 → 工作进程准备并提交 → 确认结果 → 商品库反馈和远程任务结果。
 
 AI 任务服务只负责接收、分配任务并保存结果。聚水潭会话、商品库凭据及具体上架执行留在各自的上架电脑。
 
-## 职责
+## Windows 任务模块
 
 | 层次 | 模块 | 职责与边界 |
 | --- | --- | --- |

@@ -2,6 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {VendorApi} from '../src/vendor-api.js';
 
+test('仅预检时禁止转存和写入，提交任务按原路径执行',async()=>{
+  const requests=[];
+  for(const readOnly of [true,false]){
+    const api=new VendorApi({token:'synthetic',gwfp:'test'},async url=>{
+      requests.push(new URL(url).pathname.split('/').at(-1));
+      return Response.json({success:true,data:{}});
+    },undefined,{readOnly});
+    for(const operation of ['copyImages','resizeImages','upsert','submit']){
+      const result=api[operation]([]);
+      if(readOnly)await assert.rejects(result,{beforeRequest:true});
+      else await result;
+    }
+    assert.deepEqual(requests,readOnly?[]:['imageToOss','imageResize','upsertPlatformData','singleShelvesDouDian']);
+  }
+});
+
 test('资料池可读取至第 250 页，拒绝越界页码',async()=>{
   let body;
   const api=new VendorApi({token:'test',gwfp:'test'},async(_url,options)=>{

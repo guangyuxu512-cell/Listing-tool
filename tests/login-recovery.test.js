@@ -3143,3 +3143,66 @@ test('旧只读请求遇 401 时使用同窗口已更新的会话重试，不重
   gate.resolve();assert.equal((await (await work).json()).success,true);
   assert.equal(reads,2);assert.equal(lastToken,f.newToken);assert.equal(runs,0);transport.close();
 });
+
+async function macVerification(t,id){
+  const f=fixture(id,'mac-user');
+  t.after(()=>{f.service.close();f.gate.resolve();});
+  f.service.confirmAfterRecovery=true;
+  f.service.boundProfileId=id;
+  await f.service.configure({username:'example',password:'synthetic',agreed:true});
+  await f.credentialsStore.update(data=>Object.assign(data.autoLogin[id],{tabId:'tab',owned:true,submitted:true,loginSubmissionVersion:1}));
+  f.auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  const read=f.service.readCandidate.bind(f.service);
+  let visible=true;
+  f.service.probeChallenge=async()=>({observed:true,visible});
+  f.service.readCandidate=async(...args)=>visible?null:read(...args);
+  f.service.windowChallengesClear=async()=>!f.anotherPrompt;
+  f.service.frameScopeClear=async()=>true;
+  f.service.closeBitWindowAfterRecovery=async()=>{f.closed=(f.closed||0)+1;};
+  f.verified=()=>{visible=false;f.setReady();f.gate.resolve();};
+  return f;
+}
+
+test('Mac 双窗等待本人验证，先完成的窗口自动复核店铺，不等待轮询或重交表单',async t=>{
+  const a=await macVerification(t,'1'.repeat(32)),b=await macVerification(t,'2'.repeat(32));
+  const left=a.service.recover(a.auth),right=b.service.recover(b.auth);
+  await Promise.all([a.entered.promise,b.entered.promise]);
+  assert.equal(a.service.status,'等待聚水潭登录验证');
+  b.verified();await right;
+  await until(()=>b.service.status==='登录已恢复');
+  assert.deepEqual(b.counts(),{opens:0,submits:0,reads:2});
+  assert.equal(b.closed,1);assert.equal(a.closed,undefined);
+  assert.equal(a.service.status,'等待聚水潭登录验证');
+  a.verified();await left;await until(()=>a.service.status==='登录已恢复');
+  assert.deepEqual(a.counts(),{opens:0,submits:0,reads:2});
+  assert.equal((await a.service.settings('1'.repeat(32))).pendingLoginVerification,false);
+});
+
+test('Mac 复查时另一页仍需验证，保持待确认，页面稳定后再查店，不重复登录',async t=>{
+  const id='3'.repeat(32),f=await macVerification(t,id);
+  let checks=0;
+  f.service.windowChallengesClear=async()=>{checks++;return !f.anotherPrompt;};
+  const request=f.service.recover(f.auth);
+  await f.entered.promise;f.anotherPrompt=true;f.verified();await request;
+  await until(()=>checks>0&&!f.service.verificationProbe);
+  assert.equal(f.service.status,'登录已恢复，验证待确认');
+  assert.equal(f.closed,undefined);assert.equal((await f.service.settings(id)).pendingLoginVerification,true);
+  f.anotherPrompt=false;await f.service.checkExpired();await f.service.verificationProbe;
+  assert.equal(f.service.status,'登录已恢复');assert.equal(f.closed,1);
+  assert.deepEqual(f.counts(),{opens:0,submits:0,reads:2});
+});
+
+test('Mac 即时确认不允许启动新登录，窗口、凭据、会话变化后旧确认不生效',async t=>{
+  const id='4'.repeat(32),f=await macVerification(t,id);
+  let attempts=0,checks=0;
+  f.service.recover=async()=>{attempts++;};
+  f.service.clearConfirmedVerification=async()=>{checks++;};
+  const expected={profileId:id,token:f.oldToken,secret:(await f.service.settings(id)).secret};
+  await f.credentialsStore.update(data=>Object.assign(data.autoLogin[id],{pendingLoginVerification:true,pendingLoginVerificationAt:Date.now()}));
+  for(const changed of [{profileId:'a'.repeat(32)},{token:'other'},{secret:'changed'}]){
+    await f.service.checkExpired({confirmOnly:{...expected,...changed}});
+  }
+  assert.equal(checks,0);
+  await f.service.checkExpired({confirmOnly:expected});await f.service.verificationProbe;
+  assert.equal(checks,1);assert.equal(attempts,0);
+});

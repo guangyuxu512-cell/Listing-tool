@@ -9,7 +9,7 @@ import {WorkspaceTabs,savedTabProfiles} from './workspace-tabs.js';
 import {PublishingCoordinator} from './coordinator.js';
 import {accountJournal, carrierPendingElsewhere} from './account-journal.js';
 import {identity} from './live-fetch.js';
-import {runEngine} from './engine-run.js';
+import {runEngine,conversionEngine,canPublishOnMac} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {startupWindows} from './resume-windows.js';
@@ -26,31 +26,37 @@ import {LoginRecovery} from './login-recovery.js';
 import {BitBrowserService} from './bitbrowser-service.ts';
 import designTokens from '../ui/theme-tokens.cjs';
 
-app.setName('jushuitan-douyin-publisher');
+// Both launchers use the same tabs, IPC, login and workspace. The Mac build
+// supplies its own data root, native window options and local inspection.
+if(process.platform!=='darwin')startDesktop();
+export function startDesktop(mac=null){
+if(mac)mac.initialize();
+else app.setName('jushuitan-douyin-publisher');
 // Smoke tests use a separate temporary profile; released builds keep the
 // existing userData path and never inherit test accounts or settings.
-if(process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
+if(!mac&&process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_USER_DATA)
   app.setPath('userData',path.resolve(process.env.JST_TEST_USER_DATA));
 let update,reviewMode=false;
-try{update=updateMode(process.argv);}catch{app.exit(1);}
+try{if(!mac)update=updateMode(process.argv);}catch{app.exit(1);}
 const singleInstance=app.requestSingleInstanceLock();
 if(!singleInstance)app.exit(update?1:0);
-const diagnosticOnly=process.argv.includes('--watchdog-diagnostic');
+const diagnosticOnly=!mac&&process.argv.includes('--watchdog-diagnostic');
 const legacyRetryPermit={profileId:legacyRenderRetryProfile(process.argv),consumed:false};
-const loginMaintenance=loginMaintenanceRequested(process.argv);
+const loginMaintenance=!mac&&loginMaintenanceRequested(process.argv);
 
 const workspaces=new Map(),profileClaims=new Set(),openingProfiles=new Map();
 let publishCoordinator,watchdogActivity,watchdogWindows;
 const sessionProbeQueue=new PQueue({concurrency:1,interval:1000,intervalCap:1});
 const tabs=new WorkspaceTabs(snapshot=>{
   for(const {view} of tabs.items.values())if(!view.webContents.isDestroyed())view.webContents.send('publisher:tabs',snapshot);
-});
+},mac?id=>watchdogWindows?.status(id):undefined);
 let rootWindow=null,rootStore,dataRoot,legacyOwner,ipcRegistered=false,autoEnrollment=null;
 const engineDirectory=path.join(__dirname,'engine');
+const publishing=!mac||(!mac.diagnostic&&canPublishOnMac(__dirname));
 const templatePath=path.join(engineDirectory,'shelves_target.json');
 const profileKey=id=>String(id||'').toLowerCase();
 const buildPayload=async input=>applySaleType(
-  await runEngine(path.join(engineDirectory,'publisher-engine.exe'),input),input.saleType);
+  await runEngine(conversionEngine(engineDirectory),input),input.saleType);
 
 function showWindow(){
   if(!rootWindow)return;
@@ -144,32 +150,34 @@ function registerIpc(workspace){
 function createWorkspaceView(store,boundProfile=null,{background=false}={}){
   const id=boundProfile?profileKey(boundProfile.id):'primary';
   const view=new WebContentsView({webPreferences:{preload:path.join(__dirname,'preload.cjs'),
+    ...(mac&&publishing&&{additionalArguments:['--siyu-publisher-ready']}),
     contextIsolation:true,nodeIntegration:false,sandbox:true}});
   const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
     openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
-    directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,buildPayload,
+    directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,
+    buildPayload:publishing?buildPayload:undefined,checks:publishing?null:mac.checks,storeChecks:mac?.checks,
     watchdogActivity,watchdogWindows,sessionProbeQueue,legacyRenderRetryPermit:legacyRetryPermit,reviewMode,
     carrierPending:(accountKey,key)=>carrierPendingElsewhere(dataRoot,accountKey,key,legacyOwner),
-    runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
-    carrierPreparationEnabled:true,autoEnrollment,
+    runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,process.platform==='win32'?'jst-slider.exe':'jst-slider'),input),
+    carrierPreparationEnabled:publishing,autoEnrollment,
     encodeImage:(source,signal)=>encodeListingImage(WebContentsView,source,signal),
-    publisherScript:process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1'?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
+    publisherScript:!publishing||(!mac&&process.env.JST_PUBLISHER_TEST==='1'&&process.env.JST_TEST_CHILDREN!=='1')?undefined:path.join(__dirname,'publisher-child.cjs'),engineDirectory});
   workspaces.set(view.webContents.id,workspace);
   tabs.add(id,{view,workspace,store,profileId:boundProfile?.id||store.data.vendor.profileId,
-    title:boundProfile?.name||store.data.vendor.profileName||'聚水潭账号'});
+    title:boundProfile?.name||store.data.vendor.profileName||'平台账号'});
   try{watchdogWindows?.register(boundProfile?.id||store.data.vendor.profileId,
     store.data.vendor.profileName||boundProfile?.name);}catch{}
   registerIpc(workspace);
   view.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   view.webContents.on('will-navigate',event=>event.preventDefault());
-  view.webContents.once('did-finish-load',()=>{workspace.startRemote(view.webContents);tabs.notify();});
+  view.webContents.once('did-finish-load',()=>{workspace.startRemote(view.webContents);tabs.notify();mac?.loaded(view.webContents,id);});
   view.webContents.loadFile(path.join(__dirname,'ui','index.html')).catch(error=>console.error(safeMessage(error)));
   if(!background)selectTab(id);else sizeViews();
 }
 
 function createWindow(){
   const win=new BrowserWindow({show:process.env.JST_PUBLISHER_TEST!=='1',width:1280,height:820,minWidth:960,minHeight:640,
-    frame:false,backgroundColor:designTokens.colors.canvas,title:'聚水潭抖音上架',
+    frame:false,...mac?.windowOptions,backgroundColor:designTokens.colors.canvas,title:'思余上架',
     webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
   rootWindow=win;win.on('resize',sizeViews);
   let closing=false,confirmed=false;
@@ -214,7 +222,7 @@ app.on('second-instance',(_event,argv)=>{
 });
 app.whenReady().then(async()=>{
   if(!singleInstance)return;
-  Menu.setApplicationMenu(null);
+  Menu.setApplicationMenu(mac?mac.menu():null);
   if(update){
     if(diagnosticOnly||loginMaintenance||legacyRetryPermit.profileId||!await waitForUpdateCommit({directory:app.getPath('userData'),
       appRoot:app.getAppPath(),appVersion:app.getVersion(),executablePath:process.execPath,
@@ -231,7 +239,7 @@ app.whenReady().then(async()=>{
       processStartedAt:Date.now()/1000-process.uptime()});
     const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8">'+
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'+
-      '<title>聚水潭抖音上架</title><body style="font-family:Microsoft YaHei,sans-serif;margin:48px;color:#24324b">'+
+      '<title>思余上架</title><body style="font-family:Microsoft YaHei,sans-serif;margin:48px;color:#24324b">'+
       '<h2>上架结果待核查</h2><p>当前处于诊断模式，暂不执行上架任务。</p></body></html>';
     rootWindow=new BrowserWindow({show:process.env.JST_PUBLISHER_TEST!=='1',width:560,height:280,
       backgroundColor:'#ffffff',webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true}});
@@ -241,7 +249,7 @@ app.whenReady().then(async()=>{
   }
   if(loginMaintenance&&!legacyRetryPermit.profileId)throw new Error('登录维护参数无效');
   dataRoot=app.getPath('userData');
-  reviewMode=installedReviewMode(dataRoot,app.getVersion());
+  if(!mac)reviewMode=installedReviewMode(dataRoot,app.getVersion());
   if(reviewMode&&loginMaintenance)throw new Error('更新交接后请先核对窗口');
   if(loginMaintenance&&!fs.existsSync(path.join(dataRoot,'publisher-state.json')))
     throw new Error('登录维护配置不存在');
@@ -250,7 +258,7 @@ app.whenReady().then(async()=>{
   try{legacyOwner=identity(JSON.parse(rootStore.decrypt(old.vendor.secret)).token).key;}catch{legacyOwner='';}
   const processStartedAt=Date.now()/1000-process.uptime();
   const processIdentity={directory:dataRoot,processId:process.pid,processStartedAt,executablePath:process.execPath};
-  try {
+  if(!mac)try {
     const appRoot=app.getAppPath();
     const expectedRoot=path.join(path.dirname(process.execPath),'resources','app');
     if(fs.realpathSync.native(appRoot).toLowerCase()!==fs.realpathSync.native(expectedRoot).toLowerCase())throw new Error('发行目录无效');
@@ -284,27 +292,28 @@ app.whenReady().then(async()=>{
         makeBitService:store=>async()=>{const state=await store.read();
           return new BitBrowserService(()=>({port:state.bit.port,token:state.bit.key?store.decrypt(state.bit.key):null}));},
         makeRecovery:options=>new LoginRecovery(options),
-        runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,'jst-slider.exe'),input),
+        runSliderAttempt:input=>runSliderWorker(path.join(engineDirectory,process.platform==='win32'?'jst-slider.exe':'jst-slider'),input),
         onStatus:status=>console.log('LOGIN_MAINTENANCE_STATUS='+safeMessage(status))});
       console.log('LOGIN_MAINTENANCE_RESULT=authenticated');
     }finally{clearInterval(keepAlive);}
     app.quit();return;
   }
-  try {watchdogWindows=new WatchdogWindows(processIdentity);}
+  try {watchdogWindows=new WatchdogWindows({...processIdentity,onStatusChange:mac?()=>tabs.notify():undefined});}
   catch {watchdogWindows=null;console.error('窗口状态暂无法上报看门狗');}
   publishCoordinator=new PublishingCoordinator({activity:watchdogActivity});
-  autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
+  if(publishing)autoEnrollment=new AutoEnrollment({rootStore,anchorStores:()=>[rootStore,...[...tabs.items.values()].map(item=>item.store)]});
   createWindow();
   for(const profile of savedTabProfiles(old.tabLayout)){
     try{await openProfile(profile,old,{background:true,persist:false});}
     catch(error){console.error(safeMessage(error));}
   }
-  if(!reviewMode)for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
+  if(publishing&&!reviewMode)for(const {background,...profile} of startupWindows({dataRoot,decrypt:value=>rootStore.decrypt(value),primaryId:old.vendor.profileId})){
     try{await openProfile(profile,old,{background,persist:false});}catch(error){console.error(safeMessage(error));}
   }
   if(Array.isArray(old.tabLayout?.tabs)){
     tabs.restore(old.tabLayout);if(tabs.activeId)selectTab(tabs.activeId);
   }
+  if(mac)return;
   const updateTimer=setInterval(()=>{
     if(!rootWindow||rootWindow.isDestroyed())return;
     requestUpdateExit({directory:dataRoot,activity:watchdogActivity,
@@ -313,3 +322,4 @@ app.whenReady().then(async()=>{
   updateTimer.unref?.();
 }).catch(error=>{console.error(safeMessage(error));app.exit(1);});
 app.on('window-all-closed',()=>app.quit());
+}

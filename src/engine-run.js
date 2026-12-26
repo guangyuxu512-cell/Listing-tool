@@ -1,5 +1,18 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {spawn} from 'node:child_process';
+
+export const conversionEngine=(directory,platform=process.platform)=>
+  path.join(directory,platform==='darwin'?'publisher-engine':'publisher-engine.exe');
+
+export function canPublishOnMac(root){
+  const engine=path.join(root,'engine'),binary=conversionEngine(engine,'darwin');
+  try{
+    fs.accessSync(binary,fs.constants.X_OK);
+    return [binary,path.join(engine,'shelves_target.json'),path.join(root,'publisher-child.cjs')]
+      .every(file=>{const item=fs.statSync(file);return item.isFile()&&item.size>0;});
+  }catch{return false;}
+}
 
 export function runEngine(executable,input){
   return new Promise((resolve,reject)=>{

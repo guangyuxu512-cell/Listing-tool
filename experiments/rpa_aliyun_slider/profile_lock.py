@@ -1,13 +1,30 @@
 """Keep simultaneous verification attempts for one browser port separate."""
 from contextlib import contextmanager
 import ctypes
+import os
 import sys
+import tempfile
 
 
 @contextmanager
 def slider_profile_lock(port):
-    if sys.platform != 'win32' or not isinstance(port, int) or not 1024 <= port <= 65535:
+    if not isinstance(port, int) or not 1024 <= port <= 65535:
         yield False
+        return
+    if sys.platform != 'win32':
+        # macOS/Linux: same anti-duplicate lock via flock, released on exit.
+        import fcntl
+        path=os.path.join(tempfile.gettempdir(),f'SiyuJstSliderPort-{port}.lock')
+        handle=open(path,'a+')
+        try:
+            try:
+                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                acquired=True
+            except OSError:
+                acquired=False
+            yield acquired
+        finally:
+            handle.close()
         return
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]

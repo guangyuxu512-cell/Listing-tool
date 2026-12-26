@@ -21,6 +21,11 @@ body {
       padding-right: 2rem;
     }
 
+    @media (prefers-reduced-motion: no-preference) {
+      [data-action="refresh-freight"][aria-busy="true"] svg { animation: freight-refresh 1s linear infinite; }
+      @keyframes freight-refresh { to { transform: rotate(360deg); } }
+    }
+
     /* 自定义 Checkbox */
     .saas-checkbox {
       appearance: none;
@@ -80,3 +85,11 @@ header button { -webkit-app-region: no-drag; }
 .settings-button:hover { background: var(--field-background); }
 .settings-primary { flex-shrink: 0; padding: 0 .75rem; height: 2.25rem; border-radius: .5rem; background: var(--brand); color: var(--white); font-size: .75rem; font-weight: 600; cursor: pointer; }
 .settings-primary:hover { background: var(--brand-hover); }
+
+/* The same layout with space for native title bar controls. */
+.preflight [data-publish] {display:none}
+.preflight header {padding-left:94px}
+.preflight #drawer-log-list .report {white-space:pre-line;line-height:1.85}
+.preflight #workspace-main > div > div:first-child {flex-direction:row;align-items:center;flex-wrap:wrap}
+.preflight .settings-primary:disabled {background:var(--muted-border);cursor:default}
+.preflight #store-table-body button:disabled {cursor:default}

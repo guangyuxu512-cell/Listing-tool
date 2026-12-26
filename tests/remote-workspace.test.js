@@ -352,7 +352,8 @@ test('真实平台缺项在商品未改动时被两种检查发现并反馈，�
   }finally{globalThis.fetch=originalFetch;bit.close();}
 });
 
-test('比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并回传模拟结果', {timeout:120000},async()=>{
+for(const mac of [false,true])test(mac?'Mac 商品库连接、独立配对、AI 领取及回传，重复任务不再提交':
+  '比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并回传模拟结果', {timeout:120000},async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'listing-workspace-test-'));
   const {child,origin}=await relay(path.join(dir,'relay.sqlite3'));const bit=await bitService();
   const originalFetch=globalThis.fetch,calls=[];let workspace;
@@ -374,13 +375,31 @@ test('比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并�
     const template=path.join(dir,'shelves_target.json');fs.writeFileSync(template,JSON.stringify({coId:'456',shopShelvesParams:[{itemParam:[{itemSpuId:'fallback'}]}]}));
     const directoryFor=key=>{const folder=path.join(dir,'account-jobs',key);fs.mkdirSync(folder,{recursive:true});return folder;};
     globalThis.fetch=fakePlatform(originalFetch,calls);
-    workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
-      publishCoordinator:new PublishingCoordinator(),templatePath:template,buildPayload,carrierPending:()=>false,
-      remoteAgentOptions:{clientFactory:base=>new RemoteClient(base,{allowLoopbackHttp:true}),
-        normalizeBase:base=>normalizeRemoteBase(base,{allowLoopbackHttp:true}),intervalMs:1000}});
-    const events=[],sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};
     const base=origin+'/listing-api/v1';
-    await workspace.handlers.get('remote-pair')({base,pairCode:credentials.pairCode});
+    if(mac)store.data.cloud.secret='';
+    const storeChecks=mac?{run:async()=>{throw new Error('AI 误走本机预检');}}:null;
+    workspace=createWorkspace({store,notificationStore:store,directoryFor,boundProfile:null,openProfile:async()=>{},claimProfile:async()=>()=>{},
+      publishCoordinator:new PublishingCoordinator(),templatePath:template,buildPayload,carrierPending:()=>false,storeChecks,
+      remoteAgentOptions:{clientFactory:url=>new RemoteClient(url,{allowLoopbackHttp:true}),
+        normalizeBase:url=>normalizeRemoteBase(mac?base:url,{allowLoopbackHttp:true}),intervalMs:1000}});
+    const events=[],sender={isDestroyed:()=>false,send:(name,value)=>events.push({name,value})};
+    const pair=workspace.handlers.get('remote-pair');
+    const binding={profileId:profile,accountVersion:'',cloudBase:store.data.cloud.base};
+    const inputPair={base,pairCode:credentials.pairCode,windowBinding:binding};
+    if(mac){
+      await assert.rejects(pair(inputPair),/先连接商品库/);
+      const connected=await workspace.handlers.get('cloud-connect')({base:binding.cloudBase,token:'synthetic'});
+      assert.equal(connected.groups[0].id,group);
+      await assert.rejects(pair({...inputPair,windowBinding:{...binding,profileId:'b'.repeat(32)}}),/窗口或账号已变化/);
+      await assert.rejects(workspace.handlers.get('cloud-connect')({base:'https://other.test'}),/地址已变化/);
+      assert.equal(store.data.remote,undefined);
+    }
+    const paired=await pair(inputPair);
+    assert.equal(paired.remote.paired,true);
+    if(mac){
+      await assert.rejects(pair(inputPair),/已有配对/);
+      assert.equal(JSON.stringify(paired).includes(credentials.pairCode),false);
+    }
     const firstPairingRequests=bitRequests;
     workspace.startRemote(sender);
     const headers={Authorization:'Bearer '+credentials.aiToken};
@@ -403,6 +422,12 @@ test('比特关闭时仍通过实际工作区刷新目录、领取 AI 任务并�
     }
     assert.equal(result.status,'completed',JSON.stringify(result));
     assert.equal(result.results.length,1);assert.equal(result.results[0].result.productId,'123456789');
+    if(mac){
+      const duplicate=await originalFetch(base+'/tasks',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(input)});
+      assert.equal(duplicate.status,200);assert.equal((await duplicate.json()).taskId,task.taskId);
+      const summary=await workspace.handlers.get('store-result')({taskId:task.taskId});
+      assert.equal(summary.tasks.length,1);assert.equal(summary.tasks[0].status,'success');
+    }
     assert.ok(events.some(event=>event.name==='publisher:remote-state'&&event.value.busy));
     assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
     assert.equal(bitRequests,firstPairingRequests);

@@ -1,6 +1,8 @@
-# 聚水潭抖音上架工具
+# 思余上架
 
-当前源码版本为 0.3.43。使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)，回执、经营汇总和溯源接口见 [上架回执与溯源](remote-control/上架回执与溯源.md)，AI 换图和分批派单见 [上架资料包](remote-control/上架资料包.md)。
+Windows 版本读取 [package.json](package.json)，Apple 芯片 Mac 的预检版读取 [独立版本配置](scripts/mac/package.json)。两端使用同一套界面，分别保存本机状态。见 [目录与模块边界](docs/architecture.md) 和 [Mac 构建、预检与回退](docs/mac-preview.md)。
+
+使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)，回执、经营汇总和溯源接口见 [上架回执与溯源](remote-control/上架回执与溯源.md)，AI 换图和分批派单见 [上架资料包](remote-control/上架资料包.md)。
 
 运行 `npm test` 时会先安装远程接口测试所需的 Python 依赖。
 
@@ -15,10 +17,10 @@
 
 源码未包含聚水潭登录信息、商品库 Token、飞书机器人地址或本机任务数据。运行配置保存在各自电脑的用户数据目录中。
 
-## 构建环境
+## Windows 构建环境
 
 在项目目录运行 `npm ci`、`npm test` 和 `npm run build`。构建桌面资源需要仓库中的 `runtime/publisher-engine.exe` 和 `runtime/jst-slider.exe`。`JST_DEPS_ROOT` 可选，用于明确指定另一套已安装的 Node 依赖；默认使用项目自己的依赖。
 
 重建转换组件需使用 Windows Python 环境安装 `requirements-engine.txt`，再运行 `python scripts/build-engine.py`；`JST_ENGINE_DIST` 可指定输出目录。重建滑块组件需安装 `requirements-slider.txt`，再运行 `python scripts/build-slider.py`。滑块默认使用仓库 `vendor/rpa` 内的 RPA 代码和原轨迹库；`JST_RPA_ROOT` 可明确指定替代的 RPA 根目录，`JST_SLIDER_DIST` 可指定输出目录。
 
-仓库尚未提供从零创建完整 Electron 便携发行包的一键脚本；运行测试或 `npm run build` 不等于生成或发布可安装版本。
+Windows 便携包通过 `scripts/package-portable.py` 在已验签的基线运行时上组装。构建、正式签发和设备验收分别执行。

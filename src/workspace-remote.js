@@ -10,7 +10,7 @@ import {assertExpectedLibrary} from './listing-selection.js';
 
 // Remote tasks enter through the same preflight/start handlers as the UI.
 // This module translates remote messages and recovery records only.
-export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,listAvailableShops=listShops,
+export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,requireLibrary=false,listAvailableShops=listShops,
   directoryFor,handlers,getPrepared,getSender,isBusy,isConnecting=()=>false,appendRemote,recoverRemote,stopTask,canClaim,busyShops,
   onLocalTask,onLocalProgress,options={}}) {
   let executing=0;
@@ -139,6 +139,7 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
 
   return new StoreRemoteAgent({store,execute,recover,catalog,busy:isBusy,canClaim,busyShops,stopTask,onLocalTask,onLocalProgress,
     isReady:async()=>{
+      if(requireLibrary&&!(await store.read()).cloud?.secret)return false;
       try{await vendorAuth({requireUsable:true,background:true});return true;}
       catch{return false;}
     },...options});

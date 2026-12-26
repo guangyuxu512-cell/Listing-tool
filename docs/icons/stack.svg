@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" x2=".8" y1="0" y2="1">
+      <stop stop-color="#323d59"/><stop offset=".55" stop-color="#141f38"/><stop offset="1" stop-color="#0b1227"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".6"/><stop offset=".5" stop-color="white" stop-opacity=".08"/><stop offset="1" stop-color="#102646" stop-opacity=".24"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1=".6" y1="0" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#b4faff"/></linearGradient>
+  </defs>
+  <rect x="2" y="2" width="252" height="252" rx="58" fill="url(#bg)"/>
+  <rect x="3" y="3" width="250" height="250" rx="57" fill="none" stroke="url(#edge)" stroke-width="2"/>
+  <path d="m48 158 70 36q10 5 20 0l70-36" fill="none" stroke="#5686ff" stroke-width="17" stroke-linecap="round"/>
+  <path d="m48 126 70 36q10 5 20 0l70-36" fill="none" stroke="#6de5e3" stroke-width="17" stroke-linecap="round"/>
+  <path fill="url(#sheet)" d="m47 86 72-36q9-5 18 0l72 36q10 6 0 12l-72 36q-9 5-18 0L47 98q-10-6 0-12z"/>
+  <path fill="#152f52" d="m95 92 30-17a7 7 0 0 1 7 0l30 17-15 8-19-10-18 10z"/>
+</svg>

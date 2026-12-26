@@ -14,9 +14,45 @@ function fixture(t,setup){
   window.CSS ||= {};window.CSS.escape=value=>String(value).replace(/[^0-9A-Za-z_-]/g,'\\$&');
   window.renderIcons=()=>{};window.eval(read('./fixtures/listing-ui-api-mock.js'));
   setup?.(window.publisher);
-  window.eval(read('../ui/components.js'));window.eval(read('../ui/app.js'));
+  for(const name of ['components','result-drawer','publishing','app'])window.eval(read('../ui/'+name+'.js'));
   return window;
 }
+
+test('两个比特分组选择器独立，重名、无组、切换与窗口移组不误选，不触发登录',async t=>{
+  const a='a'.repeat(32),b='b'.repeat(32);
+  let list=[{id:a,groupId:'g1',groupName:'运营',seq:15},{id:b,groupId:'g2',groupName:'运营',seq:41},
+    {id:'c',seq:69},{id:'d',groupId:'g2',groupName:'运营',seq:70,name:'<b>示例</b>'}];
+  let connects=0;
+  const w=fixture(t,api=>{
+    api.windows=async()=>({ok:true,data:list});
+    api.vendorConnect=api.openProfile=async()=>{connects++;return {ok:false};};
+  });
+  const el=id=>w.document.getElementById(id);
+  const set=(id,value)=>{el(id).value=value;el(id).dispatchEvent(new w.Event('change'));};
+  await until(()=>w.document.querySelector('[data-action=add-tab]'));
+  el('btn-open-settings').click();
+  await until(()=>el('bit-group').options.length===4);
+  assert.equal(el('bit-profile').value,a);
+  set('bit-group','id:g1');assert.equal(el('bit-profile').value,a);
+  w.document.querySelector('[data-action=add-tab]').click();
+  await until(()=>el('new-account-group').options.length===4);
+  const add=el('new-account-profile');
+  assert.match(el('new-account-group').textContent,/全部分组（4）/);
+  set('new-account-group','id:g2');
+  assert.deepEqual(Array.from(add.options,x=>x.value),['',b,'d']);
+  assert.equal(add.querySelector('b'),null);
+  add.value=b;
+  el('refresh-add-profiles').click();await delay();assert.equal(add.value,b);
+  set('new-account-group','none');assert.equal(add.value,'');
+  assert.equal(add.options[1].value,'c');
+  set('new-account-group','id:g2');add.value=b;
+  list=list.map(row=>row.id===b?{...row,groupId:'g1'}:row);
+  el('refresh-add-profiles').click();await until(()=>add.options.length===2);
+  assert.equal(add.value,'');assert.equal(el('bit-profile').value,a);
+  add.value='d';list=list.filter(row=>row.id!=='d');
+  el('refresh-add-profiles').click();await until(()=>el('new-account-group').value==='');
+  assert.equal(add.value,'');assert.equal(connects,0);
+});
 
 test('远程接单未开启时，照常加载分组、店铺、任务和定时刷新，启用接单不重复加载',async t=>{
   const profileId='c'.repeat(32),calls=[];
@@ -298,4 +334,204 @@ test('关闭比特标签不发送停止任务，并且最后一个标签可再�
   assert.ok(!w.document.querySelector('#empty-account-workspace').classList.contains('hidden'));
   w.document.querySelector('[data-action="add-tab"]').click();
   await until(()=>!w.document.querySelector('#add-account-modal').classList.contains('hidden'));
+});
+
+test('空闲店铺只显示未开始，运行中保留进度，店名和模板名只能作为文字',async t=>{
+  const w=fixture(t,api=>{
+    const shops=api.shops;
+    api.shops=async()=>{const list=await shops();list.data[1].name='两字" <img src=1>';return list;};
+    const freight=api.freight;
+    api.freight=async data=>{const resp=await freight(data);resp.data.items[0].name='模板 </option><script>1</script>';return resp;};
+  });
+  const doc=w.document;
+  await until(()=>doc.querySelector('[data-shop="1002"] [data-field="freightId"]')?.value==='2002');
+  const idle=doc.querySelector('[data-shop="1002"]'),running=doc.querySelector('[data-shop="1001"]');
+  assert.equal(idle.querySelector('span[title]').title,'两字" <img src=1>');
+  assert.equal(idle.querySelectorAll('img,script').length,0);
+  assert.equal(idle.querySelector('[data-field=freightId]').selectedOptions[0].textContent,'模板 </option><script>1</script>');
+  assert.equal(idle.cells[0].textContent.match(/未开始/g)?.length,1);
+  assert.doesNotMatch(doc.getElementById('store-table-body').textContent,/等待启动/);
+  assert.ok(!idle.querySelector('[data-progress-bar]'));
+  assert.equal(running.querySelector('[data-progress-text]').textContent,'62/100');
+  assert.ok(running.querySelector('[data-action="refresh-freight"]').disabled);
+});
+
+test('刷新只请求当前店，保留已选 ID，更新名称和批量列表，未保存的其他店输入不被打断',async t=>{
+  const ids=[],w=fixture(t,api=>{
+    const fetch=api.freight;
+    api.freight=async input=>{
+      ids.push(input.shopId);
+      if(ids.length===1)return fetch(input);
+      return {ok:true,data:{defaultId:'3',items:[{id:'3',name:'新增模板'},{id:'2002',name:'已改名'}]}};
+    };
+    api.vendorConnect=()=>assert.fail('刷新不应重新连接账号');
+  });
+  const doc=w.document,find=sel=>doc.querySelector('[data-shop="1002"] '+sel);
+  await until(()=>find('[data-field=freightId]')?.value==='2002');
+  const other=doc.querySelector('[data-shop="1003"] [data-field=count]');
+  other.value='89';
+  find('[data-action=refresh-freight]').click();
+  await until(()=>find('[data-field=freightId]').options.length===3);
+  assert.equal(find('[data-field=freightId]').selectedOptions[0].textContent,'已改名');
+  assert.equal(find('[data-field=freightId]').value,'2002');
+  assert.equal(other.isConnected,true);
+  assert.equal(other.value,'89');
+  assert.deepEqual(ids,['1002','1002']);
+  doc.getElementById('btn-batch-fill').click();
+  await until(()=>doc.getElementById('batch-template').textContent.includes('新增模板'));
+  assert.equal(ids.length,2);
+  const select=find('[data-field=freightId]');
+  select.value='3';select.dispatchEvent(new w.Event('change',{bubbles:true}));
+  await until(()=>w.mockUI.calls.some(([method,data])=>method==='shopSettings'&&data.shopId==='1002'&&data.freightId==='3'));
+  assert.ok(!w.mockUI.calls.some(([method])=>method==='storeStart'));
+});
+
+test('刷新失败保留原选项，重试删除模板时即使存在新默认模板也不擅自替换',async t=>{
+  let times=0;
+  const w=fixture(t,api=>{
+    const first=api.freight;
+    api.freight=async input=>++times===1?first(input):times===2?{ok:false,error:'网络异常'}:
+      {ok:true,data:{defaultId:'4',items:[{id:'4',name:'新默认模板'}]}};
+  });
+  const doc=w.document,select=()=>doc.querySelector('[data-shop="1002"] [data-field=freightId]');
+  await until(()=>select()?.value==='2002');
+  const button=doc.querySelector('[data-shop="1002"] [data-action=refresh-freight]');
+  button.click();
+  await until(()=>doc.getElementById('toast-container').textContent.includes('网络异常'));
+  assert.equal(select().value,'2002');assert.equal(button.disabled,false);
+  assert.ok(!w.mockUI.calls.some(([name])=>name==='shopSettings'));
+  button.click();
+  await until(()=>select().value===''&&!button.disabled);
+  assert.match(select().textContent,/新默认模板/);
+  assert.ok(w.mockUI.calls.some(([name,p])=>name==='shopSettings'&&p.shopId==='1002'&&p.freightId===''&&p.groupId==='g2'&&p.count==='300'));
+  assert.match(doc.getElementById('toast-container').textContent,/重新选择/);
+  assert.equal(times,3);
+});
+
+test('刷新的双击合并，同店启动等最新响应，不影响其他店，空列表不使用旧模板',async t=>{
+  let finish,count=0;
+  const w=fixture(t,api=>{
+    const first=api.freight;
+    api.freight=input=>input.shopId==='1002'&&++count>1?
+      new Promise(resolve=>{finish=()=>resolve({ok:true,data:{items:[],defaultId:''}});}):first(input);
+  });
+  const cell=(id,sel)=>w.document.querySelector('[data-shop="'+id+'"] '+sel);
+  await until(()=>cell('1002','[data-field=freightId]')?.value==='2002');
+  const refresh=cell('1002','[data-action=refresh-freight]');
+  refresh.click();refresh.click();assert.equal(refresh.getAttribute('aria-busy'),'true');
+  cell('1002','[data-action=start]').click();
+  cell('1003','[data-action=refresh-freight]').click();
+  await until(()=>cell('1003','[data-field=freightId]').value==='2003');
+  assert.equal(count,2);
+  assert.ok(!w.mockUI.calls.some(([name])=>name==='storeStart'));
+  await w.mockRefreshShops();
+  finish();
+  await until(()=>cell('1002','[data-field=freightId]').value===''&&!cell('1002','[data-action=refresh-freight]').disabled);
+  await delay();
+  assert.equal(cell('1002','[data-field=freightId]').options.length,1);
+  assert.ok(!w.mockUI.calls.some(([name])=>name==='storeStart'));
+});
+
+test('切换账号后旧店运费刷新迟到，不能覆盖同店号的新账号模板',async t=>{
+  let finish,n=0;
+  const {w,select,connect}=switchingTab(t,api=>{
+    const orig=api.freight;
+    api.freight=input=>{
+      if(input.shopId!=='1002'||++n===1)return orig(input);
+      if(n===2)return new Promise(resolve=>{finish=()=>resolve({ok:true,data:{defaultId:'8',items:[{id:'8',name:'旧账号模板'}]}});});
+      return Promise.resolve({ok:true,data:{defaultId:'9',items:[{id:'9',name:'新账号模板'}]}});
+    };
+  });
+  const template=()=>w.document.querySelector('[data-shop="1002"] [data-field=freightId]');
+  const refresh=()=>w.document.querySelector('[data-shop="1002"] [data-action=refresh-freight]').click();
+  await until(()=>template()?.value==='2002');
+  refresh();await until(()=>!!finish);
+  await select();await connect();refresh();await until(()=>template().value==='9');
+  finish();await delay();
+  assert.equal(template().value,'9');assert.doesNotMatch(template().textContent,/旧账号/);
+  assert.ok(!w.mockUI.calls.some(([name])=>['shopSettings','storeStart'].includes(name)));
+});
+
+test('Mac 首次读店遇到验证，同窗确认后自动补齐店铺、任务与已选模板，不能开任务',async t=>{
+  let reads=0,tasks=0,templates=0;
+  const w=fixture(t,api=>{
+    api.checkOnly=true;
+    const shops=api.shops,storeTasks=api.storeTasks,freight=api.freight;
+    api.shops=async input=>++reads===1?{ok:false,error:'登录验证未完成'}:shops(input);
+    api.storeTasks=async()=>{tasks++;return storeTasks();};
+    api.freight=async args=>{templates++;return freight(args);};
+  });
+  const emit=status=>w.mockUI.emit('onLoginState',{status});
+  await until(()=>w.document.querySelector('#toast-container').textContent.includes('验证未完成'));
+  emit('等待聚水潭登录验证');emit('登录已恢复，验证待确认');await delay();
+  assert.equal(reads,1);
+  emit('登录已恢复');emit('登录已恢复');
+  await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4&&tasks===1&&templates===1);
+  assert.equal(reads,2);
+  assert.equal(w.mockUI.calls.some(([name])=>['vendorConnect','autoLogin','storeStart','remoteEnable'].includes(name)),false);
+});
+
+test('Mac 登录恢复中迟到的首次店铺响应不覆盖新登录状态',async t=>{
+  let done;
+  const w=fixture(t,api=>{
+    api.checkOnly=true;
+    const shops=api.shops;api.shops=()=>new Promise(resolve=>{done=()=>resolve(shops());});
+  });
+  await until(()=>done);
+  w.mockUI.emit('onLoginState',{status:'等待聚水潭登录验证'});done();
+  await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  assert.equal(w.document.getElementById('auto-login-status').textContent,'等待聚水潭登录验证');
+});
+
+test('Mac 标签只在对应窗口显示验证，去掉提示不能触发登录或切换窗口',async t=>{
+  const w=fixture(t,api=>{api.checkOnly=true;});
+  await until(()=>w.document.querySelectorAll('tr[data-shop]').length===4);
+  const status=sessionStatus=>w.mockUI.emit('onTabs',{activeId:'a',tabs:[
+    {id:'a',title:'15 号'},{id:'b',title:'69 号',sessionStatus}]});
+  const tab=id=>w.document.querySelector('[data-tab="'+id+'"]');
+  status('needs_verification');
+  assert.match(tab('b').textContent,/待验证/);
+  assert.doesNotMatch(tab('a').textContent,/待验证/);
+  status('expired');assert.match(tab('b').textContent,/登录失效/);
+  for(const value of ['unknown','valid']){
+    status(value);assert.doesNotMatch(tab('b').textContent,/待验证|登录失效/);
+  }
+  assert.equal(w.mockUI.calls.some(([name])=>['vendorConnect','tabSwitch','autoLogin'].includes(name)),false);
+});
+
+test('Mac 验证期间空列表不误导重连，切换账号和旧请求返回不把原店铺写入新窗',async t=>{
+  let finish,reads=0;
+  const original='a'.repeat(32);
+  const w=fixture(t,api=>{
+    api.checkOnly=true;
+    const cfg=api.config,shops=api.shops;
+    api.shops=async input=>{
+      if(++reads===1)return {ok:false,error:'验证等待'};
+      return new Promise(resolve=>{finish=()=>resolve(shops(input));});
+    };
+    api.vendorConnect=async()=>({ok:true,data:{
+      config:{...(await cfg()).data,profileId:'b'.repeat(32),profileName:'新窗口',accountVersion:'new'},
+      shops:[{id:'999',name:'新店铺',enabled:true}]}
+    });
+  });
+  await until(()=>w.document.querySelector('#toast-container').textContent.includes('验证等待'));
+  const empty=w.document.getElementById('empty-state');
+  const set=(id,status)=>w.mockUI.emit('onTabs',{activeId:id,tabs:[
+    {id:original,title:'69 号',sessionStatus:status},{id:'other',title:'其他',sessionStatus:'valid'}]});
+  set(original,'needs_verification');
+  assert.match(empty.textContent,/完成平台验证/);
+  assert.ok(w.document.getElementById('btn-reset-filters').hidden);
+  set('other','valid');assert.doesNotMatch(empty.textContent,/完成平台验证/);
+  set(original,'expired');assert.match(empty.textContent,/登录已失效/);
+  set(original,'valid');w.mockUI.emit('onLoginState',{status:'登录已恢复'});
+  await until(()=>finish);
+  w.document.getElementById('btn-open-settings').click();
+  const select=w.document.getElementById('bit-profile');
+  await until(()=>select.querySelector('option[value="'+'b'.repeat(32)+'"]'));
+  select.value='b'.repeat(32);
+  w.document.getElementById('vendor-connect').click();
+  await until(()=>w.document.querySelector('tr[data-shop="999"]'));
+  finish();await delay();
+  assert.equal(w.document.querySelectorAll('tr[data-shop]').length,1);
+  assert.ok(w.document.querySelector('tr[data-shop="999"]'));
 });

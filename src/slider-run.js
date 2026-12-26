@@ -4,7 +4,14 @@ import {execFile,spawn} from 'node:child_process';
 
 // An older process may survive a parent crash. Since its target is supplied
 // over stdin, a later process cannot safely infer which profile it belongs to.
+export function sliderExecutableName(platform=process.platform){return platform==='win32'?'jst-slider.exe':'jst-slider'}
 export async function sliderWorkersIdle({platform=process.platform,run=execFile}={}) {
+  if(platform==='darwin'){
+    return new Promise(resolve=>{
+      run('pgrep',['-x','jst-slider'],{timeout:7000,encoding:'utf8'},
+        (error,stdout)=>resolve(Boolean(error&&error.code===1&&!String(stdout||'').trim())));
+    });
+  }
   if(platform!=='win32')return false;
   const command='$ErrorActionPreference="Stop"; [Console]::Out.Write(@(Get-CimInstance Win32_Process -Filter "Name=\'jst-slider.exe\'").Count)';
   return new Promise(resolve=>{

@@ -34,9 +34,25 @@ async function encodePhoto(base64,type,limit){
   }finally{bitmap.close();}
 }
 
+// Markers inside metadata or compressed pixels are not animation chunks.
+export function animatedImage(bytes,type){
+  if(type==='image/gif'||bytes.toString('ascii',4,12)==='ftypavis')return true;
+  const png=type==='image/png';
+  if(!png&&type!=='image/webp')return false;
+  for(let pos=png?8:12;pos<bytes.length;){
+    if(pos+8>bytes.length)throw new Error('图片数据不完整');
+    const length=png?bytes.readUInt32BE(pos):bytes.readUInt32LE(pos+4);
+    const name=bytes.toString('latin1',pos+(png?4:0),pos+(png?8:4));
+    pos+=length+(png?12:8+(length%2));
+    if(pos>bytes.length)throw new Error('图片数据不完整');
+    if(png?name==='acTL':name==='ANIM'||name==='ANMF')return true;
+    if(png&&name==='IEND')break;
+  }
+  return false;
+}
+
 export async function encodeListingImage(View,{bytes,type},signal){
-  if(type==='image/gif'||(type==='image/webp'&&bytes.includes('ANIM'))||
-     (type==='image/png'&&bytes.includes('acTL'))||bytes.toString('ascii',4,12)==='ftypavis')
+  if(animatedImage(bytes,type))
     throw new Error('超限动图无法保留全部帧');
   const view=new View({webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,
     partition:'listing-image-copy',backgroundThrottling:false}});

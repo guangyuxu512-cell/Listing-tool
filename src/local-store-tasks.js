@@ -12,8 +12,8 @@ const taskKey=()=>randomUUID().replaceAll('-','');
 // only owns local task identities and routes each store to that worker.
 export class LocalStoreTasks {
   constructor({store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend=()=>true,send,wait=delay,
-    onTask=()=>{},onProgress=()=>{},activity=null}){
-    Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait,onTask,onProgress,activity});
+    onTask=()=>{},onProgress=()=>{},activity=null,checkOnly=null}){
+    Object.assign(this,{store,identity,append,bootstrap,recover,stopTask,stopBootstrap,isBusy,canAppend,send,wait,onTask,onProgress,activity,checkOnly});
     this.controllers=new Map();this.executions=new Map();this.bootstrapTail=Promise.resolve();this.bootstrapId='';
     this.preparing=0;
   }
@@ -23,11 +23,11 @@ export class LocalStoreTasks {
   async list(){
     const [state,current]=await Promise.all([this.store.read(),this.identity()]);
     return Object.values(state.localStoreTasks||{}).filter(row=>row.profileId===current.profileId&&row.accountKey===current.accountKey)
-      .map(({id,shopId,shopName,status,message,counts,createdAt,finishedAt})=>
-        ({id,shopId,shopName,status,message,counts,createdAt,finishedAt}));
+      .map(({id,shopId,shopName,status,message,counts,createdAt,finishedAt,checkOnly})=>
+        ({id,shopId,shopName,status,message,counts,createdAt,finishedAt,...(checkOnly&&{checkOnly:true})}));
   }
 
-  async start({targets,saleType,allowRepeat=false,windowBinding},sender){
+  async start({targets,saleType,allowRepeat=false,windowBinding,publish=false},sender){
     // The marker must precede the durable queued tasks and any platform work.
     const finishPreparation=this.activity?.begin();
     this.preparing++;
@@ -45,6 +45,7 @@ export class LocalStoreTasks {
           rejected.push({shopId,error:'店铺已有进行中的任务'});continue;
         }
         const id=taskKey(),item={id,shopId,shopName:String(target.shopName||''),accountKey,profileId,
+          ...(this.checkOnly&&!publish&&{checkOnly:true}),
           target:{shopId,groupId:String(target.groupId),freightId:String(target.freightId),count:target.count??''},
           saleType:Number(target.saleType??saleType),allowRepeat:allowRepeat===true,status:'queued',
           createdAt:new Date().toISOString()};
@@ -52,7 +53,7 @@ export class LocalStoreTasks {
       }
     });
     for(const item of accepted)this.launch(item,sender,false);
-    return {tasks:accepted.map(({id,shopId,shopName,status,createdAt})=>({id,shopId,shopName,status,createdAt})),rejected};
+    return {tasks:accepted.map(({id,shopId,shopName,status,createdAt,checkOnly})=>({id,shopId,shopName,status,createdAt,...(checkOnly&&{checkOnly:true})})),rejected};
     } finally { this.preparing--;finishPreparation?.(); }
   }
 
@@ -63,9 +64,9 @@ export class LocalStoreTasks {
       Object.assign(row,patch);updated=structuredClone(row);
     });
     if(updated)this.send(sender,'publisher:store-task',{
-      id:updated.id,shopId:updated.shopId,shopName:updated.shopName,status:updated.status,
+      ...(updated.checkOnly&&{checkOnly:true}),id:updated.id,shopId:updated.shopId,shopName:updated.shopName,status:updated.status,
       message:updated.message||'',counts:updated.counts||null,createdAt:updated.createdAt,finishedAt:updated.finishedAt});
-    if(updated)try{Promise.resolve(this.onTask(updated)).catch(()=>{});}catch{}
+    if(updated&&!updated.checkOnly)try{Promise.resolve(this.onTask(updated)).catch(()=>{});}catch{}
     return updated;
   }
 
@@ -101,11 +102,21 @@ export class LocalStoreTasks {
     await Promise.all(ids.map(id=>this.stop(id,sender)));
   }
 
+  // Interrupted checks are local observations only. Do not replay a
+  // previous selection or allow it to become a publishing job on upgrade.
+  async finishInterrupted(sender){
+    const state=await this.store.read();
+    for(const item of Object.values(state.localStoreTasks||{})){
+      if(item.checkOnly&&active.has(item.status)&&!this.executions.has(item.id))
+        await this.update(item.id,{status:'stopped',message:'上次预检中断，未提交',finishedAt:new Date().toISOString()},sender);
+    }
+  }
+
   async resume(sender){
     const state=await this.store.read();
     let current;try{current=await this.identity();}catch{return;}
     for(const item of Object.values(state.localStoreTasks||{})){
-      if(item.accountKey!==current.accountKey||item.profileId!==current.profileId||!active.has(item.status))continue;
+      if(item.checkOnly||item.accountKey!==current.accountKey||item.profileId!==current.profileId||!active.has(item.status))continue;
       this.launch(item,sender,!['queued','starting'].includes(item.status),item.status==='stopping');
     }
   }
@@ -122,14 +133,18 @@ export class LocalStoreTasks {
       if(ended)return;
       if(channel==='publisher:finished'){ended=true;resolveInitial(value);return;}
       if(channel==='publisher:progress'){
-        try{Promise.resolve(this.onProgress(item.id,value,item)).catch(()=>{});}catch{}
+        if(!item.checkOnly)try{Promise.resolve(this.onProgress(item.id,value,item)).catch(()=>{});}catch{}
         this.send(sender,'publisher:store-progress',{...value,taskId:item.id});return;
       }
       this.send(sender,channel,value);
     }};
     let outcome;
     try{
-      if(recovering){
+      if(item.checkOnly){
+        if(!this.checkOnly)throw stopped();
+        await this.update(item.id,{status:'running',message:''},sender);
+        outcome=await this.checkOnly(item,proxy,signal);
+      }else if(recovering){
         if(!signal.aborted)await this.update(item.id,{status:'recovering',message:'正在恢复任务'},sender);
         outcome=await this.recover(item.id,proxy,signal);
         if(!outcome)throw Object.assign(new Error('任务记录无法确认，请核对结果'),{requiresReview:true});

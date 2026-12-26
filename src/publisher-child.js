@@ -3,7 +3,7 @@ import {CloudClient,withRequestSignal} from './cloud.js';
 import {VendorSession} from './vendor.js';
 import {VendorApi} from './vendor-api.js';
 import {PublisherRunner} from './publisher.js';
-import {runEngine} from './engine-run.js';
+import {runEngine,conversionEngine} from './engine-run.js';
 import {runSliderWorker} from './slider-run.js';
 import {applySaleType} from './sale-mode.js';
 import {createVendorPacer,retryableRead} from './vendor-pacer.js';
@@ -104,10 +104,10 @@ async function start(input){
     };
     scopedFetcher.deferNetworkTimeout=fetcher.deferNetworkTimeout===true;
     const engine=value=>conversionQueue.run(async()=>
-      applySaleType(await runEngine(path.join(engineDirectory,'publisher-engine.exe'),value),value.saleType),
+      applySaleType(await runEngine(conversionEngine(engineDirectory),value),value.saleType),
       storeRunner.stopSignal.signal);
     const checkImages=input.checkImages?(request,signal)=>parentRequest('check-images',{...request,jobKey},signal):undefined;
-    storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher,checkImages),auth,template,engine,directory:options.directory,
+    storeRunner=new PublisherRunner({cloud,api:new VendorApi(auth,scopedFetcher,checkImages,{readOnly:false}),auth,template,engine,directory:options.directory,
       fetcher:scopedFetcher,acquireCarrier,tryAcquireCarrier,onProgress:options.onProgress,onCheck:options.onCheck,
       onRecover:options.onRecover,onJournal:options.onJournal,onAccountFatal:error=>{
         if(isSharedAccountStop(error))manager.stopOthers(adapter,error);
