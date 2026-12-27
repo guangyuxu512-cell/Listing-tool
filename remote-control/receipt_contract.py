@@ -153,7 +153,7 @@ class ReceiptPolicy:
                     raise ValueError("上架溯源凭据配置无效")
                 self.credentials[entry["tokenSha256"]] = (role, frozenset(entry["workerIds"]))
         automatic = raw.get('automatic', {})
-        if not isinstance(automatic, dict) or set(automatic) - {'anchorWorkerIds', 'readerTokenSha256', 'binderTokenSha256'}:
+        if not isinstance(automatic, dict) or set(automatic) - {'anchorWorkerIds', 'readerTokenSha256', 'binderTokenSha256', 'catalogOnly'}:
             raise ValueError('自动回执授权配置无效')
         anchors, readers, binders = (automatic.get(key, []) for key in ('anchorWorkerIds', 'readerTokenSha256', 'binderTokenSha256'))
         if (not all(isinstance(value, list) for value in (anchors, readers, binders)) or
@@ -161,6 +161,9 @@ class ReceiptPolicy:
             any(not matches(HASH, item) or item not in self.credentials or self.credentials[item][0] != 'read' for item in readers) or
             any(not matches(HASH, item) or item not in self.credentials or self.credentials[item][0] != 'bind' for item in binders)):
             raise ValueError('自动回执授权配置无效')
+        self.catalog_only = automatic.get('catalogOnly', False)
+        if type(self.catalog_only) is not bool or (self.catalog_only and not anchors):
+            raise ValueError('实时店铺授权需要明确的设备')
         self.auto_anchors = frozenset(anchors)
         self.auto_readers, self.auto_binders = frozenset(readers), frozenset(binders)
         if any(not (self.credentials[item][1] & self.auto_anchors) for item in self.auto_readers | self.auto_binders):
@@ -177,13 +180,20 @@ class ReceiptPolicy:
             self.auto = AutoReceiptScopes(store, self)
 
     def allows(self, worker, base, shop):
-        return shop in self.workers.get(worker, {}).get(base, ()) or bool(self.auto and self.auto.allows(worker, base, shop, active=False))
+        return self._allows(worker, base, shop, active=False)
 
     def allows_new(self, worker, base, shop):
-        return shop in self.workers.get(worker, {}).get(base, ()) or bool(self.auto and self.auto.allows(worker, base, shop, active=True))
+        return self._allows(worker, base, shop, active=True)
+
+    def _allows(self, worker, base, shop, *, active):
+        # In catalog mode fixed grants are history filters, never live write permissions.
+        if not self.catalog_only and shop in self.workers.get(worker, {}).get(base, ()):
+            return True
+        return bool(self.auto and self.auto.allows(worker, base, shop, active=active))
 
     def scopes(self, worker, *, active=False, include_automatic=True):
-        result = {base: set(shops) for base, shops in self.workers.get(worker, {}).items()}
+        fixed = {} if self.catalog_only and active else self.workers.get(worker, {})
+        result = {base: set(shops) for base, shops in fixed.items()}
         if self.auto and include_automatic:
             for base, shops in self.auto.scopes(worker, active=active).items():
                 result.setdefault(base, set()).update(shops)
@@ -191,6 +201,8 @@ class ReceiptPolicy:
 
     def allows_principal(self, workers, worker, base, shop):
         if worker not in workers:
+            return False
+        if self.catalog_only and not self.allows(worker, base, shop):
             return False
         if shop in self.workers.get(worker, {}).get(base, ()):
             return True

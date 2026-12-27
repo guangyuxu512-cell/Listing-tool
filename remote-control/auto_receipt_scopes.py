@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 from cryptography.fernet import InvalidToken
 from relay_contract import digest
 from receipt_contract import SHOP_ID, matches
@@ -16,6 +17,12 @@ class AutoReceiptScopes:
                 library_base TEXT NOT NULL, shop_id TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY(worker_id, library_base, shop_id)
             )''')
+            if policy.catalog_only:
+                # Rehydrate on a policy switch, in the same transaction as the old scope retirement.
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('UPDATE listing_automatic_receipt_scopes SET active=0 WHERE active=1')
+                for row in db.execute('SELECT id,catalog FROM workers WHERE enabled=1'):
+                    self.sync(db, row['id'], json.loads(row['catalog']))
 
     def _matches_cipher(self, cipher, hashed):
         if not cipher or not hashed:
@@ -64,27 +71,35 @@ class AutoReceiptScopes:
             db.execute('''INSERT INTO listing_automatic_receipt_scopes
                        (worker_id,installation_id,anchor_worker_id,library_base,shop_id,active)
                        VALUES(?,?,?,?,?,1) ON CONFLICT(worker_id,library_base,shop_id)
-                       DO UPDATE SET active=1''',
+                       DO UPDATE SET active=1,installation_id=excluded.installation_id,
+                                     anchor_worker_id=excluded.anchor_worker_id''',
                        (worker_id, trusted['installation_id'], trusted['anchor_worker_id'], base, shop['id']))
 
     def allows(self, worker_id, base, shop, *, active):
         with self.store.connection() as db:
-            if not self._trusted(db, worker_id):
+            trusted = self._trusted(db, worker_id)
+            if not trusted or base not in self.policy.workers[trusted['anchor_worker_id']]:
                 return False
             row = db.execute('''SELECT active FROM listing_automatic_receipt_scopes
-                                WHERE worker_id=? AND library_base=? AND shop_id=?''',
-                             (worker_id, base, shop)).fetchone()
+                                WHERE worker_id=? AND library_base=? AND shop_id=?
+                                  AND installation_id=? AND anchor_worker_id=?''',
+                             (worker_id, base, shop, trusted['installation_id'], trusted['anchor_worker_id'])).fetchone()
             return bool(row and (not active or row['active']))
 
     def scopes(self, worker_id, *, active=False):
         with self.store.connection() as db:
-            if active and not self._trusted(db, worker_id):
+            trusted = self._trusted(db, worker_id) if active else None
+            if active and not trusted:
                 return {}
-            rows = db.execute('''SELECT anchor_worker_id,library_base,shop_id FROM listing_automatic_receipt_scopes
+            rows = db.execute('''SELECT installation_id,anchor_worker_id,library_base,shop_id FROM listing_automatic_receipt_scopes
                                  WHERE worker_id=? AND (?=0 OR active=1)''', (worker_id, int(active))).fetchall()
         scopes = {}
         for row in rows:
             if row['anchor_worker_id'] not in self.policy.auto_anchors:
+                continue
+            if active and (row['installation_id'] != trusted['installation_id'] or
+                           row['anchor_worker_id'] != trusted['anchor_worker_id'] or
+                           row['library_base'] not in self.policy.workers[trusted['anchor_worker_id']]):
                 continue
             scopes.setdefault(row['library_base'], set()).add(row['shop_id'])
         return scopes
