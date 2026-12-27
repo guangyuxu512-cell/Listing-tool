@@ -59,7 +59,9 @@ startDesktop({
         el('btn-cancel-add-account').click();
         el('btn-open-settings').click();
         el('auto-login-user').closest('details').open=true;
-        const fields=['auto-login-user','auto-login-password','cloud-token','cloud-base','bit-port'];
+        const fields=['auto-login-user','auto-login-password','cloud-token','cloud-base','bit-port','open-bit','vendor-connect'];
+        if(typeof api.openBit!=='function'||el('open-bit').parentElement.scrollWidth>el('open-bit').parentElement.clientWidth+1)
+          throw Error('Bit action unavailable');
         if(!fields.every(key=>el(key).offsetWidth>0)||!document.querySelector('header img').naturalWidth||
           typeof window.bindPublishing!=='function'||!api.checkOnly||!document.querySelector('th:nth-child(2)').textContent.includes('商品库分组'))
           throw Error('desktop settings');

@@ -18,6 +18,28 @@ function fixture(t,setup){
   return window;
 }
 
+test('Mac 连接设置可以单独打开已选比特，不串窗、不发起读取登录',async t=>{
+  const id='a'.repeat(32),other='b'.repeat(32),seen=[];
+  let done;
+  const w=fixture(t,api=>{
+    api.mac=true;
+    api.windows=async()=>({ok:true,data:[{id,seq:15},{id:other,seq:41}]});
+    api.openBit=async value=>{seen.push(value.profileId);return new Promise(resolve=>{done=resolve;});};
+    api.vendorConnect=async()=>{seen.push('read');return {ok:false};};
+  });
+  const el=id=>w.document.getElementById(id);
+  await until(()=>w.document.querySelector('[data-action=add-tab]'));
+  el('btn-open-settings').click();
+  await until(()=>[...el('bit-profile').options].some(o=>o.value===other));
+  el('bit-profile').value=other;
+  const button=el('open-bit');assert.equal(button.hidden,false);
+  button.click();button.click();assert.deepEqual(seen,[other]);
+  el('bit-profile').value=id;
+  done({ok:true,data:{alreadyOpen:false}});
+  await until(()=>!button.disabled);
+  assert.doesNotMatch(w.document.body.textContent,/比特窗口已打开，登录后/);
+});
+
 test('两个比特分组选择器独立，重名、无组、切换与窗口移组不误选，不触发登录',async t=>{
   const a='a'.repeat(32),b='b'.repeat(32);
   let list=[{id:a,groupId:'g1',groupName:'运营',seq:15},{id:b,groupId:'g2',groupName:'运营',seq:41},

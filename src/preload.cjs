@@ -4,7 +4,7 @@ contextBridge.exposeInMainWorld('publisher',Object.freeze({
   mac:process.platform==='darwin',
   checkOnly:process.platform==='darwin'&&!process.argv.includes('--siyu-publisher-ready'),
   config:()=>call('config'),windows:()=>call('windows'),bit:input=>call('bit',input),vendorConcurrency:input=>call('vendor-concurrency',input),
-  openProfile:input=>call('open-profile',input),feishu:input=>call('feishu',input),
+  openProfile:input=>call('open-profile',input),openBit:input=>call('open-bit',input),feishu:input=>call('feishu',input),
   vendorConnect:input=>call('vendor-connect',input),shops:input=>call('shops',input),previous:()=>call('previous'),freight:input=>call('freight',input),
   autoLogin:input=>call('auto-login',input),
   enableNew:input=>call('enable-new',input),

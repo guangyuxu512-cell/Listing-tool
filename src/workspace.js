@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {BitBrowserService,profileOption} from './bitbrowser-service.ts';
-import {uniquePort} from './login-window.js';
+import {CHANNEL_URL,uniquePort} from './login-window.js';
 import {VendorSession} from './vendor.js';
 import {LoginRecovery,hasPendingLoginVerification,isInMemoryLoginPending,loginObservationEpoch,clearExpiredLogin,
   reserveLoginObservation,markExpiredLogin,markLoginObservationUnknown} from './login-recovery.js';
@@ -101,7 +101,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
   const shopDirectory=new ShopDirectory();
   const handlers = new Map();
-  const guardedHandlers=new Set(['vendor-connect','auto-login','previous','check-group','preflight','start','store-start','enable-new']);
+  const guardedHandlers=new Set(['vendor-connect','open-bit','auto-login','previous','check-group','preflight','start','store-start','enable-new']);
   const register = (name, fn) => {
     // The test host never delegates to a publisher, even if an old or
     // modified renderer invokes a lower-level IPC handler directly.
@@ -111,7 +111,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     }
     if(!guardedHandlers.has(name)){handlers.set(name,fn);return;}
     handlers.set(name,async (...args)=>{
-      if((name==='vendor-connect'||name==='auto-login')&&loginRecovery.windowRelease.closing)
+      if(['vendor-connect','open-bit','auto-login'].includes(name)&&loginRecovery.windowRelease.closing)
         await loginRecovery.windowRelease.closing.catch(()=>{});
       if(loginRecovery.switchingWindow)throw new Error('当前比特窗口正在重开，请稍后');
       const finishActivity=watchdogActivity?.begin();let uncertain=false;
@@ -674,11 +674,35 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     await store.update(state => {state.bit.port=port;if(encrypted)state.bit.key=encrypted;});
     return config();
   });
-  register('vendor-connect', async input => {
-    requireConnectionIdle();
+  function selectedProfile(input){
     const id = String(input.profileId || boundProfile?.id || '');
     if (!/^[a-f0-9]{32}$/i.test(id)) throw new Error('请选择比特窗口');
     if (boundProfile && id !== boundProfile.id) throw new Error('请为其他比特配置另开上架窗口');
+    return id;
+  }
+  register('open-bit',async input=>{
+    const id=selectedProfile(input);
+    if(connecting)throw new Error('当前窗口正在连接');
+    connecting=true;
+    let release;
+    try{
+      release=await claimProfile(id);
+      const bit=await bitService();
+      const windows=await bit.listWindows();
+      if(!windows.some(w=>w.id===id))throw new Error('找不到这个比特窗口');
+      const ports=await bit.ports();
+      const saved=(await store.read()).vendor.profileId;
+      if(boundProfile&&saved&&saved!==id)throw new Error('当前工作区的比特窗口已变化');
+      // An explicit open never starts login recovery or takes ownership of a user's browser.
+      const existing=ports[id];
+      const port=existing||await bit.open(id,CHANNEL_URL);
+      if(!uniquePort(existing?ports:await bit.ports(),id,port))throw new Error('无法确认对应比特窗口，请刷新后核对');
+      return {alreadyOpen:!!existing};
+    }finally{release?.();connecting=false;}
+  });
+  register('vendor-connect', async input => {
+    requireConnectionIdle();
+    const id=selectedProfile(input);
     connecting=true;
     let session,unclaim,connected=false;
     try {

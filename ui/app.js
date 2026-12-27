@@ -305,7 +305,22 @@ $('btn-open-settings').onclick=()=>{
 };
 $('btn-close-settings').onclick=$('btn-save-settings').onclick=()=>modal('settings-modal',false);
 $('refresh-profiles').onclick=()=>void profiles($('bit-profile')).catch(handleError);
-$('vendor-connect').onclick=()=>void connectVendor(state.config.boundProfileId||$('bit-profile').value).then(()=>{toast('上架平台已连接');}).catch(handleError);
+const selectedProfile=()=>state.config.boundProfileId||$('bit-profile').value;
+$('open-bit').hidden=!mac;
+$('open-bit').onclick=async function(){
+  const profileId=selectedProfile(),expected=generation;
+  if(!profileId)return toast('请选择比特窗口');
+  if(this.disabled||vendorRead)return;
+  this.disabled=true;
+  try{
+    const result=await call(publisher.openBit,{profileId});
+    if(expected===generation&&profileId===selectedProfile())
+      toast(result.alreadyOpen?'该比特窗口已打开':'比特窗口已打开，登录后点「读取登录」');
+  }catch(error){
+    if(expected===generation&&profileId===selectedProfile())handleError(error);
+  }finally{this.disabled=false;}
+};
+$('vendor-connect').onclick=()=>void connectVendor(selectedProfile()).then(()=>{toast('上架平台已连接');}).catch(handleError);
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
 $('btn-confirm-add-account').onclick=async function(){

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {createRequire,Module} from 'node:module';
 import {identity} from '../src/live-fetch.js';
+import {CHANNEL_URL} from '../src/login-window.js';
 import {AutoEnrollment} from '../src/auto-enrollment.js';
 
 // Exercise the real workspace wiring while capturing its real recovery service.
@@ -146,6 +147,33 @@ test('首次启用后仅同窗口自动接入产生的新编号沿用选择，�
     await ws.closeRemote();
     assert.equal(!!ws.confirmedBinding,!switchAccount);
   }
+});
+
+test('手动打开只使用当前比特窗口，重复点击或已开启时不重开，不读写登录',async t=>{
+  const store=memory({bit:{port:54345,key:''},vendor:{profileId:''},cloud:{},selected:{}});
+  const before=await store.read(),claims=[],opened=[];
+  const workspace=createWorkspace({store,notificationStore:store,boundProfile:{id:profile},
+    claimProfile:async id=>{claims.push(id);return ()=>claims.pop();},directoryFor:()=>''});
+  t.after(()=>workspace.closeRemote());
+  let ports={[other]:4444},members=[{id:profile},{id:other}];
+  t.mock.method(BitBrowserService.prototype,'listWindows',async()=>members);
+  t.mock.method(BitBrowserService.prototype,'ports',async()=>ports);
+  t.mock.method(BitBrowserService.prototype,'open',async(id,url)=>{
+    opened.push(id);assert.equal(url,CHANNEL_URL);
+    ports={...ports,[id]:5555};return 5555;
+  });
+  const open=workspace.handlers.get('open-bit');
+  await assert.rejects(open({profileId:other}),/其他比特/);
+  const job=open({profileId:profile});
+  await assert.rejects(open({profileId:profile}),/正在连接/);
+  assert.deepEqual(await job,{alreadyOpen:false});
+  assert.deepEqual(await open({}),{alreadyOpen:true});
+  ports[other]=5555;
+  await assert.rejects(open({}),/无法确认/);
+  members=[];
+  await assert.rejects(open({}),/找不到/);
+  assert.deepEqual(opened,[profile]);assert.deepEqual(claims,[]);
+  assert.deepEqual(await store.read(),before);
 });
 
 test('新标签缺少首次登录时不误报换窗，拒绝错窗和过期账号的保存',async t=>{
