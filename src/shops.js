@@ -56,6 +56,25 @@ async function readShopMetadata(fetcher,url,auth,fallback){
   }
 }
 
+// The platform message can contain private data. Keep only a known reason and numeric code.
+function freightError(result){
+  const text=[result?.msg,result?.message,result?.errorMsg,result?.data?.msg,result?.data?.message,
+    typeof result?.data==='string'?result.data:''].filter(x=>typeof x==='string').join(' ');
+  const code=String(result?.code??'');
+  const reason=[
+    [/授权.{0,8}(?:失效|过期|到期|已取消)|重新授权/,'店铺授权失效，请在聚水潭核对授权'],
+    [/(?:服务|订购|订阅|店铺|套餐).{0,6}(?:到期|过期)|续费/,'平台提示服务到期，请核对订购状态'],
+    [/未授权|没有授权|授权不足|无权限|权限不足|没有权限|未开通/,'平台提示缺少授权或权限'],
+    [/店铺.{0,6}(?:关闭|关店|停用|禁用)/,'平台提示店铺不可用'],
+    [/无运费模板|没有运费模板|模板不存在/,'平台未找到运费模板'],
+    [/网络异常|系统异常|服务异常|系统繁忙|稍后再试/,'平台暂时未能返回运费模板'],
+  ].find(([pattern])=>pattern.test(text))?.[1]||'获取运费模板失败';
+  const platformCode=/^-?\d{1,10}$/.test(code)?code:'';
+  const error=new Error(reason+(platformCode?'（平台码 '+platformCode+'）':''));
+  error.freightIssue={reason,platformCode};
+  return error;
+}
+
 export async function listFreight(auth,shopId,fetcher = fetch) {
   if (!/^\d+$/.test(String(shopId || ''))) throw new Error('请选择抖音店铺');
   const url=origin+queryPaths.freight+'?'+
@@ -66,7 +85,7 @@ export async function listFreight(auth,shopId,fetcher = fetch) {
   checkVendorResult(result);
   const data=result?.data;
   if(result?.success!==true || !Array.isArray(data?.expressTemplateDetailVOS)){
-    const error=new Error('获取运费模板失败');
+    const error=freightError(result);
     if(!result?.code||String(result.code)==='5000'||result.success===true)
       Object.assign(error,{code:'VENDOR_NETWORK',requestSummary:{operation:'queryFreightTemplateList'}});
     throw error;

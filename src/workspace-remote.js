@@ -10,11 +10,12 @@ import {assertExpectedLibrary} from './listing-selection.js';
 
 // Remote tasks enter through the same preflight/start handlers as the UI.
 // This module translates remote messages and recovery records only.
-export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,requireLibrary=false,listAvailableShops=listShops,
+export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,requireLibrary=false,listAvailableShops=listShops,onFreightIssue,
   directoryFor,handlers,getPrepared,getSender,isBusy,isConnecting=()=>false,appendRemote,recoverRemote,stopTask,canClaim,busyShops,
   onLocalTask,onLocalProgress,options={}}) {
   let executing=0;
   const freightCache=new BatchCache({ttl:600000});
+  const freightIssues=new Map();
   async function catalog(){
     const state=await store.read(),auth=await vendorAuth({requireUsable:true});
     if(!state.remote?.accountKey||auth.accountKey!==state.remote.accountKey)throw new Error('浏览器账号已变化');
@@ -24,7 +25,15 @@ export function createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVen
       for(const shop of shops.filter(item=>item.enabled)){
         try{const value=await freightCache.get([auth.accountKey,shop.id],()=>listFreight(auth,shop.id,fetcher));
           freights[shop.id]=value.items.map(({id,name})=>({id,name}));}
-        catch(error){if(isVendorFatal(error))throw error;}
+        catch(error){
+          const issue=error.freightIssue;
+          if(issue&&freightIssues.get(shop.id)!==JSON.stringify(issue)){
+            freightIssues.set(shop.id,JSON.stringify(issue));
+            onFreightIssue?.({profileId:state.vendor.profileId,shopId:shop.id,...issue});
+          }
+          if(isVendorFatal(error))throw error;
+        }
+        if(freights[shop.id])freightIssues.delete(shop.id);
       }
       return {shops,freights};
     })]);

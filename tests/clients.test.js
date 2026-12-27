@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import {CloudClient} from '../src/cloud.js';
 import {listShops,listFreight} from '../src/shops.js';
 
+test('运费错误只提示平台明确的原因，不回显原文或把无权限当成过期',async()=>{
+  const auth={token:'fixture',gwfp:'test'};
+  for(const [message,expected] of [['店铺授权已过期',/店铺授权失效/],['缺少权限，无权限访问',/缺少授权或权限/],
+    ['服务已到期',/服务到期/],['请求被拒绝',/获取运费模板失败/]]){
+    await assert.rejects(listFreight(auth,'123',async()=>Response.json({success:false,code:9088,
+      message:message+' private-payload'})),error=>{
+      assert.match(error.message,expected);assert.match(error.message,/9088/);
+      assert.doesNotMatch(error.message+JSON.stringify(error),/private-payload/);return true;
+    });
+  }
+});
+
 const response = (value,status=200) => ({ok:status>=200&&status<300,status,json:async()=>value});
 
 test('只显示已授权的抖音店铺并去重',async()=>{

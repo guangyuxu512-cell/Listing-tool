@@ -2,6 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createWorkspaceRemoteAgent} from '../src/workspace-remote.js';
 
+test('单店运费授权过期不影响同窗其他店，相同原因不刷屏，授权恢复后能重新读取',async()=>{
+  const accountKey='a'.repeat(64),profileId='b'.repeat(32),base='https://library.example',errors=[];
+  const state={remote:{accountKey,profileId},vendor:{profileId},cloud:{base},selected:{shopIds:[]}};
+  let renewed=false;
+  const agent=createWorkspaceRemoteAgent({
+    store:{async read(){return state;}},vendorAuth:async()=>({accountKey,token:'test',gwfp:'test'}),
+    cloudClient:async()=>({base,groups:async()=>[]}),listAvailableShops:async()=>['11','22'].map(id=>({id,enabled:true})),
+    onFreightIssue:issue=>errors.push(issue),withVendorFetcher:async(_auth,callback)=>callback(async url=>
+      Response.json(!renewed&&new URL(url).searchParams.get('shopId')==='11'
+        ?{success:false,code:9088,msg:'店铺授权已过期 secret-text'}
+        :{success:true,data:{expressTemplateDetailVOS:[{id:'100',templateName:'普通'}]}}))});
+  for(let i=0;i<2;i++)assert.deepEqual(Object.keys((await agent.catalog()).freights),['22']);
+  assert.equal(errors.length,1);assert.equal(errors[0].shopId,'11');
+  assert.doesNotMatch(JSON.stringify(errors),/secret-text/);
+  renewed=true;
+  assert.deepEqual(Object.keys((await agent.catalog()).freights),['11','22']);
+});
+
 test('追加任务仍在运行时，结束的首店不会因迟到的验证消息重报等待',async()=>{
   const accountKey='a'.repeat(64),events=[],progress=[];
   const ui={isDestroyed:()=>false,send:name=>events.push(name)};

@@ -1076,6 +1076,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
   });
 
   remoteAgent=createWorkspaceRemoteAgent({store,vendorAuth,cloudClient,withVendorFetcher,requireLibrary:!!storeChecks,
+    onFreightIssue:issue=>loginEvents.append({event:'freight_query_failed',...issue}),
     listAvailableShops:(auth,fetcher)=>shopDirectory.get(auth,fetcher),
     directoryFor,handlers,getPrepared:()=>prepared,getSender:()=>remoteSender,appendRemote,recoverRemote,stopTask:stopRemoteTask,
     canClaim:()=>!checks&&!pairing&&!awaitingRemote()&&!loginRecovery.switchingWindow&&!connecting&&!preflightRunning&&!starting&&!autoResumePending&&!feedbackDelivery.unstaged.size&&(!runner||typeof runner.add==='function'),
