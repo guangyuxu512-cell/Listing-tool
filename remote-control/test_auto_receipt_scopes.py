@@ -190,3 +190,73 @@ class AutomaticReceiptScopesTests(unittest.TestCase):
     def test_invalid_automatic_configuration_is_rejected(self):
         for config in ({'anchorWorkerIds': ['a' * 32]}, {'readerTokenSha256': ['f' * 64]}, {'unknown': []}):
             with self.assertRaises(ValueError): ReceiptPolicy({**self.raw, 'automatic': config})
+
+    def test_catalog_cutover_retains_historical_reads_and_rejects_previous_device(self):
+        # Preserve the exact read permissions even when the old installation still sends a heartbeat.
+        old = self.store.create_worker({'name': 'Windows'})
+        paired = self.store.pair({'pairCode': old['pairCode'], 'profileId': 'e' * 32})
+        previous = self.store.authenticate(paired['workerToken'], 'worker')
+        InstallationAccess(self.store).bootstrap(previous, paired['workerToken'],
+            {'installationId': 'f' * 32, 'profileId': 'e' * 32, 'accountKey': '9' * 64})
+        self.raw['workers'][old['workerId']] = {LIBRARY: ['10']}
+        self.raw['readers'][0]['workerIds'].append(old['workerId'])
+        self.raw['automatic']['anchorWorkerIds'].append(old['workerId'])
+        before = ReceiptStore(self.store, ReceiptPolicy(self.raw))
+        catalog = {'profileId': 'e' * 32, 'catalog': {'libraryBase': LIBRARY,
+            'shops': [{'id': '10', 'name': '原店'}]}}
+        self.store.heartbeat(previous, catalog)
+        row = entry(shop='10')
+        before.ingest(previous, {'profileId': 'e' * 32, 'receipts': [row]})
+        self.sync(['12', '13'])
+        self.raw['automatic']['anchorWorkerIds'].remove(old['workerId'])
+        self.raw['automatic']['catalogOnly'] = True
+        policy = ReceiptPolicy(self.raw)
+        receipts = ReceiptStore(self.store, policy)
+        self.store.heartbeat(previous, catalog)
+        self.assertFalse(policy.allows_new(old['workerId'], LIBRARY, '10'))
+        self.assertFalse(policy.allows(old['workerId'], LIBRARY, '10'))
+        self.assertEqual(policy.scopes(old['workerId'], active=True), {})
+        full = policy.authenticate('Bearer ' + self.reader, 'read')
+        self.assertEqual(len(receipts.query(full, {'receiptId': [row['receiptId']]})['items']), 1)
+        self.assertEqual(policy.scopes(self.child['workerId'], active=True), {LIBRARY: {'12','13'}})
+
+    def test_catalog_add_disable_revoke_retry_restart_preserve_identity(self):
+        self.raw['automatic']['catalogOnly'] = True
+        policy = ReceiptPolicy(self.raw)
+        receipts = ReceiptStore(self.store, policy)
+        wid = self.anchor['workerId']
+        anchor = self.store.authenticate(self.anchor_paired['workerToken'], 'worker')
+
+        def beat(shops):
+            self.store.heartbeat(anchor, {'profileId': 'a' * 32, 'catalog': {'libraryBase': LIBRARY,
+                'shops': [{'id': key, 'name': '同名', 'enabled': enabled} for key, enabled in shops]}})
+
+        self.assertFalse(policy.allows_new(wid, LIBRARY, '11'))
+        beat([('11', True), ('12', True)])
+        self.assertTrue(policy.allows_new(wid, LIBRARY, '11'))
+        beat([('11', False), ('12', True), ('13', True)])
+        self.assertFalse(policy.allows_new(wid, LIBRARY, '11'))
+        self.assertTrue(policy.allows_new(wid, LIBRARY, '13'))
+        self.assertEqual(policy.scopes(wid, active=True), {LIBRARY: {'12','13'}})
+        body = {'profileId': 'a' * 32, 'receipts': [entry(shop='13')]}
+        self.assertEqual(receipts.ingest(anchor, body)['items'][0]['status'], 'saved')
+        beat([('12', True)])
+        reopened = Store(self.path, token_key=self.key)
+        after = ReceiptPolicy(self.raw)
+        restarted = ReceiptStore(reopened, after)
+        self.assertFalse(after.allows_new(wid, LIBRARY, '13'))
+        self.assertFalse(after.allows_new(wid, LIBRARY, '11'))
+        self.assertEqual(restarted.ingest(anchor, body)['items'][0]['status'], 'duplicate')
+        full = after.authenticate('Bearer ' + self.reader, 'read')
+        small = after.authenticate('Bearer ' + self.narrow, 'read')
+        query = {'receiptId': [body['receipts'][0]['receiptId']]}
+        self.assertEqual(len(restarted.query(full, query)['items']), 1)
+        self.assertFalse(restarted.query(small, query)['items'])
+        reopened.rotate(wid, 'pair')
+        self.assertFalse(after.allows_new(wid, LIBRARY, '12'))
+        self.assertEqual(after.scopes(wid, active=True), {})
+
+    def test_catalog_mode_rejects_ambiguous_flag_and_missing_anchor(self):
+        for value in (True, 1, 'True'):
+            with self.assertRaises(ValueError):
+                ReceiptPolicy({**self.raw, 'automatic': {'catalogOnly':value}})
