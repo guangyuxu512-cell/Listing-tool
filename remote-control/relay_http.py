@@ -94,6 +94,8 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     return 200,{'items':[{'id':key,'description':value} for key,value in PERMISSIONS.items()]},None
                 if self.command=='GET' and path==ADMIN+'/ai-tokens':return 200,{'items':scoped.list()},None
                 if self.command=='POST' and path==ADMIN+'/ai-tokens':return 201,scoped.create(self.body()),None
+                if self.command=='POST' and path==ADMIN+'/ai-tokens/delete-grants':
+                    return 200,scoped.delete_grants(self.body()),None
                 if self.command=='GET' and path==ADMIN+'/legacy-ai-tokens':return 200,{'items':scoped.legacy_list()},None
                 legacy=re.fullmatch(re.escape(ADMIN)+r'/legacy-ai-tokens/([a-f0-9]{32})/reveal',path)
                 if self.command=='POST' and legacy:
