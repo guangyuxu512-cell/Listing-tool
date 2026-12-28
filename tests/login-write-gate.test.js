@@ -34,6 +34,15 @@ function setup(id=profile,uid='user',pending=true){
   return {id,old,next,accountKey,store,credentials,gate,probes:()=>probes};
 }
 
+test('一个窗口换号后只看当前账号的登录结果，切回未决账号时仍能拦住重复提交',async()=>{
+  const f=setup(),input={profileId:profile,accountKey:f.accountKey};
+  await f.credentials.update(s=>{s.autoLogin[profile].accountKey='other';});
+  assert.equal(f.gate.checkNow(input),true);
+  await f.credentials.update(s=>{s.loginChecksV1={[profile+'/'+f.accountKey]:{
+    accountKey:f.accountKey,unconfirmedRetryUsed:true,unconfirmedChallengeCleared:false}};});
+  assert.equal(f.gate.checkNow(input),false);
+});
+
 test('写入前状态读取失败立即报错，不无限等待也不发送',async()=>{
   for(const variant of ['missing','throws','invalid']){
     const f=setup(profile,'state-error-'+variant,false);let writes=0,sleeps=0;

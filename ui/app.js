@@ -42,6 +42,17 @@ const actions=window.bindPublishing({$,C,state,macPublish,applyTask,revision,che
 
 function showLogin(status){
   const config=state.config;
+  const issue=/密码错误|账号不存在|账号已锁定|登录失败|等待聚水潭登录验证|验证未完成|需要处理/.test(status||'')?status:'';
+  const warning=[config.accountWarning,issue].filter(Boolean).join(' ');
+  $('login-warning').hidden=!warning;
+  $('login-warning').textContent=warning;
+  const buttonLabel=$('connection-label');
+  buttonLabel.textContent=warning?'连接设置 · '+(/重复登录/.test(warning)?'账号重复':/密码错误/.test(warning)?'账号或密码错误':'需核对'):'连接设置';
+  buttonLabel.classList.toggle('text-red-600',!!warning);
+  $('settings-ping').classList.toggle('hidden',!!warning||!config.hasVendor||!config.hasCloudToken);
+  $('settings-dot').classList.toggle('bg-red-500',!!warning);
+  $('settings-dot').classList.toggle('bg-emerald-500',!warning&&!!config.hasVendor&&!!config.hasCloudToken);
+  $('settings-dot').classList.toggle('bg-slate-400',!warning&&!(config.hasVendor&&config.hasCloudToken));
   const pending=status&&!['已启用','已停用','登录已恢复'].includes(status);
   const label=config.hasVendor?(config.profileName||'已保存'):'未连接';
   $('vendor-status').textContent=pending?label+' · '+(status.includes('登录失败')?'登录失败':'登录待确认'):label;
@@ -53,9 +64,6 @@ function applyConfig(config,clearLogin=false){
     !state.config.hasVendor&&config.hasVendor&&config.profileId===config.boundProfileId;
   state.config=config;
   showLogin(config.autoLogin?.status);
-  const connected=!!(config.hasVendor&&config.hasCloudToken);
-  $('settings-ping').classList.toggle('hidden',!connected);
-  $('settings-dot').classList.toggle('bg-emerald-500',connected);$('settings-dot').classList.toggle('bg-slate-400',!connected);
   if(clearLogin||changed&&!firstRead){
     $('auto-login-user').value='';$('auto-login-password').value='';$('auto-login-agreed').checked=false;
   }
@@ -83,6 +91,7 @@ function showRemote(config,changed=false){
   $('remote-pair').disabled=!connected;
   if(!firstPair||changed)$('remote-code').value='';
   $('remote-status').textContent=preview?'仅本机预检，未加载上架组件':
+    config.remote?.mismatch?'账号不同，原接单权限保留，当前未上报':
     firstPair?!connected?'请先连接聚水潭和商品库':'等待配对或自动接入':
     config.awaitingRemote?'AI 接单未启用':config.remote?.status||'等待自动接入';
   $('remote-toggle').hidden=preview||(config.awaitingRemote?!config.hasVendor:!config.remote?.paired);
@@ -207,7 +216,7 @@ async function saveAutoLogin(disable=false){
     const config=await call(publisher.autoLogin,{...action,profileId,accountVersion:state.config.accountVersion});
     if(expected!==generation)return;
     applyConfig(config,true);
-    toast(disable?'自动登录已停用':'自动登录已启用');
+    toast(disable?'自动登录已停用':config.accountWarning||'自动登录已启用');
   }finally{$('save-auto-login').disabled=$('disable-auto-login').disabled=false;}
 }
 
@@ -298,7 +307,8 @@ $('btn-open-settings').onclick=()=>{
     const expected=generation;
     void call(publisher.remoteStatus).then(config=>{
       if(expected===generation&&config.profileId===state.config.profileId&&config.accountVersion===state.config.accountVersion){
-        state.config.remote=config.remote;showRemote(state.config);
+        state.config.remote=config.remote;state.config.accountWarning=config.accountWarning;
+        state.config.autoLogin=config.autoLogin;showRemote(state.config);showLogin(config.autoLogin?.status);
       }
     }).catch(handleError);
   }
@@ -320,7 +330,7 @@ $('open-bit').onclick=async function(){
     if(expected===generation&&profileId===selectedProfile())handleError(error);
   }finally{this.disabled=false;}
 };
-$('vendor-connect').onclick=()=>void connectVendor(selectedProfile()).then(()=>{toast('上架平台已连接');}).catch(handleError);
+$('vendor-connect').onclick=()=>void connectVendor(selectedProfile()).then(()=>{toast(state.config.accountWarning||'上架平台已连接');}).catch(handleError);
 $('btn-close-add-account').onclick=$('btn-cancel-add-account').onclick=()=>modal('add-account-modal',false);
 $('refresh-add-profiles').onclick=()=>void profiles($('new-account-profile')).catch(handleError);
 $('btn-confirm-add-account').onclick=async function(){

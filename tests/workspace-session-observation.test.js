@@ -230,6 +230,55 @@ test('新窗口首次未打开、端口重复和读取中变更不落绑定，�
   assert.equal(result[profile].accountKey,identity(fresh).key);assert.equal(result[other].secret,'keep');
 });
 
+test('15 号误读 41 号，先提示重复，撤回不改原设置，明确换号和切回均不转接单权限',async t=>{
+  const fresh=uid=>'x.'+Buffer.from(JSON.stringify({uid,coId:'100',exp:Math.floor(Date.now()/1000)+3600})).toString('base64url')+'.y';
+  const owner=fresh('22'),second=fresh('23'),encode=token=>Buffer.from(JSON.stringify({token,gwfp:'fixture'})).toString('base64');
+  const vendor=(profileId,profileName,token)=>({profileId,profileName,revision:'v1',secret:encode(token)});
+  const selection={shopIds:[],freightByShop:{},shopSettings:{'10':{count:100}}};
+  const remote={profileId:profile,accountKey,workerId:'w',workerToken:'test-only',enabled:true};
+  const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
+    vendor:vendor(profile,'15 号',owner),selected:selection,remote});
+  const peer=memory({vendor:vendor(other,'41 号',second)});
+  const credentials=memory({autoLogin:{[profile]:{enabled:true,accountKey,secret:'test',
+    pendingLoginVerification:true,pendingLoginVerificationAt:1,submitted:true}}});
+  let live=second,accept=false;
+  const dialogs=[],alerts=[];
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    assert.equal(new URL(url).host,'open.feishu.cn');alerts.push(JSON.parse(opts.body).content.text);
+    return Response.json({code:0});
+  });
+  const ws=createWorkspace({store,notificationStore:credentials,directoryFor:()=>'',boundProfile:{id:profile,name:'15 号'},
+    peerStores:()=>[store,peer],confirmAccountChange:async info=>{dialogs.push(info);return accept;},
+    claimProfile:async()=>()=>{},publishCoordinator:{},carrierPending:()=>false});
+  t.after(()=>ws.closeRemote());
+  await ws.handlers.get('feishu')({webhook:['https://open.feishu.cn/open-apis/bot/v2/hook','mock-only'].join('/')});
+  t.mock.method(BitBrowserService.prototype,'listWindows',async()=>[{id:profile,seq:15,name:'private'},{id:other,seq:41}]);
+  t.mock.method(BitBrowserService.prototype,'ports',async()=>({[profile]:5555,[other]:4444}));
+  t.mock.method(VendorSession,'open',async port=>{
+    assert.equal(port,5555);
+    return {token:live,account:identity(live),env:{gwfp:'fixture'},close(){},
+      fetch:async()=>Response.json({success:true,data:Array.from({length:live===owner?6:3},(_,i)=>({
+        shopType:'TouTiaoFXG',shopId:String(10+i),shopName:'店'+i}))})};
+  });
+  const connect=ws.handlers.get('vendor-connect'),before=await store.read();
+  await assert.rejects(connect({}),/已保留/);
+  assert.deepEqual(await store.read(),before);assert.equal(dialogs[0].duplicate,'41 号');
+  assert.equal(dialogs[0].shops.length,3);assert.equal(alerts.length,0);
+  accept=true;
+  const swapped=await connect({});
+  assert.match(swapped.config.accountWarning,/41 号.*重复/);assert.equal(swapped.config.remote.mismatch,true);
+  assert.equal(swapped.config.autoLogin.enabled,false);assert.deepEqual((await store.read()).remote,remote);
+  await connect({});
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.equal(alerts.length,1);assert.match(alerts[0],/15 号.*\n.*未用新账号上报/);
+  assert.doesNotMatch(alerts[0],/private|fixture|mock-only|test-only/);
+  live=owner;
+  const recovered=await connect({});
+  assert.equal(recovered.shops.length,6);assert.equal(recovered.config.accountWarning,'');
+  assert.deepEqual((await store.read()).selected,selection);assert.equal(recovered.config.remote.mismatch,false);
+  assert.deepEqual((await store.read()).remote,remote);assert.equal(dialogs.length,2);
+});
+
 test('真实工作区里验证页消失后，等待文案不会把窗口重新标记为待验证',async()=>{
   const store=memory({bit:{port:54345,key:''},cloud:{base:'https://example.test',secret:''},
     vendor:{profileId:profile,profileName:'41 号',secret},selected:{shopIds:[],shopSettings:{},freightByShop:{}}});

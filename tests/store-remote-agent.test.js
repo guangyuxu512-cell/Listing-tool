@@ -31,6 +31,26 @@ function fixture(){
   return {store,states,updates,releases,agent};
 }
 
+test('原账号恢复后重发心跳，不把旧授权用于新身份，网络抖动与明确拒绝分开报告',async()=>{
+  const {agent,store,states}=fixture(),issues=[];
+  agent.busy=()=>false;
+  await agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
+  agent.onReportingIssue=reason=>issues.push(reason);
+  const initial=store.data.vendor.secret,client=agent.clientFactory();
+  let calls=0,problem;
+  agent.canClaim=()=>false;
+  client.heartbeat=async()=>{calls++;if(problem)throw problem;return {ok:true};};
+  store.data.vendor.secret='invalid';await agent.tick();
+  assert.equal(calls,0);assert.deepEqual(issues,['mismatch']);
+  store.data.vendor.secret=initial;await agent.tick();
+  problem=new Error('offline');await agent.tick();await agent.tick();
+  problem={status:403};await agent.tick();
+  problem=null;await agent.tick();
+  assert.deepEqual(issues,['mismatch','','offline','unauthorized','']);
+  assert.equal(calls,5);assert.ok([...states.values()].every(row=>row.status==='queued'));
+  agent.close();
+});
+
 test('过期设置不能停用新的远程执行器，原开启状态保留',async()=>{
   const f=fixture();f.agent.busy=()=>false;
   await f.agent.pair('https://pdc.mysiyuai.top/listing-api/v1',pair);
