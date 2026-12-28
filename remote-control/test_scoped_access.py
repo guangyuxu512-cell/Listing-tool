@@ -113,6 +113,29 @@ class ScopedAccessTests(unittest.TestCase):
             events = db.execute("SELECT action FROM listing_access_events WHERE token_id=? AND action='legacy_revoke'", (worker_id,)).fetchall()
         self.assertEqual(len(events), 1)
 
+    def test_erase_keeps_window_and_never_reuses_a_rotated_legacy_grant(self):
+        old, paired = self.windows[0]
+        legacy = next(x for x in self.access.legacy_list() if x['id'] == old['workerId'])
+        ref = 'legacy:' + legacy['id'] + ':' + legacy['grantVersion']
+        first, second = self.create(), self.create()
+        refs = [first['record']['id'], ref]
+        check = self.access.delete_grants({'refs': refs, 'checkOnly': True})
+        self.assertEqual(check, {'checked': refs, 'absent': []})
+        with self.assertRaises(ApiError):
+            self.access.delete_grants({'refs': [refs[0], ref[:-32] + '0' * 32], 'checkOnly': False})
+        self.access.authorize(first['token'], 'window.read')
+        for _ in range(2):
+            self.assertEqual(self.access.delete_grants({'refs': refs, 'checkOnly': False}), {'deleted': refs})
+        with self.assertRaises(ApiError):
+            self.access.authorize(first['token'], 'window.read')
+        with self.assertRaises(ApiError):
+            self.store.authenticate(old['aiToken'], 'ai')
+        self.store.authenticate(paired['workerToken'], 'worker')
+        self.access.authorize(second['token'], 'window.read')
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM workers").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT count(*) FROM listing_access_events WHERE action LIKE '%delete%'").fetchone()[0], 2)
+
     def test_revoke_unpaired_legacy_invalidates_old_pair_code(self):
         old = self.store.create_worker({'name': '未接入旧窗口'})
         self.access.revoke(old['workerId'])

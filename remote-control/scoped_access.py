@@ -90,8 +90,9 @@ class ScopedAccess:
 
     def legacy_list(self):
         with self.store.connection() as db:
-            rows = db.execute('SELECT id,name,worker_hash,profile_id FROM workers WHERE enabled=1 AND ai_cipher IS NOT NULL ORDER BY created_at,id').fetchall()
+            rows = db.execute('SELECT id,name,worker_hash,profile_id,ai_cipher FROM workers WHERE enabled=1 AND ai_cipher IS NOT NULL ORDER BY created_at,id').fetchall()
         return [{'id': row['id'], 'name': row['name'], 'permissions': ['旧接口权限'],
+                 'grantVersion': digest(row['ai_cipher'])[:32],
                  'windowIds': [row['id']], 'enabled': True, 'expiresAt': None, 'legacy': True,
                  'paired': bool(row['worker_hash'] and row['profile_id'])}
                 for row in rows]
@@ -183,6 +184,56 @@ class ScopedAccess:
             row = self._row(db, identifier)
         return {'record': self._view(row)}
 
+    def delete_grants(self, body):
+        refs = body.get('refs') if isinstance(body, dict) else None
+        if (not isinstance(refs, list) or not refs or any(not isinstance(x, str) for x in refs)
+                or len(set(refs)) != len(refs) or type(body.get('checkOnly')) is not bool
+                or set(body) != {'refs', 'checkOnly'}):
+            raise ApiError(400, '授权清单无效')
+        absent = []
+        with self.store.connection() as db:
+            db.execute('BEGIN' if body['checkOnly'] else 'BEGIN IMMEDIATE')
+            for ref in refs:
+                parts = ref.split(':')
+                if HEX_ID.fullmatch(ref):
+                    key, action = ref, 'delete'
+                    live = db.execute('SELECT 1 FROM listing_access_tokens WHERE id=?', (key,)).fetchone()
+                elif (len(parts) == 3 and parts[0] == 'legacy' and HEX_ID.fullmatch(parts[1])
+                      and HEX_ID.fullmatch(parts[2])):
+                    _, key, version = parts
+                    action = 'legacy_delete:' + version
+                    row = db.execute('SELECT ai_cipher FROM workers WHERE id=?', (key,)).fetchone()
+                    live = row and row['ai_cipher']
+                    if live and digest(live)[:32] != version:
+                        raise ApiError(409, '窗口授权已更换')
+                else:
+                    raise ApiError(400, '授权编号无效')
+                if not live:
+                    accepted = [action] if action == 'delete' else [action, 'legacy_revoke']
+                    if not db.execute('SELECT 1 FROM listing_access_events WHERE token_id=? AND action IN (?, ?)',
+                                      (key, accepted[0], accepted[-1])).fetchone():
+                        raise ApiError(404, '授权不存在')
+                    absent.append(ref)
+                    continue
+                if body['checkOnly']:
+                    continue
+                if action == 'delete':
+                    db.execute('DELETE FROM listing_access_tokens WHERE id=?', (key,))
+                    remaining = db.execute('SELECT 1 FROM listing_access_tokens WHERE id=?', (key,)).fetchone()
+                else:
+                    self._clear_legacy(db, key)
+                    remaining = db.execute('SELECT 1 FROM workers WHERE id=? AND ai_cipher IS NOT NULL', (key,)).fetchone()
+                if remaining:
+                    raise ApiError(409, '授权仍存在')
+                db.execute('INSERT INTO listing_access_events(token_id,action,occurred_at) VALUES(?,?,?)',
+                           (key, action, int(self.store.now())))
+        return {'checked': refs, 'absent': absent} if body['checkOnly'] else {'deleted': refs}
+
+    @staticmethod
+    def _clear_legacy(db, identifier):
+        db.execute('UPDATE workers SET ai_hash=?,ai_cipher=NULL,pair_hash=NULL,pair_until=NULL WHERE id=?',
+                   (digest(token('revoked')), identifier))
+
     def revoke(self, identifier):
         if not isinstance(identifier, str) or not HEX_ID.fullmatch(identifier):
             raise ApiError(404, '令牌不存在')
@@ -201,8 +252,7 @@ class ScopedAccess:
             elif not row and legacy and legacy['ai_cipher']:
                 # A legacy AI credential shares its worker row with the live window.
                 # Invalidate only the AI/pair credentials; the worker and its tasks remain.
-                db.execute('UPDATE workers SET ai_hash=?,ai_cipher=NULL,pair_hash=NULL,pair_until=NULL WHERE id=?',
-                           (digest(token('revoked')), identifier))
+                self._clear_legacy(db, identifier)
                 db.execute('INSERT INTO listing_access_events(token_id,action,occurred_at) VALUES(?,?,?)',
                            (identifier, 'legacy_revoke', now))
             elif not row and not (legacy and db.execute(
