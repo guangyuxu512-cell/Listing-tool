@@ -18,6 +18,25 @@ function fixture(t,setup){
   return window;
 }
 
+test('账号重复与密码错误在主界面和连接设置同时显示，恢复后清除',async t=>{
+  const w=fixture(t,api=>{
+    const original=api.config;
+    api.config=async()=>{const v=await original();return {ok:true,data:{...v.data,
+      accountWarning:'与 41 号重复登录。当前账号与原接单账号不一致，未向中转上报。',remote:{mismatch:true}}};};
+    api.vendorConnect=async()=>({ok:true,data:{config:(await original()).data,shops:[]}});
+  });
+  const el=id=>w.document.getElementById(id);
+  await until(()=>el('connection-label').textContent.includes('账号重复'));
+  assert.match(el('login-warning').textContent,/41 号.*未向中转上报/);
+  assert.equal(el('settings-ping').classList.contains('hidden'),true);
+  el('btn-open-settings').click();await delay();el('vendor-connect').click();
+  await until(()=>el('login-warning').hidden);
+  w.mockUI.emit('onLoginState',{status:'聚水潭账号或密码错误，请更新已保存的账号密码'});
+  assert.match(el('connection-label').textContent,/密码错误/);assert.equal(el('login-warning').hidden,false);
+  w.mockUI.emit('onLoginState',{status:'登录已恢复'});
+  assert.equal(el('connection-label').textContent,'连接设置');assert.equal(el('login-warning').hidden,true);
+});
+
 test('Mac 连接设置可以单独打开已选比特，不串窗、不发起读取登录',async t=>{
   const id='a'.repeat(32),other='b'.repeat(32),seen=[];
   let done;

@@ -10,9 +10,9 @@ export function loginPageState() {
     .map(node=>node.innerText||node.textContent||'').join(' ');
   const text = ((form.innerText || '')+' '+notices).replace(/\s+/g,' ');
   const submitting=!!(submit.disabled || submit.classList.contains('ant-btn-loading'));
-  if (/账户已锁定/.test(text)) return {kind:'rejected',reason:'locked',submitting};
-  if (/账号不存在/.test(text)) return {kind:'rejected',reason:'account',submitting};
-  if (/密码错误|账号或密码错误/.test(text)) return {kind:'rejected',reason:'password',submitting};
+  if (/账[户号]已(?:被)?锁定/.test(text)) return {kind:'rejected',reason:'locked',submitting};
+  if (/(?:账[户号]|用户名)不存在/.test(text)) return {kind:'rejected',reason:'account',submitting};
+  if (/密码(?:输入)?(?:错误|不正确|有误)/.test(text.replace(/\s/g,''))) return {kind:'rejected',reason:'password',submitting};
   if (/登录失败/.test(text)) return {kind:'rejected',reason:'unknown',submitting};
   return {kind:'form',submitting};
 }

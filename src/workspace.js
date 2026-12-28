@@ -40,7 +40,7 @@ import {remoteListingHistory} from './remote-listing-history.js';
 import {ShopDirectory} from './shop-directory.js';
 import {identity} from './live-fetch.js';
 import {LocalStoreTasks} from './local-store-tasks.js';
-import {assertWindow,windowBinding,sameWindow,vendorAccountKey} from './window-binding.js';
+import {assertWindow,windowBinding,sameWindow,vendorAccountKey,duplicateLogin,loginCheckFor} from './window-binding.js';
 import {RemoteTaskView} from './remote-task-view.js';
 import {selectionCloud} from './selection-cache.js';
 import {restoreResumePlan} from './resume-plan.js';
@@ -60,7 +60,8 @@ function profileName(window) {
 export function createWorkspace({store, notificationStore, directoryFor, boundProfile, openProfile, openExternal,
   claimProfile, publishCoordinator, templatePath, buildPayload, carrierPending, runSliderAttempt, publisherScript, engineDirectory, encodeImage,
   remoteAgentOptions={},checks=null,storeChecks=checks,autoEnrollment=null,carrierPreparationEnabled=false,resumeRetryMs=60000,vendorPacerFactory=createVendorPacer,
-  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false}) {
+  watchdogActivity=null,watchdogWindows=null,sessionProbeQueue=null,legacyRenderRetryPermit=null,reviewMode=false,
+  peerStores=()=>[],confirmAccountChange=null}) {
   function reviewBinding(nonce=reviewMode?.nonce){
     if(!nonce)return '';
     try{
@@ -141,11 +142,15 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     const [state, shared] = await Promise.all([store.read(), notificationStore.read(),vendorPacerReady]);
     const feishu = shared.feishu || {};
     const login=shared.autoLogin?.[state.vendor.profileId]||{};
-    let autoLoginMatches=false;
-    try{autoLoginMatches=!!login.accountKey&&login.accountKey===identity(JSON.parse(store.decrypt(state.vendor.secret)).token).key;}catch{}
+    const owner=vendorAccountKey(store,state),autoLoginMatches=!!login.accountKey&&login.accountKey===owner;
+    const duplicate=await duplicateLogin(peerStores(),store,state.vendor.profileId,owner);
+    const mismatch=!!(owner&&state.remote?.workerToken&&state.remote.accountKey!==owner);
+    const accountWarning=[duplicate?'与 '+duplicate+' 重复登录。':'',
+      mismatch?'当前账号与原接单账号不一致，未向中转上报。请在本窗口切回原账号，再点「读取登录」。':'',
+      !mismatch&&login.secret&&!autoLoginMatches?'自动登录资料属于另一账号，请核对后重新保存。':''].join('');
     return {awaitingRemote:awaitingRemote(),bitPort:state.bit.port,hasBitKey:!!state.bit.key, cloudBase:state.cloud.base,
       hasCloudToken:!!state.cloud.secret,hasVendor:!!state.vendor.secret && (!boundProfile || state.vendor.profileId===boundProfile.id),
-      profileId:state.vendor.profileId,
+      profileId:state.vendor.profileId,accountWarning,
       profileName:state.vendor.profileName || boundProfile?.name || '', boundProfileId:boundProfile?.id || '',
       feishu:{enabled:!!feishu.enabled, configured:!!feishu.webhook, hasSigningSecret:!!feishu.signingSecret},
       accountVersion:state.vendor.revision||'',shopIds:Array.isArray(state.selected.shopIds)?state.selected.shopIds:
@@ -155,7 +160,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       vendorConcurrency:vendorPacer.concurrency(),
       autoLogin:{configured:!!login.secret&&autoLoginMatches,enabled:!!login.enabled&&autoLoginMatches,
         status:login.secret&&!autoLoginMatches?'账号已变化，请重新设置':loginRecovery.status||''},
-      remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:pairedWindow(state),
+      remote:{base:state.remote?.base||DEFAULT_REMOTE_BASE,paired:pairedWindow(state),mismatch,
         enabled:!!state.remote?.enabled,status:remoteAgent?.installationStatus||remoteAgent?.status||'未配对'}};
   }
   async function bitService() {
@@ -227,8 +232,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     activeRecovery:auth=>loginRecovery.pendingAccount===auth.accountKey?loginRecovery.pending:null});
   if(watchdogWindows)sessionObserver=new SessionObserver({store,vendorAuth,windows:watchdogWindows,queue:sessionProbeQueue,boundProfile,loginEvents,failureScenes,
     hasPendingVerification:id=>{
-      const login=notificationStore.readCurrent().autoLogin?.[id];
       const state=store.readCurrent(),saved=JSON.parse(store.decrypt(state.vendor?.secret||'')),account=identity(saved.token);
+      const login=loginCheckFor(notificationStore.readCurrent(),id,account.key);
       return state.vendor?.profileId!==id||hasPendingLoginVerification(login)||
         isInMemoryLoginPending(id,account.key,state.vendor.secret,saved.token);
     },
@@ -259,7 +264,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       if(current.vendor?.profileId!==profileId||!current.vendor.secret)return false;
       const saved=JSON.parse(store.decrypt(current.vendor.secret));
       if(identity(saved.token).key!==accountKey)return false;
-      const login=(await notificationStore.read()).autoLogin?.[profileId];
+      const login=loginCheckFor(await notificationStore.read(),profileId,accountKey);
       return !hasPendingLoginVerification(login)&&!isInMemoryLoginPending(profileId,accountKey,current.vendor.secret,saved.token);
     }catch{return false;}
   };
@@ -298,10 +303,29 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
 
   async function notifyLoginFailure(name,status,detail=null) {
     const settings=(await notificationStore.read()).feishu;
-    if(!settings?.enabled)return;
+    if(!settings?.enabled||!settings.webhook)return false;
+    const windowName=String(name||'').match(/^\d+\s*号/)?.[0]||'聚水潭窗口';
     await queueFeishuNotice({webhook:notificationStore.decrypt(settings.webhook),
       signingSecret:notificationStore.decrypt(settings.signingSecret),
-      text:loginFailureText(name,{status:status||detail?.status,sceneId:detail?.sceneId,scenePath:detail?.scenePath,reasonCode:detail?.reasonCode})});
+      text:loginFailureText(windowName,{reasonCode:detail?.reasonCode})});
+    return true;
+  }
+
+  let reportingIssue=null;
+  function onReportingIssue(reason,vendor){
+    if(!reason){reportingIssue=null;return;}
+    if(remoteClosed||!vendor)return;
+    const {profileId,profileName}=vendor;
+    if(reportingIssue?.reason!==reason||reportingIssue.profileId!==profileId){
+      loginEvents.append({event:'reporting_interrupted',profileId,code:reason});
+      reportingIssue={reason,profileId,sent:false};
+    }
+    const issue=reportingIssue;
+    if(issue.sent||issue.sending)return;
+    issue.sending=true;
+    void notifyLoginFailure(profileName,'',{reasonCode:reason}).then(sent=>{issue.sent=sent;})
+      .catch(()=>{loginEvents.append({event:'login_notice_failed',profileId});})
+      .finally(()=>{issue.sending=false;});
   }
 
   async function notifyCompletion(job, name) {
@@ -720,24 +744,40 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       const auth = {token:session.token,gwfp:session.env.gwfp,version:session.env.version || '',
         accountKey:session.account.key,companyKey:session.account.companyKey};
       const shops = await listShops(auth,session.fetch.bind(session));
+      const name = profileName(win),oldAccount=vendorAccountKey(store,before);
+      const original=before.remote?.workerToken&&before.remote.profileId===id?before.remote.accountKey:'';
+      const duplicate=await duplicateLogin(peerStores(),store,id,auth.accountKey);
+      const changing=before.vendor.profileId===id&&oldAccount&&oldAccount!==auth.accountKey;
+      if((changing&&original!==auth.accountKey)||duplicate&&oldAccount!==auth.accountKey){
+        if(!await confirmAccountChange?.({name,shops,paired:!!original&&original!==auth.accountKey,duplicate}))
+          throw new Error('已保留原账号，请在对应比特窗口确认登录后再读取');
+        const current=await VendorSession.open(ports[id]);
+        try{if(current.account.key!==auth.accountKey||current.token!==auth.token)throw new Error('登录已变化，请重新读取');}
+        finally{current.close();}
+      }
       bit.resetCache();
       if(!uniquePort(await bit.ports(),id,ports[id]))throw new Error('比特窗口连接已变化，请重新读取登录');
       await shopDirectory.seed(auth,shops);
       const encrypted = store.encrypt(JSON.stringify(auth));
-      const name = profileName(win);
-      const oldAccount=vendorAccountKey(store,before);
       await store.update(state => {
         assertWindow(state,windowBinding(before));
+        if(state.vendor.secret!==before.vendor.secret||state.remote?.workerId!==before.remote?.workerId||
+          state.remote?.accountKey!==before.remote?.accountKey)throw new Error('账号连接已变化，请重新读取');
         const old = state.vendor.secret ? state.vendor.profileId : '';
         state.vendor = {profileId:id,profileName:name,secret:encrypted,
           revision:old!==id || oldAccount!==auth.accountKey ? randomUUID() : (state.vendor.revision||randomUUID())};
         if (old !== id || oldAccount !== auth.accountKey) {
-          state.selected={shopIds:[],groupId:'',freightByShop:{},shopSettings:{}};
+          if(original&&oldAccount===original)state.pairedSelectionV1={accountKey:original,selected:state.selected};
+          state.selected=original&&auth.accountKey===original&&state.pairedSelectionV1?.accountKey===original?
+            state.pairedSelectionV1.selected:{shopIds:[],groupId:'',freightByShop:{},shopSettings:{}};
+          if(original===auth.accountKey)delete state.pairedSelectionV1;
         }
         else state.selected.shopIds=(state.selected.shopIds || []).filter(id=>shops.some(shop=>shop.enabled && shop.id===id));
         delete state.selected.shopId;
       });
-      loginRecovery.reset(auth);
+      await loginRecovery.manualLogin(id,auth);
+      if(original&&original!==auth.accountKey&&before.remote.enabled)onReportingIssue('mismatch',{profileId:id,profileName:name});
+      if(original===auth.accountKey)remoteAgent.lastCatalog=0;
       void sessionObserver?.observe('valid',{profileId:id,accountKey:auth.accountKey}).catch(()=>{});
       prepared=null;
       connected=true;
@@ -1085,7 +1125,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     isBusy:()=>taskBusy()||loginRecovery.switchingWindow,
     onLocalTask:value=>{void storeProgress.task(value).catch(()=>{});return remoteTaskView.record(value);},
     onLocalProgress:(id,value,origin)=>{void storeProgress.progress(id,value,origin).catch(()=>{});return remoteTaskView.progress(id,value);},
-    options:{...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:!!reviewMode,...(autoEnrollment?{enroll:enrollWindow,
+    options:{onReportingIssue,...remoteAgentOptions,activity:watchdogActivity,newTasksOnly:!!reviewMode,...(autoEnrollment?{enroll:enrollWindow,
       ensureInstallation:target=>autoEnrollment.ensureBound(target),onInstallationStatus:status=>{
         if(remoteSender&&!remoteSender.isDestroyed())remoteSender.send('publisher:remote-state',{installationStatus:status});
       }}:{})}});

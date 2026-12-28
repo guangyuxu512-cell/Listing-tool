@@ -16,6 +16,8 @@ export class StoreRemoteAgent extends RemoteAgent {
     this.ensureInstallation=options.ensureInstallation||null;this.nextInstallation=0;this.installationInFlight=null;
     this.installationStatus='';this.onInstallationStatus=options.onInstallationStatus||(()=>{});
     this.activity=options.activity||null;
+    this.onReportingIssue=options.onReportingIssue||(()=>{});
+    this.missedHeartbeats=0;
     this.newTasksOnly=options.newTasksOnly===true;
     if(this.enroll)this.status='等待自动接入';
     this.quiescing=false;this.claiming=false;
@@ -132,13 +134,29 @@ export class StoreRemoteAgent extends RemoteAgent {
         state=await this.state();
       }
       if(!state){
-        if(this.enroll){const saved=await this.store.read();
+        const current=await this.store.read();
+        if(current.remote?.enabled&&current.remote.workerToken&&!this.quiescing)
+          this.onReportingIssue('mismatch',current.vendor);
+        if(this.enroll){const saved=current;
           if(saved.remote?.enabled===false)this.status='已停用';
           else if(!saved.remote?.workerToken)this.status='等待自动接入';}
         return;
       }
       const active=this.activeMap(state.remote);
-      const capabilities=await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
+      let capabilities;
+      try{
+        capabilities=await state.client.heartbeat(state.token,{profileId:state.remote.profileId});
+      }catch(error){
+        const current=await this.store.read();
+        if(!this.closed&&!this.quiescing&&this.stillBound(state,current)){
+          const issue=[401,403].includes(error?.status)?'unauthorized':error?.status===409?'mismatch':'offline';
+          if(++this.missedHeartbeats>=2||issue!=='offline')this.onReportingIssue(issue,current.vendor);
+        }
+        throw error;
+      }
+      if(this.closed||!this.stillBound(state,await this.store.read()))return;
+      this.missedHeartbeats=0;
+      this.onReportingIssue('');
       if(capabilities?.installationAdoptionVersion===1&&this.ensureInstallation&&!this.installationInFlight&&this.now()>=this.nextInstallation){
         this.nextInstallation=this.now()+60000;
         this.installationInFlight=Promise.resolve().then(()=>this.ensureInstallation(this.store))

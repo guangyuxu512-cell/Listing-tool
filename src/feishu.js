@@ -39,8 +39,17 @@ export function verificationFailureText(profileName, reason='blocked', detail=nu
 }
 
 export function loginFailureText(profileName, detail=null){
+  const actions={
+    password:'聚水潭提示账号或密码错误。已停止用这组资料重试，请在连接设置更新后保存。',
+    account:'聚水潭提示账号不存在。请核对账号，更新后保存。',
+    locked:'聚水潭提示账号已锁定。请先在原窗口按平台要求处理。',
+    verification:'请打开对应的比特窗口完成验证，登录后点「读取登录」。',
+    mismatch:'当前账号与原接单账号不同，未用新账号上报。请核对店铺，切回原账号后点「读取登录」。',
+    unauthorized:'上架中转拒绝了此窗口的授权。请检查连接设置中的远程配对。',
+    offline:'此窗口连续无法向上架中转报到，请检查网络和远程连接。'
+  };
   return ['聚水潭抖音上架 · 登录待处理',shortName(profileName)||'比特窗口',
-    '登录或验证状态暂未确认，请在上架工具中查看。',
+    actions[detail?.reasonCode]||'登录或验证状态暂未确认，请在上架工具中查看。',
     ...sceneLines(detail)].join('\n');
 }
 

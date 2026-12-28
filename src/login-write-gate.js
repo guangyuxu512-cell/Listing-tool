@@ -1,6 +1,7 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import {identity} from './live-fetch.js';
 import {hasPendingLoginVerification,isInMemoryLoginPending} from './login-recovery.js';
+import {loginCheckFor} from './window-binding.js';
 import {withCancellation} from './vendor-pacer.js';
 import {LOGIN_IDLE_MS} from './login-round.js';
 
@@ -23,7 +24,8 @@ export function createLoginWriteGate({store,credentialsStore,requestProbe=()=>{}
     try{token=JSON.parse(store.decrypt(state.vendor?.secret||'')).token;account=identity(token).key;}catch{}
     if(!profileId||state.vendor?.profileId!==profileId||!accountKey||account!==accountKey)
       throw Object.assign(new Error('聚水潭账号设置已变化，请核对'),{code:'AUTH',beforeRequest:true});
-    return !isInMemoryLoginPending(profileId,accountKey,state.vendor.secret,token)&&!hasPendingLoginVerification(shared.autoLogin?.[profileId]);
+    const login=loginCheckFor(shared,profileId,accountKey);
+    return !isInMemoryLoginPending(profileId,accountKey,state.vendor.secret,token)&&!hasPendingLoginVerification(login);
   };
   const wait=async({profileId,accountKey,signal,isCancelled=()=>false,background=false})=>{
     const deadline=AbortSignal.timeout(LOGIN_IDLE_MS);

@@ -153,6 +153,16 @@ function createWorkspaceView(store,boundProfile=null,{background=false}={}){
     ...(mac&&publishing&&{additionalArguments:['--siyu-publisher-ready']}),
     contextIsolation:true,nodeIntegration:false,sandbox:true}});
   const workspace=createWorkspace({store,notificationStore:rootStore,boundProfile,openProfile,
+    peerStores:()=>[...tabs.items.values()].map(item=>item.store),
+    confirmAccountChange:async({name,shops,paired,duplicate})=>{
+      const names=shops.filter(s=>s.enabled).map(s=>s.name);
+      const result=await dialog.showMessageBox(rootWindow,{type:'warning',
+        message:duplicate?name+' 和 '+duplicate+' 登录了同一个聚水潭账号':name+' 登录了另一个聚水潭账号',
+        detail:'当前可见 '+names.length+' 家店'+(names.length?'，'+names.slice(0,3).join('、'):'')+'。'+
+          (paired?'换号后原账号的接单权限和任务不会转给新账号。':'换号后请单独设置自动登录。'),
+        buttons:['取消读取','使用当前账号'],defaultId:0,cancelId:0});
+      return result.response===1;
+    },
     openExternal:url=>shell.openExternal(url),claimProfile:value=>claimProfile(value,id),
     directoryFor:key=>accountJournal(dataRoot,key,legacyOwner),publishCoordinator,templatePath,
     buildPayload:publishing?buildPayload:undefined,checks:publishing?null:mac.checks,storeChecks:mac?.checks,

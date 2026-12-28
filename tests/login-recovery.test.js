@@ -420,6 +420,33 @@ test('新版首次提交后出现密码错误，进程重启也不会当旧错�
   assert.equal(submits,1);assert.equal(reloads,0);
 });
 
+test('一次短暂密码错误在本轮就保存，复查不重发，改密后只允许新凭据继续',async()=>{
+  const f=fixture(),alerts=[];
+  await f.service.configure({username:'test',password:'fixture-old',agreed:true});
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{owned:true,tabId:'tab'}));
+  const auth={token:f.oldToken,accountKey:identity(f.oldToken).key};
+  let clicks=0,toasts=0,loops=0;
+  f.service.notify=async(_,status,detail)=>alerts.push(detail.reasonCode);
+  f.service.readCandidate=async()=>null;
+  f.service.probeChallenge=async()=>({observed:true,visible:false});
+  f.service.loginCookie=async()=>({state:'absent'});
+  f.service.connectPage=async()=>({evaluate:async expr=>{
+    if(expr.includes('function loginPageState'))
+      return clicks&&!toasts++?{kind:'rejected',reason:'password',submitting:true}:{kind:'form',submitting:false};
+    if(expr.includes('function submitLoginForm')){clicks++;return 'submitted';}
+    throw new Error('unexpected');
+  },close(){}});
+  f.service.wait=async()=>{if(++loops>6)f.service.close();await tick();};
+  await assert.rejects(f.service.recover(auth),/账号或密码错误/);
+  assert.equal((await f.service.settings(profile)).loginRejected,'password');
+  f.service.failedSecret='';
+  await assert.rejects(f.service.recover(auth),/账号或密码错误/);
+  assert.equal(clicks,1);assert.deepEqual(alerts,['password']);
+  await f.service.configure({username:'test',password:'fixture-new',agreed:true});
+  const saved=await f.service.settings(profile);
+  assert.equal(saved.submitted,false);assert.ok(!saved.loginRejected);
+});
+
 test('明确错误状态只绑定旧凭据，重新保存凭据后可以恢复',async()=>{
   const f=fixture();await f.service.configure({username:'a',password:'old',agreed:true});
   await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{loginRejected:'password',loginSubmissionVersion:1}));
@@ -462,6 +489,73 @@ test('未确认登录归属不一致或缺失时重存凭据不能转移旧记�
     await assert.rejects(f.service.configure({username:'a',password:'new',agreed:true}),/原账号的登录结果尚未确认/);
     assert.deepEqual(await f.credentialsStore.read(),before,mode);
   }
+});
+
+test('明确换号隔离旧账号的未决结果，切回时只找回原检查，不沿用旧密码',async()=>{
+  const f=fixture(),a=identity(f.oldToken).key;
+  const credentials={username:'fixture',password:'fixture',agreed:true,profileId:profile};
+  await f.service.configure(credentials);
+  await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],
+    {submitted:true,owned:true,tabId:'tab',pendingLoginVerification:true,pendingLoginGeneration:'one',pendingLoginVerificationAt:Date.now()}));
+  const change=(token,revision)=>f.store.update(s=>Object.assign(s.vendor,
+    {revision,secret:f.store.encrypt(JSON.stringify({token,gwfp:'fixture'}))}));
+  const second=jwt('second',Math.floor(Date.now()/1000)+600);
+  await change(second,'b');
+  await assert.rejects(f.service.configure({...credentials,accountVersion:'stale'}),/账号已变化/);
+  await f.service.configure({...credentials,password:'new',accountVersion:'b'});
+  const saved=await f.credentialsStore.read(),b=saved.autoLogin[profile];
+  assert.equal(b.accountKey,identity(second).key);assert.equal(b.submitted,false);assert.ok(!b.pendingLoginVerification);
+  const parked=saved.loginChecksV1[profile+'/'+a];
+  assert.ok(parked.submitted);assert.ok(!Object.hasOwn(parked,'secret'));
+  await change(f.newToken,'c');
+  await f.service.configure({...credentials,password:'corrected',accountVersion:'c'});
+  const result=await f.credentialsStore.read();
+  assert.equal(result.autoLogin[profile].pendingLoginGeneration,'one');assert.equal(result.autoLogin[profile].accountKey,a);
+  assert.equal(result.loginChecksV1,undefined);
+  assert.equal(f.counts().submits,0);
+});
+
+test('手动登录后只读核实过期的待确认状态，不关闭用户窗口，不发登录请求',async()=>{
+  for(const blocked of [true,false]){
+    const f=fixture();
+    await f.service.configure({username:'test',password:'fixture',agreed:true});
+    await f.credentialsStore.update(s=>Object.assign(s.autoLogin[profile],{submitted:true,owned:true,tabId:'tab',
+      loginRejected:'password',pendingLoginVerification:true,pendingLoginGeneration:'old',pendingLoginVerificationAt:1}));
+    const auth={token:f.newToken,accountKey:identity(f.newToken).key,gwfp:'fresh'};
+    await f.store.update(s=>{s.vendor.secret=f.store.encrypt(JSON.stringify(auth));});
+    f.service.windowChallengesClear=async()=>!blocked;
+    f.service.frameScopeClear=async()=>true;
+    f.service.readCandidate=async()=>auth;f.service.wait=tick;
+    let closes=0;f.service.closeBitWindowAfterRecovery=async()=>{closes++;};
+    await f.service.manualLogin(profile,auth);
+    await tick();await f.service.verificationProbe;
+    const active=await f.service.settings(profile);
+    assert.equal(active.pendingLoginVerification,blocked);
+    assert.equal(!!active.lastLoginVerified,!blocked);assert.equal(!!active.loginRejected,blocked);
+    assert.equal(f.counts().submits,0);assert.equal(closes,0);
+  }
+});
+
+test('切回原账号只点读取也可复核，验证未结束不清记录，不用另一账号的密码',async()=>{
+  const f=fixture(),auth={token:f.newToken,accountKey:identity(f.newToken).key,gwfp:'fixture'};
+  const key=profile+'/'+auth.accountKey;
+  await f.service.configure({username:'fixture',password:'fixture',agreed:true});
+  await f.store.update(s=>{s.vendor.secret=f.store.encrypt(JSON.stringify(auth));});
+  await f.credentialsStore.update(s=>{
+    s.autoLogin[profile].accountKey='other';
+    s.loginChecksV1={[key]:{accountKey:auth.accountKey,pendingLoginVerification:true,
+      pendingLoginVerificationAt:Date.now(),pendingLoginGeneration:'a',unconfirmedRetryUsed:true}};
+  });
+  const previous=await f.service.settings(profile);
+  f.service.wait=tick;f.service.readCandidate=async()=>auth;f.service.frameScopeClear=async()=>true;
+  for(const blocked of [true,false]){
+    f.service.windowChallengesClear=async()=>!blocked;
+    await f.service.manualLogin(profile,auth);
+    await tick();await f.service.verificationProbe;
+    assert.equal(!!(await f.credentialsStore.read()).loginChecksV1?.[key],blocked);
+    assert.deepEqual(await f.service.settings(profile),previous);
+  }
+  assert.equal(f.counts().submits,0);
 });
 
 test('密码错误已终止且原登录页关闭，重存凭据后可重新打开登录页',async()=>{
