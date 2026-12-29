@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -39,6 +40,18 @@ class ScopedAccessTests(unittest.TestCase):
     def create(self, ids=None, permissions=None):
         return self.access.create({'name': 'AI 一', 'permissions': permissions or ['window.read', 'task.read', 'task.create'],
                                    'windowIds': ids, 'expiresAt': None})
+
+    def test_unified_key_only_sees_bound_windows_and_still_checks_actions(self):
+        first, second, third = [item[0]['workerId'] for item in self.windows]
+        key = 'syai_' + 'x' * 43
+        rights = {'permissions': ['window.read', 'task.read'], 'windowIds': [first, second]}
+        with patch('unified_access.unified_access', return_value=rights):
+            self.assertCountEqual([v['windowId'] for v in self.access.windows(key)], [first, second])
+            self.assertEqual(self.access.authorize(key, 'task.read', first)['id'], first)
+            for operation, window in [('task.read', third), ('task.create', first)]:
+                with self.assertRaises(ApiError) as denied:
+                    self.access.authorize(key, operation, window)
+                self.assertEqual(denied.exception.status, 403)
 
     def test_multiple_windows_reveal_and_edit_without_replacing_existing_tokens(self):
         first, second, third = [item[0]['workerId'] for item in self.windows]
