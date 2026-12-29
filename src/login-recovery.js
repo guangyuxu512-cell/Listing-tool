@@ -213,7 +213,7 @@ const resetChallenge=()=>({challengeAttempted:false,challengePassed:false,challe
   challengeReason:'',legacyRenderRetryUsed:false,unconfirmedRetryUsed:false,unconfirmedRetryAt:0,
   unconfirmedSessionVerified:false,unconfirmedChallengeCleared:false,loginWaitV1:null,
   challengeReloaded:false,challengeReloadedAt:0,loginReopened:false,loginRejected:'',freshOwnedGeneration:false,
-  freshOwnedFrame:'',freshOwnedLoader:'',freshOwnedBrowser:'',freshOwnedBrowserPid:0,freshOwnedNonce:''});
+  freshOwnedFrame:'',freshOwnedLoader:'',freshOwnedBrowser:'',freshOwnedBrowserPid:0,freshOwnedNonce:'',closedTabRetryV1:false});
 
 async function browserJson(port,path){
   const response=await fetch('http://127.0.0.1:'+port+path,{signal:AbortSignal.timeout(8000)});
@@ -1091,6 +1091,46 @@ export class LoginRecovery {
     }
   }
 
+  // Bit opened our exact login URL, but the stored tab belongs to a dead
+  // browser. Do not create another tab or infer ownership from the host.
+  async resumeLaunchedLogin({port,profileId,state,auth,setting:s,bit,pages,signal}){
+    const nonce=s.bitOpenNonce;
+    if(!s.owned||!s.freshOwnedGeneration||!s.tabId||!s.freshOwnedBrowser||!s.freshOwnedNonce||
+      !s.bitOpenStarted||s.bitOpenRejected||!/^[a-f0-9-]{36}$/.test(nonce)||nonce===s.freshOwnedNonce||
+      s.freshLoginNonce||s.loginRejected||s.loginReopened||s.lastLoginVerified||s.unconfirmedRetryUsed||
+      s.challengeAttempted||s.challengeKey||s.challengeOutcome||s.challengeRounds||s.challengeAttempts||
+      (s.submitted&&(s.loginSubmissionVersion!==1||s.closedTabRetryV1))||
+      pages.some(p=>p.id===s.tabId)||!this.browserProcessExited(s.freshOwnedBrowserPid))return null;
+    const matches=pages.filter(p=>isOwnedLoginForm(p)||matchesLaunch(p.url,nonce));
+    if(matches.length!==1||matches[0].url!==loginStartUrl(nonce))return null;
+    const page=matches[0],instance=await this.browserInstanceId(port),pid=await this.browserProcessId(port);
+    if(!instance||instance===s.freshOwnedBrowser||!pid||pid===s.freshOwnedBrowserPid||
+      !await this.expiredSessionWithoutCookie(port,auth,profileId,state.vendor.secret)||!await this.isSliderWorkerIdle())return null;
+    const cdp=await this.connectPage(port,page);
+    try{
+      const view=await cdp.evaluate('('+loginPageState.toString()+')()');
+      if(view?.kind!=='form'||view.submitting||!await this.retryPageReady(port,page,cdp,auth,{strictFrames:true,beforeLogin:true}))return null;
+      const frame=(await cdp.send('Page.getFrameTree',{},3000))?.frameTree?.frame;
+      bit.resetCache?.();
+      if(!frame?.id||!frame.loaderId||frameUrl(frame)!==page.url||!uniquePort(await bit.ports(),profileId,port)||
+        await this.browserInstanceId(port)!==instance||await this.browserProcessId(port)!==pid||
+        pageSignature(pages)!==pageSignature(await this.pages(port))||!this.browserProcessExited(s.freshOwnedBrowserPid))return null;
+      const current=this.store.readCurrent().vendor;
+      if(this.closed||signal.aborted||current.profileId!==profileId||current.secret!==state.vendor.secret)throw stopped();
+      // Consume the one retry before input. A lost response or a second browser
+      // restart must not authorize another submission for this attempt.
+      const keys=['tabId','submitted','loginSubmissionVersion','pendingLoginGeneration','freshOwnedBrowser','freshOwnedBrowserPid',
+        'freshOwnedNonce','freshLoginNonce','bitOpenNonce','bitOpenStarted','loginRejected','challengeAttempted','closedTabRetryV1',
+        'owned','freshOwnedGeneration','unconfirmedRetryUsed','lastLoginVerified','loginReopened','challengeOutcome'];
+      await this.remember(profileId,s.secret,{tabId:page.id,submitted:false,closedTabRetryV1:!!(s.submitted||s.closedTabRetryV1),
+        freshOwnedFrame:frame.id,freshOwnedLoader:frame.loaderId,freshOwnedBrowser:instance,freshOwnedBrowserPid:pid,
+        freshOwnedNonce:nonce,bitOpenNonce:'',bitOpenStarted:false,bitOpenRejected:false,bitOpenAttempts:0},auth.accountKey,
+        {expected:Object.fromEntries(keys.map(k=>[k,s[k]]))});
+      this.logEvent({event:'login_page_rebound',profileId,gate:'recovery',status:'previous_browser_exited'});
+      return this.settings(profileId);
+    }finally{cdp.close();}
+  }
+
   // Only an already authenticated and cleared generation may open a new
   // owned tab. The nonce and the one creation request are persisted first;
   // an unanswered request is recovered by finding that exact tab, not by
@@ -1875,8 +1915,9 @@ export class LoginRecovery {
           return finish(candidate);
         }
         if(!readSlot&&!waitingReason){
-          const next=await freshGeneration();
+          const next=await freshGeneration()||(maintenanceReady&&await this.resumeLaunchedLogin({port,profileId,state,auth,setting,bit,pages,signal}));
           if(next)return this.run({state,auth,profileId,setting:next,signal,progress});
+          if(setting.bitOpenNonce&&setting.freshOwnedGeneration&&submitted)throw defer('idle');
         }
         if(++loops>=(challengePassed?60:12)&&!notified){
           notified=true;this.setStatus(challengePassed?'验证已通过，登录状态待确认':'等待聚水潭登录验证');

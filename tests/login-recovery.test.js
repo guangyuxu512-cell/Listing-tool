@@ -912,6 +912,118 @@ test('旧页有提交、拒绝或验证记录，重启有新标签也不能覆�
   }
 });
 
+async function staleLoginWindow(){
+  const f=await coldStartWindow(),nonce='bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb';
+  await f.credentialsStore.update(s=>{
+    const {secret,accountKey,freshLoginNonce,freshLoginBrowser,freshLoginBrowserPid}=s.autoLogin[profile];
+    s.autoLogin[profile]={secret,accountKey,enabled:true,pendingLoginVerification:true,submitted:true,
+      loginSubmissionVersion:1,tabId:'retired',owned:true,freshOwnedGeneration:true,lastLoginVerified:false,
+      freshOwnedFrame:'retired',freshOwnedLoader:'old-loader',freshOwnedNonce:freshLoginNonce,
+      freshOwnedBrowser:freshLoginBrowser,freshOwnedBrowserPid:freshLoginBrowserPid,
+      bitOpenNonce:nonce,bitOpenStarted:true,bitOpenRejected:false};
+  });
+  f.pages.push({type:'page',id:'fresh-tab-new',url:loginStartUrl(nonce)});
+  f.service.bitService=async()=>({ports:async()=>({[profile]:1234})});
+  return f;
+}
+
+test('15 号旧进程已退出且新页是本次唯一启动页，三窗并发只恢复失效账号一次',async()=>{
+  const lost=await staleLoginWindow(),valid=await originalForm(null,'b'.repeat(32),'other'),
+    other=await originalForm(401,'c'.repeat(32),'third');
+  await Promise.all([lost,valid,other].map(async f=>{
+    const results=await Promise.all([f.service.recover(f.auth),f.service.recover(f.auth)]);
+    assert.ok(results.every(x=>x.token===(f===valid?f.stale:f.newToken)));
+    assert.deepEqual(f.countsFresh(),{creates:0,navigations:0,submits:f===valid?0:1});
+    assert.equal(f.service.pending,null);
+  }));
+  const saved=await lost.service.settings(profile);
+  assert.equal(saved.tabId,'fresh-tab-new');assert.equal(saved.bitOpenNonce,'');
+  assert.equal(lost.opens(),0);
+});
+
+async function rebind(f){
+  const {service}=f;
+  return service.resumeLaunchedLogin({port:1234,profileId:profile,state:await f.store.read(),auth:f.auth,
+    setting:await service.settings(profile),bit:await service.bitService(),pages:await service.pages(),signal:new AbortController().signal});
+}
+
+test('旧进程仍在、其他登录页、验证、迟到登录、端口冲突及结果不明均不接管',async()=>{
+  for(const mode of ['running','different','second','same','port','verified','risk','busy','late','unknown','denied','challenge','page-change']){
+    const f=await staleLoginWindow(),s=f.service;
+    if(mode==='running')s.browserProcessExited=()=>false;
+    if(mode==='different')f.pages[0].url='https://account.scm121.com/user/login';
+    if(mode==='second')f.pages.push({...f.pages[0],id:'user'});
+    if(mode==='same')s.browserInstanceId=async()=>'/devtools/browser/test-browser';
+    if(mode==='port')s.bitService=async()=>({ports:async()=>({[profile]:1234,['c'.repeat(32)]:1234})});
+    if(mode==='verified')s.expiredSessionWithoutCookie=async()=>false;
+    if(mode==='risk')s.probeChallenge=async()=>({observed:true,visible:true});
+    if(mode==='busy')s.isSliderWorkerIdle=async()=>false;
+    if(mode==='late')f.replaceAt=1;
+    if(mode==='unknown')await f.credentialsStore.update(v=>delete v.autoLogin[profile].loginSubmissionVersion);
+    if(mode==='denied')await f.credentialsStore.update(v=>v.autoLogin[profile].loginRejected='password');
+    if(mode==='challenge')await f.credentialsStore.update(v=>v.autoLogin[profile].challengeAttempted=true);
+    if(mode==='page-change')s.retryPageReady=async()=>{f.pages[0].url='https://account.scm121.com/other';return true;};
+    const before=await s.settings(profile);
+    assert.equal(await rebind(f),null,mode);
+    assert.deepEqual(await s.settings(profile),before);
+    assert.equal(f.countsFresh().submits,0);
+  }
+});
+
+test('旧标签恢复先保存再操作，掉盘、并发换账号都不能提交',async()=>{
+  for(const failure of ['disk','account']){
+    const f=await staleLoginWindow(),s=f.service;
+    s.expiredSessionWithoutCookie=async()=>true;
+    s.retryPageReady=async()=>{
+      if(failure==='disk')f.credentialsStore.update=async()=>{throw new Error('disk');};
+      else await f.credentialsStore.update(v=>v.autoLogin[profile].accountKey='changed');
+      return true;
+    };
+    await assert.rejects(rebind(f));
+    assert.equal((await s.settings(profile)).tabId,'retired');
+    assert.equal(f.countsFresh().submits,0);
+  }
+});
+
+test('旧页接回后登录回包丢失，软件和比特再启动不重复提交，迟到会话优先',async()=>{
+  const f=await staleLoginWindow(),s=f.service,connect=s.connectPage;
+  s.connectPage=async(...args)=>{
+    const cdp=await connect(...args);
+    return {...cdp,evaluate:async expr=>{
+      const result=await cdp.evaluate(expr);
+      if(result==='submitted')throw new Error('lost response');
+      return result;
+    }};
+  };
+  await assert.rejects(s.recover(f.auth),/lost response/);
+  assert.equal(f.countsFresh().submits,1);
+  const reopened=await staleLoginWindow(),next='dddddddd-1111-4111-8111-dddddddddddd';
+  const saved=await s.settings(profile);
+  assert.ok(saved.closedTabRetryV1&&saved.submitted);
+  await reopened.credentialsStore.update(v=>v.autoLogin[profile]={...saved,bitOpenNonce:next,bitOpenStarted:true});
+  reopened.pages[0]={type:'page',id:'fresh-tab-next',url:loginStartUrl(next)};
+  reopened.service.browserProcessExited=()=>true;
+  reopened.service.browserInstanceId=async()=>'/devtools/browser/third';
+  reopened.service.browserProcessId=async()=>7890;
+  assert.equal(await rebind(reopened),null);
+  reopened.service.readCandidate=async()=>({token:reopened.newToken,accountKey:reopened.auth.accountKey});
+  assert.equal((await reopened.service.recover(reopened.auth)).token,reopened.newToken);
+  assert.equal(reopened.countsFresh().submits,0);
+});
+
+test('接回前重启时保留未提交状态，已用过补试的旧记录只查证',async()=>{
+  const f=await staleLoginWindow();
+  await f.credentialsStore.update(v=>{v.autoLogin[profile].submitted=false;});
+  await f.service.recover(f.auth);
+  assert.equal(f.countsFresh().submits,1);
+  assert.equal((await f.service.settings(profile)).closedTabRetryV1,false);
+  const blocked=await staleLoginWindow();
+  await blocked.credentialsStore.update(v=>{v.autoLogin[profile].closedTabRetryV1=true;});
+  await assert.rejects(blocked.service.recover(blocked.auth),{loginTimeout:'idle'});
+  assert.equal(blocked.service.pending,null);
+  assert.equal(blocked.countsFresh().submits,0);
+});
+
 test('三窗口并发，平台已拒绝的同账号浏览器会话不挡原页首次登录，其他窗口独立',async()=>{
   const windows=await Promise.all([originalForm(1006),originalForm(null,'b'.repeat(32)),originalForm(401,'c'.repeat(32),'other')]);
   await Promise.all(windows.map(async f=>{
