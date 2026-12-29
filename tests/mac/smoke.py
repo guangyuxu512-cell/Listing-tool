@@ -25,6 +25,9 @@ apps.mkdir()
 previous=tree(apps)
 command('hdiutil','attach','-readonly','-nobrowse','-noautoopen','-mountpoint',mount,dmg)
 try:
+ guide=(mount/'使用与回退.txt').read_text(encoding='utf-8')
+ assert guide.splitlines()[0].endswith(' · '+want['version'])
+ assert '通过思余管家验签切换' in guide and '取回 0.' not in guide
  source=mount/'思余上架.app'
  command('codesign','--verify','--deep','--strict',source)
  source_files=tree(source)
