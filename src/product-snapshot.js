@@ -1,3 +1,4 @@
+import {applyQuote,readShopPricing} from './shop-pricing.js';
 import {checkProduct} from './preflight.js';
 import {mergePlatformAttributes} from './source-data.js';
 import {prepareProductImages} from './product-images.js';
@@ -24,7 +25,7 @@ function assertProductVersion(expected,actual,record){
 // Media and shop preparation can outlive the checked snapshot. For an exact
 // dispatch, confirm the current version and group again before the first write.
 export async function confirmListingSource({cloud,target,record,signal}){
-  const id=record.productId,expected=target.expectedVersions?.[id];
+  const id=record.productId,expected=target.expectedVersions?.[id]||record.shopPricing?.productVersion;
   if(!expected)return;
   let snapshot,detail;
   try{
@@ -39,6 +40,11 @@ export async function confirmListingSource({cloud,target,record,signal}){
   if(detail.product.group_id!==target.groupId)
     throw Object.assign(new Error('商品已离开派单时的分组'),{code:'product_group_changed'});
   assertListingPackageSource(detail,target.listingPackages?.[id]);
+  if(record.shopPricing){
+    const current=await readShopPricing({cloud,detail,snapshot,shopId:target.shop.id,signal});
+    if(JSON.stringify(current)!==JSON.stringify(record.shopPricing))
+      throw Object.assign(new Error('本店报价已变化，请按新价格重新核对'),{code:'SHOP_PRICING'});
+  }
 }
 
 export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Date.now,signal,onCheck,
@@ -74,6 +80,11 @@ export async function loadCheckedProduct({cloud,auth,api,fetcher,inspect,now=Dat
   detail=prepareProductImages(mergePlatformAttributes(detail,report.supplierAttributes||[]));
   if(String(detail?.product?.product_id||'')!==String(report.id))throw new Error('商品资料与任务商品不一致');
   if(!report.version || snapshot.version!==report.version)throw new Error('商品已更改，请重新检查');
+  const quote=await readShopPricing({cloud,detail,snapshot,shopId:target.shop.id,signal});
+  if(quote){
+    snapshot=applyQuote(snapshot,quote);
+    record.shopPricing=quote;
+  }
   const baseCheck=checkProduct(detail,snapshot,target.groupId);
   if(baseCheck.issues.length)throw new Error(baseCheck.issues.join('；'));
   // Older shared precheck records may not have a title. The confirmed

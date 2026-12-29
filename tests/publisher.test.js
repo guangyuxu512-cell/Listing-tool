@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {randomUUID} from 'node:crypto';
 import {PublisherRunner,validatePayload} from '../src/publisher.js';
@@ -894,5 +894,109 @@ test('上架方式不一致或旧商品视频在写入之前被拦截',async()=>
     const f=fixture(option);const job=await f.runner.run(f.prepared);
     assert.deepEqual(job.tasks.map(x=>x.status),['failed','failed']);
     assert.equal(f.stats().writes,0);assert.equal(f.stats().submits,0);
+  }
+});
+
+// Exercises the actual Python conversion and both platform write boundaries, with no network.
+async function perShopFixture(){
+  const f=fixture(),{runner,prepared}=f;
+  const snapshot=await runner.cloud.edit(),detail=await runner.cloud.detail();
+  snapshot.costVersion=1;
+  Object.assign(snapshot.skus[0],{goodsCost:'10.00',price:''});
+  snapshot.skus.push({...snapshot.skus[0],skuId:'catalog-sku-2',specIds:['w'],merchantCode:'货号二',goodsCost:'17.00'});
+  snapshot.specGroups[0].values.push({id:'w',name:'两件'});
+  Object.assign(detail.product,{source_platform:'douyin',source_product_id:'123456789'});
+  detail.transferRef={costVersion:1,draftHash:'d'.repeat(64),captureVersion:'a'.repeat(64),candidateId:randomUUID(),
+    goodsCosts:{货号一:'10.00',货号二:'17.00'}};
+  const expected={'1':['37.10','53.23'],'2':['25.18','37.68'],'3':['17.75','26.50']};
+  const counts={},writes=[],submits=[];
+  runner.cloud.edit=async()=>structuredClone(snapshot);
+  runner.cloud.detail=async()=>structuredClone(detail);
+  runner.cloud.skuPlan=mockSkuPlan(()=>snapshot);
+  runner.cloud.listingQuote=async(id,shop)=>{
+    counts[shop]=(counts[shop]||0)+1;
+    return {...detail.transferRef,productId:id,jstShopId:shop,platformShopId:'9112'+shop,version:2,
+      skus:snapshot.skus.map(({merchantCode,goodsCost},i)=>({merchantCode,goodsCost,quantity:i+1,shipping:'3.00',
+        targetPrice:[['25.97','37.26'],['20.14','30.14'],['17.75','26.50']][Number(shop)-1][i],
+        price:expected[shop][i]})).reverse()};
+  };
+  const target=structuredClone(prepared.plan[0]),result=structuredClone(prepared.results[0]);
+  target.shop={id:'3',name:'店3'};result.shopId='3';
+  prepared.plan.unshift(target);prepared.results.push(result);
+  runner.engine=async data=>{
+    const template=JSON.parse(fs.readFileSync('engine/shelves_target.json','utf8'));
+    const output=spawnSync(process.env.PYTHON||'python',['-B','engine/worker.py'],{
+      input:JSON.stringify({...data,template}),encoding:'utf8',windowsHide:true});
+    if(output.status!==0)throw new Error(output.stdout||output.stderr||'转换失败');
+    return JSON.parse(output.stdout).payload;
+  };
+  runner.api.upsert=async update=>{writes.push(structuredClone(update));};
+  runner.api.submit=async data=>{submits.push(structuredClone(data));return {progressId:'p1'};};
+  return {...f,expected,writes,submits,counts,snapshot};
+}
+
+test('逐店定价：三店异序、两规格倒序、同一未定价商品，真实转换和两次写入均使用对应店价',async()=>{
+  const f=await perShopFixture(),job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(t=>t.status),['success','success','success'],JSON.stringify(job.tasks.map(t=>t.message)));
+  assert.deepEqual(f.counts,{'1':2,'2':2,'3':2});
+  for(const list of [f.writes,f.submits]){
+    assert.equal(list.length,3);
+    for(const data of list){
+      const id=data.shopId||data.shopReleaseInfo.shopId;
+      const rows=(data.upsertDouYinData||data).skuInfo.goodsSkuDetail;
+      assert.deepEqual(Object.fromEntries(rows.map(row=>[row.itemNo,Number(row.price).toFixed(2)])),
+        {货号一:f.expected[id][0],货号二:f.expected[id][1]});
+    }
+  }
+  assert.deepEqual(f.snapshot.skus.map(x=>x.price),['','']);
+});
+
+test('逐店定价：模板缺失、错店、错货、缺运费、重复编码、读超时、临提交前改价或转换错价均不能误发',async()=>{
+  for(const fault of ['missing','shop','product','freight','duplicate','timeout','revision','conversion','stalePrice','moved','quantity','cost','wrongCode']){
+    const f=await perShopFixture(),{runner,prepared}=f;
+    prepared.plan=prepared.plan.filter(x=>x.shop.id==='1');prepared.results=prepared.results.slice(0,1);
+    const read=runner.cloud.listingQuote,convert=runner.engine;
+    runner.cloud.listingQuote=async(id,shop)=>{
+      const row=await read(id,shop);
+      if(fault==='missing')throw Object.assign(new Error(),{status:409});
+      if(fault==='timeout')throw new Error('timeout');
+      if(fault==='shop')row.jstShopId='2';
+      if(fault==='product')row.productId='manual:1';
+      if(fault==='freight')row.skus[0].shipping=null;
+      if(fault==='duplicate')row.skus.push(row.skus[0]);
+      if(fault==='revision'&&f.counts[shop]===2)row.version++;
+      if(fault==='stalePrice'&&f.counts[shop]===2)row.skus[0].price='0.01';
+      if(fault==='moved'&&f.counts[shop]===2)row.platformShopId='91122';
+      if(fault==='quantity')row.skus[0].quantity=0;
+      if(fault==='cost')row.skus[0].goodsCost='8.50';
+      if(fault==='wrongCode')row.skus[0].merchantCode='另一款';
+      return row;
+    };
+    runner.engine=async input=>{
+      const data=await convert(input);
+      if(fault==='conversion')data.upsertDouYinData.skuInfo.goodsSkuDetail[0].price=10;
+      return data;
+    };
+    const job=await runner.run(prepared);
+    assert.equal(job.tasks[0].status,'failed',fault);
+    assert.equal(f.writes.length+f.submits.length,0,fault);
+  }
+});
+
+test('逐店定价：一店未设模板，其他两家照常使用自己的价格',async()=>{
+  const f=await perShopFixture(),read=f.runner.cloud.listingQuote;
+  f.runner.cloud.listingQuote=async(id,shop)=>{
+    if(shop==='2')throw Object.assign(new Error(),{status:409});
+    return read(id,shop);
+  };
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(Object.fromEntries(job.tasks.map(t=>[t.shopId,t.status])),{'1':'success','2':'failed','3':'success'});
+  for(const list of [f.writes,f.submits]){
+    assert.deepEqual(list.map(data=>data.shopId||data.shopReleaseInfo.shopId).sort(),['1','3']);
+    for(const data of list){
+      const id=data.shopId||data.shopReleaseInfo.shopId;
+      const rows=(data.upsertDouYinData||data).skuInfo.goodsSkuDetail;
+      assert.deepEqual(rows.map(row=>Number(row.price).toFixed(2)),f.expected[id]);
+    }
   }
 });

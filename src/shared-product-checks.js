@@ -2,7 +2,7 @@ import {BatchCache} from './batch-cache.js';
 
 const productIssueCodes=new Set(['product_data','images','sku']);
 function shareable(value){
-  if(!value?.version || !Array.isArray(value.issues))return false;
+  if(value?.shopPriced || !value?.version || !Array.isArray(value.issues))return false;
   if(!value.issues.length)return Array.isArray(value.category)&&value.category.length>0;
   return Array.isArray(value.issueDetails)&&value.issueDetails.length>0&&
     value.issueDetails.every(issue=>issue?.kind==='product'&&productIssueCodes.has(issue.code));

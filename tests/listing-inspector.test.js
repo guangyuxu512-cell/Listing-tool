@@ -256,3 +256,35 @@ test('平台验证或用户停止时向调用方传递，不伪装成普通商�
     await assert.rejects(service.checkFresh(target,ids[0]),error=>error.code===code);
   }
 });
+
+test('逐店定价并发预检忽略旧的通过记录，每店单独读价，缺模板只影响该店',async()=>{
+  const id=ids[0],calls=[],item=snapshot();
+  item.costVersion=1;
+  Object.assign(item.skus[0],{skuId:'s1',price:'',goodsCost:'10.00',stock:10,merchantCode:'M1'});
+  const transferRef={costVersion:1,candidateId:group,draftHash:'d'.repeat(64),captureVersion:'a'.repeat(64),goodsCosts:{M1:'10.00'}};
+  const data={...cloud,edit:async()=>item,skuPlan:mockSkuPlan(()=>item),
+    detail:async()=>({transferRef,product:{product_id:id,group_id:group,title:'示例',source_platform:'douyin'},
+      targetCategory:item.category,targetAttributes:[{name:'品牌',values:['无品牌']}],
+      images:[0,1,2].map(i=>({image_type:'main',sort_order:i,source_url:'https://example.test/'+i+'.jpg'}))}),
+    listingQuote:async(productId,shop)=>{
+      calls.push(shop);
+      if(shop==='102')throw Object.assign(new Error(),{status:409});
+      const price=shop==='101'?'16.80':'24.00';
+      return {...transferRef,productId,jstShopId:shop,platformShopId:'9'+shop,version:1,skus:[
+        {merchantCode:'M1',goodsCost:'10.00',quantity:1,shipping:'0.00',targetPrice:price,price}]};
+    }};
+  const service=new ListingInspector({cloud:data,auth:{accountKey,token:'x',gwfp:'y'},vendor:ruleVendor,
+    fetcher:async url=>catalogue(url),history:async()=>[{productId:id,shopId:'101',groupId:group,version,stage:'check',
+      status:'ready',stale:false,observedAt:new Date().toISOString(),issues:[],checkCache:makeCheckCache(report(id),accountKey)}]});
+  const results=await Promise.all(['101','102','103'].map(shopId=>
+    service.check({...target,shop:{id:shopId,name:'同名店'}},id)));
+  assert.deepEqual(calls.sort(),['101','102','103']);
+  for(const result of results){
+    assert.ok(result.shopPriced&&!result.reusedCheck);
+    assert.equal(makeCheckCache(result,accountKey),null);
+  }
+  assert.deepEqual(results[0].issues,[]);
+  assert.equal(results[1].issueDetails[0].code,'shop_pricing');
+  assert.deepEqual(results[2].issues,[]);
+  assert.equal(item.skus[0].price,'');
+});
