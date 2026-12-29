@@ -12,22 +12,22 @@
 | 通用组件 | `ui/components.js`、`ui/result-drawer.js` | 前者渲染标签、行和进度，后者按店展示明细。界面通过明确的主进程接口取得数据 |
 | 窗口状态与联动 | `ui/app.js` | 当前窗口、登录设置、店铺集合、筛选和异步响应的归属。切换窗口后旧响应不能更新新店铺 |
 | 界面操作 | `ui/publishing.js`、`src/preload.cjs` | 两端共用批量填充、分组、运费、方式和数量。预加载层向界面提供运行模式，执行能力由主进程决定 |
-| 本机后端与权限 | `src/main.js`、`src/mac/main.mjs` | 共用桌面窗口和进程通信。Mac 入口注入本机目录、系统菜单和预检执行器，不加载 Windows 的更新、领取及后台恢复流程 |
+| 本机后端与权限 | `src/main.js`、`src/mac/main.mjs` | 共用桌面窗口和进程通信。Mac 入口注入本机目录、系统菜单和预检执行器，发布能力由 `canPublishOnMac` 和运行模式决定。更新经思余管家完成 |
 | 业务编排 | `src/workspace.js`、`src/local-store-tasks.js` | 两端共用比特登录、商品库、窗口归属和店铺任务。Mac 将本店检查交给 `src/mac/checks.mjs`，中断的预检不自动续传 |
-| 平台读取 | `src/vendor.js`、`src/vendor-api.js`、`src/shops.js` | 同一套账号识别、店铺授权、运费与类目查询。平台写入和转存请求在 Mac 出网前被拒绝 |
+| 平台读取 | `src/vendor.js`、`src/vendor-api.js`、`src/shops.js` | 同一套账号识别、店铺授权、运费与类目查询。本机预检不提交商品。发布路径独立执行图片转存与平台提交 |
 | 商品规则 | `src/listing-selection.js`、`src/listing-inspector.js`、`src/listing-checks.js` | 在商品库选择分组，读取详情、规格及规则。Mac 调用 `src/preview/inspect.mjs` 核对图片，复用图片选择和压缩逻辑，处理后不上传 |
-| 存储 | `src/state.js`、`src/preview/ledger.mjs` | 主窗口和各工作区用原状态存储。Mac 独立用户目录，凭据由系统加密，预检意图和结果按窗口、账号、店铺及任务分开保留。Windows 发布记录仍由 `account-journal.js`、`listing-receipts.js` 管理 |
-| 服务端 | `remote-control/` | 独立 Python 中转和 SQLite 任务库。受控派单、结果与经营上报仅接原有通道。Mac 预检不连接中转 |
-| 构建 | `scripts/build-ui.cjs`、`scripts/build.cjs`、`scripts/mac/` | 共享页面和预加载脚本，Windows 仍带原有引擎，Mac 打包 arm64 Electron、图标与本地预检入口 |
+| 存储 | `src/state.js`、`src/preview/ledger.mjs` | 主窗口和各工作区用原状态存储。Mac 独立用户目录，凭据由系统加密，预检意图和结果按窗口、账号、店铺及任务分开保留。两端的发布记录由 `account-journal.js`、`listing-receipts.js` 管理 |
+| 服务端 | `remote-control/` | 独立 Python 中转和 SQLite 任务库。受控派单、结果与经营上报仅接原有通道。Mac 按各窗口绑定使用中转，单独记录任务与回执 |
+| 构建 | `scripts/build-ui.cjs`、`scripts/build.cjs`、`scripts/mac/` | 共享页面和预加载脚本，Windows 仍带原有引擎，Mac 打包 arm64 Electron、图标、预检入口、发布子进程及本机引擎 |
 | 验收 | `tests/architecture-boundaries.test.js`、`tests/listing-ui.test.js`、`tests/mac/` | 检查真实依赖图、原界面交互、跨店隔离、丢回执、断网重启、实物包与回退。模拟用例不进入用户应用 |
 
 ### 两条执行路径
 
 - Windows 沿用下文的任务流。程序文件名、工作区标识、原数据根目录和看门狗路径维持兼容。对外显示名称独立于安装标识。
-- Mac 选择比特窗口 → 读取登录和授权店铺 → 连接商品库 → 选分组、模板、数量、上架方式 → 逐店预检和记录。预检不会启动真正的上架进程。
+- Mac 选择比特窗口 → 读取登录和授权店铺 → 连接商品库 → 选分组、模板、数量、上架方式 → 逐店预检和记录。预检不会提交商品。具备发布能力时，手动提交和已配对窗口的 AI 任务沿用下方任务流。
 - 登录、授权、库存、图片等跨进程结果必须保留账号、窗口和店铺归属。共享代码只定义请求或解释结果。浏览器控制、网络、磁盘写入各归所属进程和适配器。
 
-详见 [Mac 预检与回退](mac-preview.md)。
+详见 [Mac 使用与回退](mac-preview.md)。
 
 ## Windows 数据流
 

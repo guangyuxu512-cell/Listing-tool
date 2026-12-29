@@ -1,6 +1,6 @@
 # 思余上架
 
-Windows 版本读取 [package.json](package.json)，Apple 芯片 Mac 的预检版读取 [独立版本配置](scripts/mac/package.json)。两端使用同一套界面，分别保存本机状态。见 [目录与模块边界](docs/architecture.md) 和 [Mac 构建、预检与回退](docs/mac-preview.md)。
+Windows 版本读取 [package.json](package.json)，Apple 芯片 Mac 版读取 [独立版本配置](scripts/mac/package.json)。两端使用同一套界面，分别保存本机状态。见 [目录与模块边界](docs/architecture.md) 和 [Mac 构建、预检与回退](docs/mac-preview.md)。
 
 使用方法见 [使用说明](使用说明.md)，远程任务接口见 [接口说明](remote-control/接口说明.md)，回执、经营汇总和溯源接口见 [上架回执与溯源](remote-control/上架回执与溯源.md)，AI 换图和分批派单见 [上架资料包](remote-control/上架资料包.md)。
 
