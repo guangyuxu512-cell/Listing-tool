@@ -263,12 +263,17 @@ class ScopedAccess:
     def authorize(self, raw, permission, window_id=None):
         if not clean_string(raw, 128):
             raise ApiError(401, '未授权')
+        access = None
+        if raw.startswith("syai_"):
+            from unified_access import unified_access
+            access = unified_access(raw)
         now = int(self.store.now())
         with self.store.connection() as db:
-            row = db.execute('SELECT * FROM listing_access_tokens WHERE token_hash=?', (digest(raw),)).fetchone()
-            if not row or not row['enabled'] or row['revoked_at'] is not None or (row['expires_at'] is not None and row['expires_at'] <= now):
-                raise ApiError(401, '令牌已失效')
-            access = self._view(row)
+            if access is None:
+                row = db.execute('SELECT * FROM listing_access_tokens WHERE token_hash=?', (digest(raw),)).fetchone()
+                if not row or not row['enabled'] or row['revoked_at'] is not None or (row['expires_at'] is not None and row['expires_at'] <= now):
+                    raise ApiError(401, '令牌已失效')
+                access = self._view(row)
             if permission not in access['permissions']:
                 raise ApiError(403, '没有此操作权限')
             if window_id is None:
