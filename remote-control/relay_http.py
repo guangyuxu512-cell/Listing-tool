@@ -207,10 +207,12 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 except ValueError:raise ApiError(400,'查询参数无效') from None
                 return 200,receipts.closure.read_events(workers,params),None
             if path.startswith(API+'/trace/') and receipts is not None:
-                if self.command=='GET' and path in (API+'/trace/receipts',API+'/trace/pending',API+'/trace/ledger'):
+                if self.command=='GET' and path in (API+'/trace/receipts',API+'/trace/pending',API+'/trace/ledger',API+'/trace/shop-bindings'):
                     workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'read')
                     try:params=parse_qs(url.query,keep_blank_values=True,max_num_fields=10)
                     except ValueError:raise ApiError(400,'查询参数无效') from None
+                    if path==API+'/trace/shop-bindings':
+                        return 200,receipts.active_shop(workers,params),None
                     if path==API+'/trace/ledger':
                         return 200,receipts.ledger_page(workers,params),None
                     return 200,receipts.query(workers,params,pending=path.endswith('/pending')),None

@@ -159,6 +159,21 @@ class ReceiptStore:
         enqueue_reporting(db, row)
         return "saved"
 
+    def active_shop(self, workers, params):
+        """Resolve the existing binding only inside the reader's active library scope."""
+        if set(params) != {"libraryBase", "jstShopId"} or any(len(v) != 1 for v in params.values()):
+            raise ApiError(400, "请提供唯一的商品库和聚水潭店铺")
+        shop = params["jstShopId"][0]
+        base = library_base(params["libraryBase"][0])
+        if not matches(SHOP_ID, shop):
+            raise ApiError(400, "店铺标识无效")
+        if not any(self.policy.allows_principal(workers, worker, base, shop)
+                   and self.policy.allows_new(worker, base, shop) for worker in workers):
+            raise ApiError(403, "店铺不在当前授权内")
+        with self.relay.connection() as db:
+            row = db.execute("SELECT platform_shop_id FROM listing_trace_shops WHERE shop_id=?", (shop,)).fetchone()
+        return {"jstShopId": shop, "platformShopId": row["platform_shop_id"] if row else None}
+
     def bind_shop(self, workers, body):
         fields = {"workerId", "libraryBase", "jstShopId", "platformShopId", "evidenceType",
                   "evidenceRef", "observedAt"}

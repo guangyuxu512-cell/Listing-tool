@@ -42,6 +42,23 @@ class AutomaticReceiptScopesTests(unittest.TestCase):
         self.store.heartbeat(self.worker, {'profileId': 'c' * 32, 'catalog': {'libraryBase': base,
             'shops': [{'id': shop, 'name': '测试店', 'enabled': True} for shop in shops]}})
 
+    def test_pricing_lookup_requires_actual_active_shop_and_reader(self):
+        self.sync(['12','13'])
+        params = {'libraryBase':[LIBRARY], 'jstShopId':['12']}
+        readers = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        narrow = self.policy.authenticate('Bearer ' + self.narrow, 'read')
+        self.assertIsNone(self.receipts.active_shop(readers, params)['platformShopId'])
+        with self.store.connection() as db:
+            db.execute("INSERT INTO listing_trace_shops VALUES(?,?,?,?)", ('12','9012','fixture',1))
+        self.assertEqual(self.receipts.active_shop(readers, params), {'jstShopId':'12','platformShopId':'9012'})
+        with self.assertRaises(ApiError):
+            self.receipts.active_shop(narrow, params)
+        with self.assertRaises(ApiError):
+            self.receipts.active_shop(readers, dict(params, libraryBase=[OTHER_LIBRARY]))
+        self.sync(['13'])
+        with self.assertRaises(ApiError):
+            self.receipts.active_shop(readers, params)
+
     def test_new_window_receipts_and_explicitly_authorized_reader(self):
         self.assertFalse(self.policy.allows_new(self.child['workerId'], LIBRARY, '12'))
         self.sync(['12', '13'])
