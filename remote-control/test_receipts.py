@@ -122,6 +122,151 @@ class ReceiptTests(unittest.TestCase):
             **({"candidates": {GROUP: candidates}} if candidates else {})})
         return task["taskId"]
 
+    def test_parallel_final_write_guard_and_recovery(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        worker=self.workers[0]
+        def send(action, body):
+            return self.http("POST","/worker/carriers/"+action,worker["workerToken"],body)
+        common={"profileId":worker["profileId"],"accountHash":"a"*64}
+        product="manual:12012345"
+        listing={"libraryBase":LIBRARY,"shopId":"11","productId":product,"allowRepeat":False}
+        def reserve(n):
+            code,result=send("claim",dict(common,carrierHash=f"{n:064x}"))
+            self.assertEqual(code,200)
+            return dict(common,leaseId=result["leaseId"])
+        with self.relay.connection() as db:
+            db.execute("INSERT INTO listing_trace_shops VALUES('11','888','proof','2025-01-01')")
+            db.execute("INSERT INTO listing_trace_products VALUES('888','9001',?,'manual:12345678')",(LIBRARY,))
+        leases=[reserve(n) for n in range(10)]
+        barrier=Barrier(8)
+        def start(lease):
+            barrier.wait()
+            return send("writing",dict(lease,listing=listing))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results=list(pool.map(start,leases[:8]))
+        self.assertEqual(results.count((200,{"ok":True})),1)
+        self.assertEqual(results.count((200,{"ok":False,"existing":True})),7)
+        active=leases[results.index((200,{"ok":True}))]
+        self.assertEqual(send("writing",dict(active,listing=listing))[0],409)
+        self.assertEqual(send("writing",dict(leases[8],listing=dict(listing,shopId="12"))),(200,{"ok":True}))
+        self.assertEqual(send("release",dict(active,confirmed=False))[1]["released"],False)
+        self.assertFalse(send("writing",dict(leases[9],listing=dict(listing,allowRepeat=True)))[1]["ok"])
+        self.assertTrue(send("release",dict(active,confirmed=True))[1]["released"])
+        self.assertFalse(send("writing",dict(leases[9],listing=dict(listing,productId="manual:12345678")))[1]["ok"])
+        self.assertEqual(send("writing",dict(leases[9],listing=dict(listing,shopId="54")))[0],403)
+        self.assertEqual(send("writing",dict(leases[9],listing=listing)),(200,{"ok":True}))
+        # A receipt arriving after preview must still prevent writing once the lease is gone.
+        self.assertEqual(self.push([entry(product=product,sale=2)])[0],200)
+        self.assertTrue(send("release",dict(leases[9],confirmed=True))[1]["released"])
+        self.assertFalse(send("writing",dict(reserve(42),listing=listing))[1]["ok"])
+        # Success was persisted locally but the desktop outbox has not yet reached the relay.
+        other = dict(listing, shopId="12")
+        self.assertTrue(send("release",dict(leases[8],confirmed=True,succeeded=True))[1]["released"])
+        self.assertFalse(send("writing",dict(reserve(43),listing=other))[1]["ok"])
+        retry=reserve(44)
+        self.assertTrue(send("writing",dict(retry,listing=dict(other,allowRepeat=True)))[1]["ok"])
+        self.assertTrue(send("release",dict(retry,confirmed=True))[1]["released"])
+        self.assertFalse(send("writing",dict(reserve(45),listing=other))[1]["ok"])
+
+    def test_shop_history_unifies_ordinary_and_receipts_without_writing(self):
+        from scoped_access import ScopedAccess
+        owner = self.workers[0]
+        window = owner["workerId"]
+        ids = ["manual:" + str(12000000+i) for i in range(8)]
+        catalog = {"libraryBase": LIBRARY, "shops": [{"id": shop, "name": shop} for shop in ("11","12","33")]}
+        self.assertEqual(200, self.http("POST", "/worker/heartbeat", owner["workerToken"],
+            {"profileId": owner["profileId"], "catalog": catalog})[0])
+        rows = [entry(product=ids[0], sale=2), entry(product=ids[1], sale=1),
+                entry(product=ids[2], state="unconfirmed"), entry(product=ids[3], state="failed"),
+                entry(product=ids[4], sale=0), entry(product=ids[5], shop="12", sale=2)]
+        self.assertEqual(200, self.push(rows)[0])
+        self.assertEqual(200, self.push(rows)[0])
+        with self.relay.connection() as db:
+            db.executemany("INSERT INTO listing_outcomes VALUES('11',?,?,?,1)",
+                           [(ids[6],"success","a"*32),(ids[7],"uncertain","b"*32)])
+        body = {"shopId":"11","productIds":ids}
+        ordinary = dict(body, profileId=owner["profileId"])
+        for query in (ordinary, dict(ordinary, libraryBase=LIBRARY)):
+            code, result = self.http("POST", "/worker/listing-history", owner["workerToken"], query)
+            self.assertEqual(200, code)
+            self.assertEqual([i["productId"] for i in result["items"]], [ids[i] for i in (0,1,2,4,6,7)])
+        auth = ScopedAccess(self.relay)
+        def issue(perm):
+            return auth.create({"name":"历史核验", "permissions":[perm], "windowIds":[window], "expiresAt":None})["token"]
+        key = issue("task.read")
+        route = "/windows/" + window + "/listing-history"
+        code, reply = self.http("POST", route, key, body)
+        self.assertEqual(200, code)
+        via_library=dict(body,libraryBase=LIBRARY,windowId=window)
+        self.assertEqual((200,reply),self.http("POST","/trace/shop-history",self.read,via_library))
+        self.assertEqual(403,self.http("POST","/trace/shop-history",self.read,dict(via_library,libraryBase=OTHER_LIBRARY))[0])
+        self.assertNotEqual(200,self.http("POST","/trace/shop-history",key,via_library)[0])
+        self.assertEqual([i["state"] for i in reply["items"]], ["warehouse_saved","draft_saved","uncertain",
+                         "failed","success","no_record","success","uncertain"])
+        code, other = self.http("POST",route,key,dict(body,shopId="12"))
+        self.assertEqual(200,code)
+        self.assertEqual([i["productId"] for i in other["items"] if i["state"]!="no_record"],[ids[5]])
+        self.assertEqual(403,self.http("POST",route,key,dict(body,shopId="33"))[0])
+        self.assertEqual(403,self.http("POST",route,key,dict(body,shopId="13"))[0])
+        self.assertEqual(403,self.http("POST",route,issue("window.read"),body)[0])
+        self.assertEqual(403,self.http("POST",route.replace(window,self.workers[1]["workerId"]),key,body)[0])
+        self.assertEqual(400,self.http("POST",route,key,dict(body,libraryBase=OTHER_LIBRARY))[0])
+        with self.relay.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM listing_receipts").fetchone()[0],6)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],0)
+
+    def test_legacy_and_new_records_across_three_windows_and_fourteen_shops(self):
+        # Synthetic counts only. No production IDs, ledger rows or live shop operations.
+        ids = [f"manual:{17000000+i}" for i in range(367)]
+        owners = {str(start+i): self.workers[index]
+                  for start, index, size in [(11,0,6),(31,2,3),(51,4,5)] for i in range(size)}
+        for index in (0,2,4):
+            worker = self.workers[index]
+            catalog = dict(libraryBase=LIBRARY, shops=[dict(id=k,name=k) for k,v in owners.items() if v is worker])
+            self.assertEqual(self.http("POST","/worker/heartbeat",worker["workerToken"],
+                dict(profileId=worker["profileId"],catalog=catalog))[0],200)
+        saved = {"11":range(281),"12":range(13,297),"31":range(297,320),"51":[320]}
+        legacy = {"11":range(241),"12":range(13,297),"31":range(297,310)}
+        expected = {(shop,ids[i]): "draft_saved" if shop=="51" else "warehouse_saved"
+                    for shop,products in saved.items() for i in products}
+        expected.update({("52",pid):"failed" for pid in ids[:137]})
+        for shop, worker in owners.items():
+            rows = [entry(product=pid,shop=shop,sale=1 if state=="draft_saved" else 2,
+                          state="failed" if state=="failed" else "vendor_success")
+                    for (sid,pid),state in expected.items() if sid==shop]
+            for offset in range(0,len(rows),90):
+                chunk = rows[offset:offset+90]
+                for status in ("saved","duplicate"):
+                    code, result = self.push(chunk,worker=worker)
+                    self.assertEqual(200,code)
+                    self.assertEqual([status]*len(chunk),[item["status"] for item in result["items"]])
+        old = {(shop,ids[i]):"success" for shop,products in legacy.items() for i in products}
+        extra = {(shop,ids[i]):"success" for shop,i in [("11",321),("12",321),("31",322),("31",323),("31",324)]}
+        extra.update({("53",pid):"uncertain" for pid in ids[325:329]})
+        old.update(extra)
+        expected.update(extra)
+        with self.relay.connection() as db:
+            db.executemany("INSERT INTO listing_outcomes VALUES(?,?,?,?,1)",
+                           [(shop,pid,state,uuid4().hex) for (shop,pid),state in old.items()])
+        counts = Counter()
+        for shop, worker in owners.items():
+            query = dict(shopId=shop,productIds=ids)
+            code, view = self.http("POST","/trace/shop-history",self.read,
+                                   dict(query,windowId=worker["workerId"],libraryBase=LIBRARY))
+            self.assertEqual(200,code)
+            self.assertEqual([dict(productId=p,state=expected.get((shop,p),"no_record")) for p in ids],view["items"])
+            counts.update(row["state"] for row in view["items"])
+            code, compact = self.http("POST","/worker/listing-history",worker["workerToken"],
+                                      dict(query,profileId=worker["profileId"],libraryBase=LIBRARY))
+            self.assertEqual(200,code)
+            self.assertEqual([dict(productId=p,state="uncertain" if expected[shop,p]=="uncertain" else "success")
+                              for p in ids if expected.get((shop,p)) not in (None,"failed")],compact["items"])
+        self.assertEqual(counts,dict(warehouse_saved=588,draft_saved=1,success=5,uncertain=4,failed=137,no_record=4403))
+        with self.relay.connection() as db:
+            self.assertEqual(726,db.execute("SELECT count(*) FROM listing_receipts").fetchone()[0])
+            self.assertEqual(0,db.execute("SELECT count(*) FROM tasks").fetchone()[0])
+
     def test_ledger_cursor_keeps_first_sequence_and_authority(self):
         first = entry(state="unconfirmed")
         self.assertEqual(self.put(first), ["saved"])

@@ -86,6 +86,8 @@ class ListingClosure:
                     sequence INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
                     worker_id TEXT NOT NULL, library_base TEXT NOT NULL, shop_id TEXT NOT NULL, body TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS closure_pending_product
+                    ON listing_closure_attempts(library_base,shop_id,product_id) WHERE outcome='pending' AND revision=0;
                 CREATE INDEX IF NOT EXISTS closure_events_library ON listing_closure_events(library_base,sequence);
             """)
 

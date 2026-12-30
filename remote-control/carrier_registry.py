@@ -13,6 +13,12 @@ def create_tables(db):
       worker_id TEXT NOT NULL REFERENCES workers(id), lease_id TEXT UNIQUE NOT NULL,
       stage TEXT NOT NULL CHECK(stage IN ('reserved','writing')),
       expires_at INTEGER, updated_at INTEGER NOT NULL)''')
+    # One reference to the existing write lease, not an independent timer or task.
+    db.execute("""CREATE TABLE IF NOT EXISTS listing_writes_v1(
+      library_base TEXT NOT NULL, shop_id TEXT NOT NULL, product_id TEXT NOT NULL,
+      lease_id TEXT UNIQUE REFERENCES carrier_reservations(lease_id) ON DELETE CASCADE,
+      succeeded INTEGER NOT NULL DEFAULT 0 CHECK (lease_id IS NOT NULL OR succeeded=1),
+      PRIMARY KEY(library_base,shop_id,product_id))""")
 
 
 class CarrierRegistry:
@@ -66,16 +72,29 @@ class CarrierRegistry:
         return {'ok':True}
 
     def mark_writing(self,worker,body):
-        self.validate(body,{'profileId','accountHash','leaseId'})
+        keys={'profileId','accountHash','leaseId'}
+        scoped=isinstance(body,dict) and 'listing' in body
+        self.validate(body,keys|{'listing'} if scoped else keys)
         now=int(self.store.now())
         with self.store.connection() as db:
-            db.execute('BEGIN IMMEDIATE');self._lease(db,worker,body,now)
+            db.execute('BEGIN IMMEDIATE')
+            lease=self._lease(db,worker,body,now)
+            if scoped:
+                if lease['stage']!='reserved':
+                    self.invalid(409,'该次提交已进入写入，请核对原结果')
+                if not self.store.begin_listing(db,worker,body['leaseId'],body['listing']):
+                    return {'ok':False,'existing':True}
             db.execute("UPDATE carrier_reservations SET stage='writing',expires_at=NULL,updated_at=? WHERE lease_id=?",
                        (now,body['leaseId']))
         return {'ok':True}
 
     def release(self,worker,body):
-        self.validate(body,{'profileId','accountHash','leaseId','confirmed'})
+        keys={'profileId','accountHash','leaseId','confirmed'}
+        if isinstance(body,dict) and 'succeeded' in body:
+            keys.add('succeeded')
+            if body['succeeded'] is not True or body.get('confirmed') is not True:
+                self.invalid(400,'上架结果状态无效')
+        self.validate(body,keys)
         if type(body['confirmed']) is not bool:self.invalid(400,'资料结果状态无效')
         now=int(self.store.now())
         with self.store.connection() as db:
@@ -86,5 +105,10 @@ class CarrierRegistry:
                 self.invalid(403,'资料占用不属于当前窗口')
             if row['stage']=='writing' and not body['confirmed']:
                 return {'released':False,'pending':True}
+            # The desktop receipt may arrive after release. Keep one scoped fact across
+            # that gap, with no account, group or additional ledger event.
+            if row['stage']=='writing':
+                db.execute("""UPDATE listing_writes_v1 SET succeeded=1,lease_id=NULL
+                    WHERE lease_id=? AND (succeeded=1 OR ?=1)""",(body['leaseId'],int(body.get('succeeded',False))))
             db.execute('DELETE FROM carrier_reservations WHERE lease_id=?',(body['leaseId'],))
         return {'released':True}

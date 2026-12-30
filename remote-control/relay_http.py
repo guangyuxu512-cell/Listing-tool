@@ -147,12 +147,16 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 permission=None
                 if method=='GET' and suffix=='/catalog':permission='window.read'
                 elif method=='GET' and (suffix=='/tasks' or re.fullmatch(r'/tasks/[a-f0-9]{32}',suffix)):permission='task.read'
+                elif method=='POST' and suffix=='/listing-history':permission='task.read'
                 elif method=='POST' and suffix in ('/tasks','/tasks/batch'):permission='task.create'
                 elif method=='POST' and re.fullmatch(r'/tasks/[a-f0-9]{32}/(stop|cancel)',suffix):permission='task.stop'
                 elif method=='GET' and re.fullmatch(r'/packages/[a-f0-9]{64}',suffix):permission='package.read'
                 elif method=='POST' and suffix in ('/packages','/assets'):permission='package.write'
                 if not permission:raise ApiError(404,'接口不存在')
                 self.scoped_worker=scoped.authorize(self.bearer(),permission,window_path.group(1))
+                if suffix=='/listing-history':
+                    return 200,store.listing_history(self.scoped_worker,self.body(),
+                        policy=receipts.policy if receipts else None,for_ai=True),None
                 path=API+suffix
             if self.command=='GET' and path==API+'/health':return 200,{'ok':True},None
             if packages is not None:
@@ -188,6 +192,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                 heartbeat=store.heartbeat(self.auth('worker'),self.body())
                 if receipts is not None:
                     heartbeat['closureVersion']=1
+                    heartbeat['listingHistoryVersion']=1
                 if packages is not None:
                     heartbeat['listingPackageVersion']=1
                 heartbeat['scopedCatalogVersion']=1
@@ -216,6 +221,9 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     if path==API+'/trace/ledger':
                         return 200,receipts.ledger_page(workers,params),None
                     return 200,receipts.query(workers,params,pending=path.endswith('/pending')),None
+                if self.command=='POST' and path==API+'/trace/shop-history':
+                    workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'read')
+                    return 200,receipts.shop_history(workers,self.body()),None
                 if self.command=='POST' and path==API+'/trace/shop-bindings':
                     workers=receipts.policy.authenticate(self.headers.get('Authorization',''),'bind')
                     return 200,receipts.bind_shop(workers,self.body()),None

@@ -492,38 +492,109 @@ class Store:
                 self._record_outcomes(db,task_id,view['results'],now)
             return view
 
-    def listing_history(self,worker,body,*,policy=None):
-        required={'profileId','shopId','productIds'}
-        if not isinstance(body,dict) or not required<=set(body) or set(body)-required-{'libraryBase'}:
+    def listing_history(self,worker,body,*,policy=None,for_ai=False,expected_base=None):
+        """Unify local/remote, old/current windows and ordinary/exact assignments.
+        Missing evidence never proves that the product was not sold on the platform.
+        """
+        required={'shopId','productIds'} if for_ai else {'profileId','shopId','productIds'}
+        allowed=required if for_ai else required|{'libraryBase'}
+        if not isinstance(body,dict) or not required<=set(body)<=allowed:
             raise ApiError(400,'上架记录查询格式无效')
         shop,products=body['shopId'],body['productIds']
-        if not isinstance(shop,str) or not re.fullmatch(r'\d{1,32}',shop) or not isinstance(products,list) or \
+        if not isinstance(shop,str) or not re.fullmatch(r'[0-9]{1,32}',shop) or not isinstance(products,list) or \
            not 1<=len(products)<=1000 or any(not isinstance(item,str) or not PRODUCT_ID.fullmatch(item) for item in products):
             raise ApiError(400,'上架记录查询格式无效')
+        products=list(dict.fromkeys(products))
         with self.connection() as db:
-            self._check_worker(db,worker,body['profileId'])
-            placeholders=','.join('?' for _ in products)
-            if 'libraryBase' in body:
-                from receipt_contract import library_base
-                base=library_base(body['libraryBase'])
-                if not policy or not policy.allows(worker['id'],base,shop):
-                    raise ApiError(403,'没有该商品库或店铺的回执范围')
-                rows=db.execute(f"""WITH prior(product_id,uncertain) AS (
-                    SELECT product_id,json_extract(body,'$.status')='unconfirmed' FROM listing_receipts
-                    WHERE library_base=? AND shop_id=? AND product_id IN ({placeholders})
-                      AND (json_extract(body,'$.status')='vendor_success' OR
-                        (json_extract(body,'$.status')='unconfirmed' AND
-                          json_extract(body,'$.reasonCode') NOT IN ('carrier_waiting','existing_listing_pending')))
-                    UNION ALL
-                    SELECT product_id,1 FROM listing_closure_attempts
-                    WHERE library_base=? AND shop_id=? AND product_id IN ({placeholders})
-                      AND outcome='pending' AND revision=0)
-                    SELECT product_id,CASE WHEN MAX(uncertain) THEN 'uncertain' ELSE 'success' END AS state
-                    FROM prior GROUP BY product_id""", [base,shop,*products,base,shop,*products]).fetchall()
+            db.execute("BEGIN")
+            current=self._check_worker(db,worker,worker['profile_id'] if for_ai else body['profileId'])
+            catalog=json.loads(current['catalog'])
+            base=catalog.get('libraryBase') if policy else None
+            if for_ai:
+                if not base or (expected_base and expected_base!=base) or not any(s['id']==shop and s['enabled'] for s in catalog.get('shops',[])) or \
+                   not policy.allows_new(worker['id'],base,shop):
+                    raise ApiError(403,'没有此窗口的商品库或店铺权限')
             else:
-                rows=db.execute(f'SELECT product_id,state FROM listing_outcomes WHERE shop_id=? AND product_id IN ({placeholders})',
-                                [shop,*products]).fetchall()
-            return {'items':[{'productId':row['product_id'],'state':row['state']} for row in rows]}
+                if 'libraryBase' in body:
+                    from receipt_contract import library_base
+                    base=library_base(body['libraryBase'])
+                if not base and policy:
+                    scopes=[key for key,shops in policy.scopes(worker['id']).items() if shop in shops]
+                    if len(scopes)>1:raise ApiError(409,'请指定当前商品库')
+                    if scopes:base=scopes[0]
+                if base and (not policy or not policy.allows(worker['id'],base,shop)):
+                    raise ApiError(403,'没有该商品库或店铺的回执范围')
+            states=self._listing_evidence(db,base,shop,products)
+        if for_ai:
+            return {'shopId':shop,'items':[{'productId':p,'state':states.get(p,'no_record')} for p in products]}
+        return {'items':[{'productId':p,'state':'uncertain' if states[p]=='uncertain' else 'success'}
+                         for p in products if states.get(p) not in (None,'failed')]}
+
+    def begin_listing(self,db,worker,lease,listing):
+        from receipt_contract import library_base
+        if not isinstance(listing,dict) or set(listing)!={'libraryBase','shopId','productId','allowRepeat'}:
+            raise ApiError(400,'上架核对信息无效')
+        base=library_base(listing['libraryBase'])
+        shop,product,repeat=listing['shopId'],listing['productId'],listing['allowRepeat']
+        if not isinstance(shop,str) or not re.fullmatch(r'[0-9]{1,32}',shop) or type(repeat) is not bool or \
+           not isinstance(product,str) or not PRODUCT_ID.fullmatch(product):
+            raise ApiError(400,'上架核对信息无效')
+        if not self.closure or not self.closure.policy.allows_new(worker['id'],base,shop):
+            raise ApiError(403,'此窗口未授权该商品库或店铺')
+        state=self._listing_evidence(db,base,shop,[product]).get(product)
+        if state not in (None,'failed') and (not repeat or state=='uncertain'):
+            return False
+        db.execute("""INSERT INTO listing_writes_v1(library_base,shop_id,product_id,lease_id)
+            VALUES(?,?,?,?) ON CONFLICT(library_base,shop_id,product_id)
+            DO UPDATE SET lease_id=excluded.lease_id""",(base,shop,product,lease))
+        return True
+
+    @staticmethod
+    def _listing_evidence(db,base,shop,products):
+        slots=','.join('?' for _ in products)
+        states={}
+        priority={'failed':1,'success':2,'draft_saved':3,'warehouse_saved':4,'published':5,'uncertain':6}
+        def add(product,state):
+            if priority[state]>priority.get(states.get(product),0):states[product]=state
+
+        # Only a receipt for the very same submission can supersede its provisional outcome.
+        reconciled=set()
+        if base:
+            rows=db.execute(f"""SELECT product_id,remote_task_id,outcome,json_extract(body,'$.status'),
+                                   json_extract(body,'$.reasonCode') FROM listing_receipts
+                 WHERE library_base=? AND shop_id=? AND product_id IN ({slots})""",[base,shop,*products])
+            for product,task,outcome,status,reason in rows:
+                if status=='vendor_success':
+                    add(product,'success' if outcome=='pending' else outcome)
+                elif status=='failed':
+                    add(product,'failed')
+                elif reason not in ('carrier_waiting','existing_listing_pending'):
+                    add(product,'uncertain')
+                if task:reconciled.add((product,task))
+            for product, in db.execute(f"""SELECT product_id FROM listing_closure_attempts
+                    WHERE library_base=? AND shop_id=? AND product_id IN ({slots})
+                    AND outcome='pending' AND revision=0""",[base,shop,*products]):
+                add(product,'uncertain')
+            for product,lease in db.execute(f"""SELECT product_id,lease_id FROM listing_writes_v1
+                    WHERE library_base=? AND shop_id=? AND product_id IN ({slots})""",[base,shop,*products]):
+                add(product,'uncertain' if lease else 'success')
+            for product, in db.execute(f"""SELECT product_id FROM listing_trace_products
+                    WHERE library_base=? AND platform_shop_id=(
+                        SELECT platform_shop_id FROM listing_trace_shops WHERE shop_id=?)
+                    AND product_id IN ({slots})""",[base,shop,*products]):
+                add(product,'success')
+        # Legacy records have no library field. Keep them by exact JST shop and
+        # library product ID, never by name, group, seller offer or source Douyin ID.
+        rows=db.execute(f"""SELECT o.product_id,o.state,o.task_id,
+                       coalesce(json_extract(t.payload,'$.closure.libraryBase'),
+                                json_extract(t.payload,'$.expectedLibraryBase'))
+                       FROM listing_outcomes o LEFT JOIN tasks t ON t.id=o.task_id
+                       WHERE o.shop_id=? AND o.product_id IN ({slots})""",[shop,*products])
+        for product,state,task,source in rows:
+            if base and source and source!=base:continue
+            if state=='uncertain' and (product,task) in reconciled:continue
+            add(product,state)
+        return states
 
     def acknowledge(self,task_id):
         if not HEX_ID.fullmatch(task_id): raise ApiError(404,'任务不存在')
