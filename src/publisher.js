@@ -147,7 +147,7 @@ export class PublisherRunner {
     const log=listingLog(this.job,record);
     const prepared=await prepareListing({log,cloud:this.cloud,api:this.api,auth:this.auth,fetcher:this.fetcher,engine:this.engine,
       template:this.template,metadataCache:this.metadataCache,mediaCache:this.mediaCache,signal:this.stopSignal.signal,
-      isStopped:()=>this.stopRequested,target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
+      isStopped:()=>this.stopRequested,target,report,detail,snapshot,shopPricing:record.shopPricing,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
     await confirmListingSource({cloud:this.cloud,target,record,signal:this.stopSignal.signal});
     return submitListing({log,api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
       save:()=>this.save(),isStopped:()=>this.stopRequested,now:()=>this.now(),sleep:ms=>this.sleep(ms),

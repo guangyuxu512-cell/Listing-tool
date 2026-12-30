@@ -32,7 +32,7 @@ export class ListingInspector {
       const cached=this.forceFresh.has(id)?null:await productSnapshot?.(id);
       return cached?.[field]??cloud[field==='snapshot'?'edit':'detail'](id,{signal});
     };
-    this.cachedCloud={categoryTree:(...args)=>cloud.categoryTree(...args),skuPlan:(...args)=>cloud.skuPlan(...args),
+    this.cachedCloud={listingQuote:(id,shop)=>cloud.listingQuote(id,shop,{signal}),categoryTree:(...args)=>cloud.categoryTree(...args),skuPlan:(...args)=>cloud.skuPlan(...args),
       detail:id=>{if(!this.detailCache.has(id))this.detailCache.set(id,read(id,'detail'));return this.detailCache.get(id);},
       edit:id=>{if(!this.editCache.has(id))this.editCache.set(id,read(id,'snapshot'));return this.editCache.get(id);}};
   }
@@ -70,7 +70,7 @@ export class ListingInspector {
       const previous=past||await this.past(target,productId);
       const hasReady=previous.rows.some(row=>String(row?.productId)===String(productId)&&row?.stage==='check'&&row?.status==='ready');
       const snapshot=hasReady?await this.cachedCloud.edit(productId):undefined;
-      const existing=cachedCheck(previous.rows,{productId,shopId:target.shop.id,groupId:target.groupId,
+      const existing=!snapshot?.costVersion && cachedCheck(previous.rows,{productId,shopId:target.shop.id,groupId:target.groupId,
         accountKey:this.auth.accountKey,snapshot});
       const report=existing||await this.checkFresh(target,productId,{past:previous,notify:false,applyHistory:false});
       // Reuse the product's pass, but refresh old/untrusted supplier fields once
@@ -185,6 +185,10 @@ export class ListingInspector {
       if(isVendorFatal(error)||error?.code==='STOPPED')throw error;
       report=await failedCheckReport({productId,groupId:target.groupId,message:this.formatError(error),
         detailCache:this.detailCache,editCache:this.editCache});
+      if(error?.code==='SHOP_PRICING'){
+        report.shopPriced=true;
+        report.issueDetails=[{kind:'shop',code:'shop_pricing',tab:'sku',message:error.message}];
+      }
       if(error?.code==='package_source_changed')report.issueDetails[0].code=error.code;
     }
     const leaf=report.category?.at(-1)?.id;

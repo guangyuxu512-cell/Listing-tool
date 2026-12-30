@@ -1,3 +1,4 @@
+import {applyQuote,readShopPricing} from './shop-pricing.js';
 import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
 import {isVendorFatal} from './vendor-fatal.js';
@@ -107,6 +108,8 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
   ruleCache=new BatchCache(),sizeTemplateCache=new BatchCache(),
   vendor=null,sourceCache=new Map(),fetcher=fetch,listingPackage}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
+  const quote=await readShopPricing({cloud,detail,snapshot,shopId});
+  snapshot=applyQuote(snapshot,quote);
   detail=applyListingPackage(detail,listingPackage);
   let source=null,sourceIssue=null;
   if(detail?.product?.source_platform==='jushuitan'){
@@ -124,6 +127,7 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
     additional.push(fallback);detail=mergePlatformAttributes(detail,[fallback]);
   }
   const report=checkProduct(detail,snapshot,groupId);
+  if(quote)report.shopPriced=true;
   if(sourceIssue){report.issues.push(sourceIssue);report.issueDetails.push({kind:'platform',code:'supplier_forbidden',message:sourceIssue});}
   if(source?.sourceEvidence)report.sourceEvidence=source.sourceEvidence;
   if(additional.length)report.supplierAttributes=additional;

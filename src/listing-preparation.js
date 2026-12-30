@@ -1,3 +1,4 @@
+import {applyQuote,verifyPreparedPrices} from './shop-pricing.js';
 import {categoryProperties,listFreight} from './shops.js';
 import {safeId} from './identifiers.js';
 import {prepareProductMedia} from './product-media.js';
@@ -29,7 +30,7 @@ function brandName(detail){
 // Resolve shop-specific metadata and build a checked payload. This module does
 // not submit a product or write to the product library.
 export async function prepareListing({log,cloud,api,auth,fetcher,engine,template,metadataCache,mediaCache,signal,isStopped,
-  target,report,detail,snapshot,carrier,supplierSkus,requiresSupplier,saleType,usingPool}){
+  target,report,detail,snapshot,shopPricing,carrier,supplierSkus,requiresSupplier,saleType,usingPool}){
   const [store,freightData,channel]=await Promise.all([api.store(carrier,target.shop.id),
     metadataCache.get(['freight',target.shop.id],()=>listFreight(auth,target.shop.id,fetcher)),
     api.platform(carrier)]);
@@ -73,7 +74,8 @@ export async function prepareListing({log,cloud,api,auth,fetcher,engine,template
   ruleIssues.push(...attrs.issueDetails);
   if(ruleIssues.length)throw Object.assign(new Error(ruleIssues.map(issue=>issue.message).join('；')),{issueDetails:ruleIssues});
   detail=attrs.detail;
-  snapshot=skuPlan.snapshot;
+  // The SKU planner returns an unpriced library snapshot, even after a successful preflight.
+  snapshot=applyQuote(skuPlan.snapshot,shopPricing);
   const mainImageUrls=target.listingPackages?.[report.id]?.mainImageUrls;
   if(mainImageUrls)await checkPackageImageHosts(mainImageUrls,metadataCache);
   let threeFourImages;
@@ -117,5 +119,6 @@ export async function prepareListing({log,cloud,api,auth,fetcher,engine,template
   applySizeTemplate(payload,sizeTemplate);
   validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
     saleType,threeFourImages,afterSale:afterSale.value,sizeTemplate});
+  verifyPreparedPrices(payload,shopPricing);
   return {sourceBase,payload,category,brand,receiptSku:captureSkuInputs(skuCodeSnapshot,snapshot,payload)};
 }

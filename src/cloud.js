@@ -58,6 +58,9 @@ export class CloudClient {
   }
   async detail(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)),options); }
   async edit(id,options) { return this.get('/api/v1/products/' + encodeURIComponent(String(id)) + '/edit',options); }
+  async listingQuote(id,shopId,options) {
+    return this.get('/api/v1/products/'+encodeURIComponent(id)+'/listing-quote?'+new URLSearchParams({jstShopId:shopId}),options);
+  }
   async skuPlan(body,options) { return this.request('/api/v1/sku-rules/plan',body,options); }
 }
 
