@@ -150,6 +150,8 @@ export class PublisherRunner {
       isStopped:()=>this.stopRequested,target,report,detail,snapshot,shopPricing:record.shopPricing,carrier,supplierSkus,requiresSupplier,saleType,usingPool});
     await confirmListingSource({cloud:this.cloud,target,record,signal:this.stopSignal.signal});
     return submitListing({log,api:this.api,directory:this.directory,target,record,carrier,lease,...prepared,
+      listing:{libraryBase:this.cloud.base,shopId:String(target.shop.id),productId:String(report.id),
+        allowRepeat:this.allowRepeat&&!target.expectedVersions},
       save:()=>this.save(),isStopped:()=>this.stopRequested,now:()=>this.now(),sleep:ms=>this.sleep(ms),
       onProgress:message=>{if(message!==record.progressMessage){record.progressMessage=message;this.save();this.update(target);}}});
   }
@@ -161,6 +163,7 @@ export class PublisherRunner {
     try{return await this.runBatch(prepared,batch);}finally{batch.close();}
   }
   async runBatch(prepared,batch){
+    this.allowRepeat=prepared.allowRepeat===true;
     const {plan,results,saleType}=prepared;
     this.pendingLocks=prepared.pendingLocks||{unknown:false,keys:[]};
     this.carrierCandidates=Array.isArray(prepared.carrierCandidates)?prepared.carrierCandidates:[];
@@ -218,7 +221,7 @@ export class PublisherRunner {
       if(rejected){
         target={...target,expectedVersions:{...target.expectedVersions,[report.id]:rejected.productVersion}};
       }
-      if(target.blockedProductIds?.includes(report.id)){
+      if(target.blockedProductIds?.includes(report.id)||target.sharedBlockedProductIds?.includes(report.id)){
         record.status='deferred';record.message='已有上架记录，结果待核对';
         record.receiptProblemCode='existing_listing_pending';
         this.save();logSavedItem(log,record);this.update(target);batch.release(report.id);continue;
@@ -290,7 +293,7 @@ export class PublisherRunner {
         const safeToRetry=isVendorFatal(error) && !error?.uncertain &&
           (error?.beforeRequest===true || ['preparing','checking'].includes(record.status));
         record.status=error?.uncertain?'uncertain':(error?.code==='STOPPED'||this.stopRequested||safeToRetry)?'queued':
-          error?.code==='CARRIER_WAITING'?'deferred':'failed';record.message=safeMessage(error||new Error('上架失败'));
+          ['CARRIER_WAITING','existing_listing_pending'].includes(error?.code)?'deferred':'failed';record.message=safeMessage(error||new Error('上架失败'));
         if(error?.uncertain && record.carrier){
           const key=carrierKey(record.carrier);
           if(!this.pendingLocks.keys.includes(key))this.pendingLocks.keys.push(key);
@@ -312,7 +315,7 @@ export class PublisherRunner {
         this.save();
         if(lease.release){
           try {
-            await lease.release({hold:record.status==='uncertain'});
+            await lease.release({hold:record.status==='uncertain',...(record.status==='success'?{succeeded:true}:{})});
             if(record.status!=='uncertain'){delete record.carrierLeaseId;delete record.carrierReleasePending;}
           } catch {record.carrierReleasePending=true;deferUnreleased(record);}
           this.save();

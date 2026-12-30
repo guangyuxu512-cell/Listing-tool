@@ -16,7 +16,7 @@ export function snapshotResumePlan(prepared){
   const packaged=prepared.plan.some(target=>Object.hasOwn(target,'listingPackages'));
   const libraryBase=sourceLibrary(prepared);
   if(packaged&&!libraryBase)throw new Error('资料包任务的原商品库地址缺失');
-  return {version:packaged?2:1,...(packaged?{libraryBase}:{}),profileId:String(prepared.profileId||''),targets:prepared.plan.map(target=>({
+  return {version:packaged?2:1,...(prepared.allowRepeat===true?{allowRepeat:true}:{}),...(packaged?{libraryBase}:{}),profileId:String(prepared.profileId||''),targets:prepared.plan.map(target=>({
     shopId:String(target.shop.id),shopName:String(target.shop.name||''),groupId:String(target.groupId||''),
     freightId:String(target.freightId||''),productIds:target.productIds.map(String),...exactSelection(target)
   }))};
@@ -103,7 +103,7 @@ export function restoreResumePlan(job,profileId){
   }
   if(actual.size!==expected.size)throw new Error('原任务的商品记录不完整');
   const results=streamListingResults(plan);
-  const prepared={plan,results,saleType:job.saleType,accountKey:job.accountKey,profileId,streamChecks:true,
+  const prepared={plan,results,...(snapshot.allowRepeat===true?{allowRepeat:true}:{}),saleType:job.saleType,accountKey:job.accountKey,profileId,streamChecks:true,
     ...(packaged?{closure:{libraryBase:snapshot.libraryBase}}:{}),
     pendingTasks:job.pendingTasks||[],completedTasks:job.completedTasks||[],pendingLocks:{unknown:false,keys:[]}};
   // Validate membership before any platform request can be made.
@@ -115,7 +115,8 @@ export function restoreResumePlan(job,profileId){
 // queued product IDs would still permit a different freight template.
 export function validateResumeRoute(job,prepared){
   const original=restoreResumePlan(job,String(prepared?.profileId||''));
-  if(!original||prepared?.accountKey!==job.accountKey||prepared?.saleType!==job.saleType)
+  if(!original||prepared?.accountKey!==job.accountKey||prepared?.saleType!==job.saleType||
+    (original.allowRepeat===true)!==(prepared.allowRepeat===true))
     throw new Error('原任务的账号、窗口或上架方式不一致');
   if(original.closure&&sourceLibrary(prepared)!==original.closure.libraryBase)
     throw new Error('原资料包所属的商品库地址不一致');

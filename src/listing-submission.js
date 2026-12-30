@@ -9,7 +9,7 @@ const text=value=>String(value??'').trim();
 
 // Owns the platform write boundary: snapshot, update, verify and submit once.
 // A response that cannot be confirmed stays uncertain and is never replayed.
-export async function submitListing({log,api,directory,target,record,carrier,lease,sourceBase,payload,category,brand,receiptSku,
+export async function submitListing({log,api,directory,target,record,carrier,lease,listing,sourceBase,payload,category,brand,receiptSku,
   save,isStopped,now,sleep,onProgress}){
   const backupDir=path.join(directory,'backups');fs.mkdirSync(backupDir,{recursive:true});
   fs.writeFileSync(path.join(backupDir,randomUUID()+'.json'),JSON.stringify({carrier,source:clone(sourceBase)},null,2),
@@ -20,7 +20,7 @@ export async function submitListing({log,api,directory,target,record,carrier,lea
   update.categoryPropStr=JSON.stringify(update.newProductFormat||{});
   if(!carrier.id)update.id=null;
   record.status='upserting';save();
-  if(lease?.release?.beginWrite)await lease.release.beginWrite();
+  if(lease?.release?.beginWrite)await lease.release.beginWrite(listing);
   if(isStopped())throw Object.assign(new Error('已停止'),{code:'STOPPED'});
   await api.upsert(update);
   if(isStopped())throw Object.assign(new Error('已停止，尚未提交上架'),{code:'STOPPED'});

@@ -1000,3 +1000,28 @@ test('逐店定价：一店未设模板，其他两家照常使用自己的价�
     }
   }
 });
+
+
+test('提交前另一窗口已提交时只跳过该店，另一店可成功且回执在途仍防重',async()=>{
+  const {RemoteCarrierLock}=await import('../src/remote-carrier-lock.js');
+  const f=fixture(),seen=[],releases=[];
+  f.runner.cloud.base='https://library.example';
+  const client={
+    claimCarrier:async()=>({acquired:true,leaseId:'d'.repeat(32)}),
+    markCarrierWriting:async(_,body)=>{
+      seen.push(body.listing);
+      return body.listing.shopId==='1'?{ok:false,existing:true}:{ok:true};
+    },
+    releaseCarrier:async(_,body)=>{releases.push(body);return {released:true};}
+  };
+  const remote=new RemoteCarrierLock({client,token:'test',profileId:'a'.repeat(32),accountKey:'b'.repeat(64),checkListing:true});
+  f.runner.acquireCarrier=async key=>remote.acquire(key);
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(seen.map(i=>i.shopId).sort(),['1','2']);
+  assert.ok(seen.every(i=>i.libraryBase===f.runner.cloud.base&&i.productId===f.prepared.plan[0].productIds[0]&&!i.allowRepeat));
+  assert.deepEqual(job.tasks.map(t=>t.status),['deferred','success']);
+  assert.equal(job.tasks[0].receiptProblemCode,'existing_listing_pending');
+  assert.equal(f.stats().submits,1);
+  assert.equal(f.stats().writes,1);
+  assert.equal(releases.filter(r=>r.succeeded===true&&r.confirmed).length,1);
+});

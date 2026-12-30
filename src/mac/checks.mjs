@@ -29,15 +29,17 @@ export function createStoreChecks(directory,processPhoto,{download}={}){
         .filter(r=>r.request===item.id&&r.type==='preview').reverse().map(r=>row(item.shopId,r));
       return {status:item.status,error:item.message||'',tasks};
     },
-    async run({item,auth,cloud,fetcher,signal,onProgress}){
+    async run({item,auth,cloud,fetcher,signal,onProgress,completed=[],relatedPending=[],remoteHistory}){
       const ensureRunning=()=>{if(signal.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});};
       ensureRunning();
       if(!item.checkOnly||auth.accountKey!==item.accountKey||item.shopId!==item.target.shopId)
         throw new Error('店铺或账号发生变化');
       cloud=withRequestSignal(cloud,signal);
       const shops=await listShops(auth,fetcher);
-      const [target]=await selectListingPlan({targets:[item.target],shops,cloud,completed:[],relatedPending:[],
+      const plan=await selectListingPlan({targets:[item.target],shops,cloud,completed,relatedPending,remoteHistory,
         readFreight:id=>listFreight(auth,id,fetcher),allowRepeat:item.allowRepeat,ensureRunning});
+      if(!plan)throw new Error('该店已有未确认的提交，请先核实原任务');
+      const [target]=plan;
       const inspector=new ListingInspector({cloud,auth,vendor:new VendorApi(auth,fetcher,undefined,{readOnly:true}),fetcher,signal,cancelled:()=>signal.aborted});
       const tasks=[];
       async function check(target,product,options){

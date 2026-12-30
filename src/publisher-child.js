@@ -40,12 +40,12 @@ function acquireCarrierWith(type,key,signal){
     if(value==null)return null;
     const id=typeof value==='object'?value.id:value;
     let released=false;
-    const release=async({hold=false}={})=>{
+    const release=async({hold=false,succeeded=false}={})=>{
       if(released)return;released=true;
-      await parentRequest('release-carrier',{leaseId:id,hold},undefined,true);
+      await parentRequest('release-carrier',{leaseId:id,hold,succeeded},undefined,true);
     };
     release.remoteLeaseId=typeof value==='object'?String(value.remoteLeaseId||''):'';
-    release.beginWrite=()=>parentRequest('mark-carrier',{leaseId:id},signal);
+    release.beginWrite=listing=>parentRequest('mark-carrier',{leaseId:id,listing},signal);
     return release;
   });
 }
