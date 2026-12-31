@@ -66,3 +66,39 @@ test('闭环任务按店使用明确商品和版本，并保留待核对的目�
   assert.deepEqual(plan[0].expectedVersions,{[ids[2]]:version,[ids[0]]:version});
   await assert.rejects(selectListingPlan({...input,cloud:{...cloud,base:'https://other.test'}}),/商品库地址不一致/);
 });
+
+
+test('预检后收到旧回执，按店铺复查，仅挡住相应商品，保留原路线',async()=>{
+  const {refreshListingHistory}=await import('../src/listing-selection.js');
+  const prepared={plan:shops.map(shop=>({shop,productIds:ids,blockedProductIds:[]}))};
+  const history=async shop=>shop==='101'?[{productId:ids[0],state:'success'},{productId:ids[1],state:'uncertain'}]:[];
+  await refreshListingHistory(prepared,history);
+  assert.deepEqual(prepared.plan.map(t=>t.sharedBlockedProductIds),[[ids[0],ids[1]],[]]);
+  assert.deepEqual(prepared.plan[0].blockedProductIds,[]);
+  prepared.allowRepeat=true;
+  await refreshListingHistory(prepared,history);
+  assert.deepEqual(prepared.plan[0].sharedBlockedProductIds,[ids[1]]);
+  prepared.plan[0].expectedVersions={};
+  await refreshListingHistory(prepared,history);
+  assert.deepEqual(prepared.plan[0].sharedBlockedProductIds,[ids[0],ids[1]]);
+  await assert.rejects(refreshListingHistory(prepared,async()=>{throw new Error('回读超时');}),/回读超时/);
+});
+
+test('共享记录按库、店和商品分段，多余、重复、未知回执均不默认为可上架',async()=>{
+  const {remoteListingHistory}=await import('../src/remote-listing-history.js');
+  const pool=Array.from({length:1001},(_,i)=>String(12000000+i));
+  const chunks=[],libraryBase='https://library.example';
+  const client={listingHistory:async(_,body)=>{
+    assert.equal(body.shopId,'101');assert.equal(body.libraryBase,libraryBase);
+    chunks.push(body.productIds.length);
+    return {items:[{productId:body.productIds[0],state:'success'}]};
+  }};
+  const query=remoteListingHistory({client,libraryBase});
+  assert.deepEqual((await query('101',pool)).map(i=>i.productId),[pool[0],pool[1000]]);
+  assert.deepEqual(chunks,[1000,1]);
+  const row={productId:pool[0],state:'uncertain'};
+  for(const items of [[row,row],[{...row,productId:'00000000'}],[{...row,state:'unknown'}]]){
+    client.listingHistory=async()=>({items});
+    await assert.rejects(query('101',pool),/格式无效/);
+  }
+});

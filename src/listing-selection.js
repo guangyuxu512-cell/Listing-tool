@@ -27,6 +27,24 @@ export function validateListingTargets(targets,{freight=false}={}){
   if(new Set(targets.map(target=>String(target.shopId))).size!==targets.length)throw new Error('店铺重复');
 }
 
+// Use one rule at selection, at the handoff after inspection and when resuming.
+// An intentional repeat only applies to confirmed ordinary assignments.
+function blocksSubmission(row, repeat) {
+  return row.state==='uncertain'||(row.state==='success'&&!repeat);
+}
+
+export async function refreshListingHistory(prepared,remoteHistory){
+  if(!remoteHistory)return;
+  for(const target of prepared.plan){
+    const blocked=new Set();
+    const repeat=!target.expectedVersions&&prepared.allowRepeat===true;
+    for(const row of await remoteHistory(target.shop.id,target.productIds)){
+      if(blocksSubmission(row,repeat))blocked.add(row.productId);
+    }
+    target.sharedBlockedProductIds=[...blocked];
+  }
+}
+
 // Owns selection and duplicate exclusion. It does not inspect or publish.
 export async function selectListingPlan({targets,candidates={},closure,shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,remoteHistory,ensureRunning=()=>{}}){
   assertClosureSource(closure,cloud);
@@ -74,7 +92,7 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
       const shared=await remoteHistory(shop.id,groupProducts);ensureRunning();
       for(const item of shared){
         if(item.state==='uncertain')sharedUncertain=true;
-        if(item.state==='uncertain'||(item.state==='success'&&!repeat))excluded.add(String(item.productId));
+        if(blocksSubmission(item,repeat))excluded.add(String(item.productId));
       }
     }
     if(closure){

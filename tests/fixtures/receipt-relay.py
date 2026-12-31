@@ -1,11 +1,12 @@
 import json
+import os
 import sys
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 
 root = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(root / "remote-control"))
+sys.path.insert(0, os.environ.get("LISTING_TEST_RELAY_ROOT", str(root / "remote-control")))
 
 from receipt_contract import ReceiptPolicy
 from receipt_store import ReceiptStore

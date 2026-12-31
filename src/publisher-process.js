@@ -169,12 +169,12 @@ export class PublisherProcess {
           const release=this.leases.get(message.id);if(release){this.leases.delete(message.id);void Promise.resolve().then(()=>release({hold:true})).catch(()=>{});}
         } else if(message?.type==='mark-carrier'){
           const release=this.leases.get(message.leaseId);
-          Promise.resolve().then(()=>{if(!release)throw new Error('资料占用已失效');return release.beginWrite?.();})
+          Promise.resolve().then(()=>{if(!release)throw new Error('资料占用已失效');return release.beginWrite?.(message.listing);})
             .then(()=>reply(message.id,true),error=>reply(message.id,null,{code:error?.code||'',message:String(error?.message||'资料占用失败').slice(0,120)}));
         } else if(message?.type==='release-carrier'){
           const leaseId=message.leaseId??message.id,release=this.leases.get(leaseId);
           if(release)this.leases.delete(leaseId);
-          Promise.resolve().then(()=>release?.({hold:message.hold===true}))
+          Promise.resolve().then(()=>release?.({hold:message.hold===true,...(message.succeeded===true?{succeeded:true}:{})}))
             .then(()=>reply(message.id,true),error=>reply(message.id,null,{code:error?.code||'',message:String(error?.message||'资料释放失败').slice(0,120)}));
         } else if(message?.type==='result')outcome={job:message.job};
         else if(message?.type==='failure')outcome={error:message.error};

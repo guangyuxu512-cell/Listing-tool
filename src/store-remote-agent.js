@@ -155,6 +155,9 @@ export class StoreRemoteAgent extends RemoteAgent {
         throw error;
       }
       if(this.closed||!this.stillBound(state,await this.store.read()))return;
+      // Older relays without a receipt store only implement ordinary history.
+      this.historyWorker=capabilities?.listingHistoryVersion===1?state.remote.workerId:null;
+      this.legacyHistoryWorker=capabilities?.closureVersion===1?null:state.remote.workerId;
       this.missedHeartbeats=0;
       this.onReportingIssue('');
       if(capabilities?.installationAdoptionVersion===1&&this.ensureInstallation&&!this.installationInFlight&&this.now()>=this.nextInstallation){

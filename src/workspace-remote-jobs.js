@@ -4,7 +4,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {pendingTasks,sameAccount,pendingLocks,completedHistory} from './pending.js';
 import {retryBackupJobs,readAccountJobs} from './account-journal.js';
 import {validSaleType} from './sale-mode.js';
-import {assertClosureSource,assertExpectedLibrary,streamListingResults,validateListingTargets,selectListingPlan} from './listing-selection.js';
+import {assertClosureSource,assertExpectedLibrary,streamListingResults,validateListingTargets,selectListingPlan,refreshListingHistory} from './listing-selection.js';
 import {listShops,listFreight} from './shops.js';
 import {VendorApi} from './vendor-api.js';
 import {recoverPrevious,releaseResolvedCarrierLeases} from './recovery.js';
@@ -20,14 +20,14 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
   carrierPreparationEnabled,queueFeedback,notifyCompletion,listAvailableShops=listShops,withVendorFetcher,resumeSavedJob,resumeRetryMs}){
   // Add a separately journalled AI task to the existing account process.
   // The same selector, platform connection and store runner are used as the UI.
-  function accountHistory(context,closure){
+  function accountHistory(context){
     const {auth,accountDirectory:directory}=context,records=readAccountJobs(directory,auth.accountKey);
     const activeDirs=new Set([context.directory,...[...extraJobs.values()].map(item=>item.directory)]
       .map(value=>path.resolve(value).toLowerCase()));
     const waiting=records.flatMap(item=>pendingTasks(item.job).filter(row=>
       row.status==='uncertain'||!activeDirs.has(path.resolve(item.directory).toLowerCase())));
     const previous=[...records.map(item=>item.job),...retryBackupJobs(directory,auth.accountKey)]
-      .filter(job=>!closure||!job.receiptScope||job.receiptScope.libraryBase===closure.libraryBase);
+      .filter(job=>!job.receiptScope||job.receiptScope.libraryBase===context.cloud.base);
     return {records,allPending:pendingTasks({accountKey:auth.accountKey,tasks:[],pendingTasks:waiting}),
       completed:completedHistory(previous,auth.accountKey)};
   }
@@ -58,18 +58,18 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const refreshed=await vendorAuth({requireUsable:true,signal}),latest=await store.read();
       if(refreshed.accountKey!==auth.accountKey||latest.vendor.profileId!==vendor.profileId)
         throw new Error('聚水潭账号已切换，请重新读取登录');
-      const {allPending,completed}=accountHistory(context,closure);
+      const {allPending,completed}=accountHistory(context);
       const locks=allPending.length?await pendingLocks({tasks:allPending,cloud,template}):{unknown:false,keys:[]};
       if(locks.unknown)throw Object.assign(new Error('存在无法确认货源的待确认商品'),{requiresReview:true});
       const availableShops=await listAvailableShops(auth,transport.fetcher,targets.map(target=>target.shopId));
-      const remoteHistory=await sharedListingHistory(auth,vendor.profileId,closure?.libraryBase);
-      const sameLibraryPending=allPending.filter(task=>!closure||!task.receipt?.scope||task.receipt.scope.libraryBase===closure.libraryBase);
+      const remoteHistory=await sharedListingHistory(auth,vendor.profileId,cloud.base);
+      const sameLibraryPending=allPending.filter(task=>!task.receipt?.scope||task.receipt.scope.libraryBase===cloud.base);
       const plan=await selectListingPlan({targets,candidates:input.candidates||{},closure,shops:availableShops,cloud:context.selectionCloud||cloud,completed,
         relatedPending:sameLibraryPending,allowRepeat:input.allowRepeat===true,deferFreight:true,remoteHistory});
       if(!plan)throw Object.assign(new Error('上次提交结果待确认'),{requiresReview:true});
       if(plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)throw new Error('单次远程任务最多处理 10000 条商品');
       const results=streamListingResults(plan);
-      const chosen={plan,results,streamChecks:true,saleType:input.saleType,accountKey:auth.accountKey,
+      const chosen={plan,results,streamChecks:true,allowRepeat:input.allowRepeat===true,saleType:input.saleType,accountKey:auth.accountKey,
         profileId:vendor.profileId,pendingTasks:allPending,completedTasks:completed,pendingLocks:locks,remoteTaskId:taskId,
         receiptScope:receiptScope({state:latest,accountKey:auth.accountKey,libraryBase:cloud.base,
           source:task.local===true?'desktop':'remote'})};
@@ -149,6 +149,7 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
         const freight=await listFreight(auth,target.shop.id,transport.fetcher);
         if(!freight.items.some(item=>item.id===target.freightId))throw new Error(target.shop.name+'原运费模板不可用');
       }
+      await refreshListingHistory(chosen,await sharedListingHistory(auth,vendor.profileId,cloud.base));
       chosen.resumeJob=saved;chosen.pendingTasks=allPending;chosen.pendingLocks=locks;chosen.remoteTaskId=taskId;
       if(carrierPreparationEnabled){
         chosen.carrierCandidates=carrierPreparation.snapshot(auth.accountKey);
