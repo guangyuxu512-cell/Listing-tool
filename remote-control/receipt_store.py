@@ -36,6 +36,7 @@ class ReceiptStore:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS receipt_task_product
                     ON listing_receipts(remote_task_id,shop_id,product_id) WHERE remote_task_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS receipt_shop_product ON listing_receipts(library_base,shop_id,product_id);
                 CREATE INDEX IF NOT EXISTS receipt_source_product ON listing_receipts(library_base,product_id,sequence);
                 CREATE INDEX IF NOT EXISTS receipt_platform_product
                     ON listing_receipts(platform_shop_id,platform_product_id,sequence);
@@ -52,6 +53,8 @@ class ReceiptStore:
                     library_base TEXT NOT NULL, product_id TEXT NOT NULL,
                     PRIMARY KEY(platform_shop_id,platform_product_id)
                 );
+                CREATE INDEX IF NOT EXISTS trace_by_library_product
+                    ON listing_trace_products(library_base,platform_shop_id,product_id);
             """)
             create_outbox(db)
         self.closure = ListingClosure(relay, policy)
@@ -158,6 +161,21 @@ class ReceiptStore:
                        (revision, raw, outcome(row, None), rid))
         enqueue_reporting(db, row)
         return "saved"
+
+    def shop_history(self, workers, body):
+        if not isinstance(body, dict) or set(body) != {"libraryBase", "windowId", "shopId", "productIds"}:
+            raise ApiError(400, "请提供商品库、窗口、店铺和商品清单")
+        base, shop, window = library_base(body["libraryBase"]), body["shopId"], body["windowId"]
+        if not matches(SHOP_ID, shop) or not isinstance(window, str) or not self.policy.allows_principal(
+                workers, window, base, shop):
+            raise ApiError(403, "店铺不在读取范围内")
+        with self.relay.connection() as db:
+            worker = db.execute("SELECT id,worker_hash,profile_id FROM workers WHERE id=? AND enabled=1",
+                                (window,)).fetchone()
+        if not worker:
+            raise ApiError(403, "窗口未接入")
+        return self.relay.listing_history(worker, {"shopId":shop,"productIds":body["productIds"]},
+                                          policy=self.policy, for_ai=True, expected_base=base)
 
     def active_shop(self, workers, params):
         """Resolve the existing binding only inside the reader's active library scope."""
