@@ -1,8 +1,8 @@
 {
   "name": "siyu-jst-mac",
   "productName": "思余上架",
-  "version": "0.1.13",
-  "build": 14,
+  "version": "0.1.14",
+  "build": 15,
   "private": true,
   "main": "main.cjs",
   "type": "module",
