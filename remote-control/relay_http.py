@@ -6,7 +6,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from carrier_registry import CarrierRegistry
-from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded
+from relay_contract import API, ADMIN, MAX_BODY, MAX_RESULT_BODY, PUBLIC_DIR, ApiError, encoded, worker_online
 from receipt_store import MAX_RECEIPT_BODY
 from listing_assets import MAX_IMAGE_BODY
 from image_copies import ImageCopies, COPY_LIMIT
@@ -106,7 +106,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
                     with store.connection() as db:
                         rows=db.execute('SELECT id,name,last_seen,catalog FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
                     return 200,{'windows':[{'windowId':row['id'],'name':row['name'],
-                        'online':bool(row['last_seen'] and now-row['last_seen']<90),
+                        'online':worker_online(row['last_seen'], now),
                         'receiptConfigured':scoped.receipt_ready(row)} for row in rows]},None
                 match=re.fullmatch(re.escape(ADMIN)+r'/ai-tokens/([a-f0-9]{32})(/reveal)?',path)
                 if match:
@@ -266,7 +266,7 @@ def make_handler(store,admin_key,public_origin,receipts=None):
             if self.command=='GET' and path==API+'/catalog':
                 worker=self.auth('ai');now=int(store.now())
                 return 200,{'workerId':worker['id'],'name':worker['name'],
-                            'online':bool(worker['last_seen'] and now-worker['last_seen']<90),
+                            'online':worker_online(worker['last_seen'], now),
                             'lastSeen':worker['last_seen'],'catalog':json.loads(worker['catalog'])},None
             raise ApiError(404,'接口不存在')
 

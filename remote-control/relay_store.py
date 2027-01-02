@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from carrier_registry import create_tables
 from scoped_access import create_tables as create_scoped_access_tables
 from installation_access import create_tables as create_installation_access_tables
-from relay_contract import (ApiError, HEX_ID, GUID, PRODUCT_ID, LEASE_SECONDS, PAIR_SECONDS,
+from relay_contract import (ApiError, HEX_ID, GUID, PRODUCT_ID, LEASE_SECONDS, PAIR_SECONDS, worker_online,
     token, digest, encoded, clean_string, redact, clean_progress, validate_job, clean_catalog, clean_results)
 
 
@@ -225,7 +225,7 @@ class Store:
                     except (InvalidToken,UnicodeError,TypeError):raise ApiError(500,'Token 读取失败，请检查服务器密钥') from None
                     if not hmac.compare_digest(digest(ai),row['ai_hash']):raise ApiError(500,'Token 校验失败')
                 workers.append({'workerId':row['id'],'name':row['name'],'paired':bool(row['worker_hash']),
-                     'online':bool(row['last_seen'] and now-row['last_seen']<90),'lastSeen':row['last_seen'],
+                     'online':worker_online(row['last_seen'], now),'lastSeen':row['last_seen'],
                      'catalog':json.loads(row['catalog']),'aiToken':ai})
             return workers
 

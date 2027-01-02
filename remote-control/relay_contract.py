@@ -21,6 +21,10 @@ PAIR_SECONDS = 900
 PUBLIC_DIR = Path(__file__).resolve().parent / 'web'
 
 
+def worker_online(last_seen, now):
+    return bool(last_seen and now - last_seen < 90)
+
+
 class ApiError(Exception):
     def __init__(self, status, message):
         self.status, self.message = status, message
