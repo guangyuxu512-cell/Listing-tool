@@ -102,3 +102,17 @@ test('共享记录按库、店和商品分段，多余、重复、未知回执�
     await assert.rejects(query('101',pool),/格式无效/);
   }
 });
+
+test('AI 普通单和逐件清单按真实店号取默认品牌，商品与派单参数不能覆盖',async()=>{
+  const version='c'.repeat(64),base='https://library.example';
+  const choice={id:'7000123456789012345',name:'甲牌'},other={id:'123',name:'乙牌'};
+  const input={shops,targets:targets.map(t=>({...t,shopBrand:other})),shopSettings:{101:{shopBrand:choice}},
+    candidates:{[groupId]:[ids[0]]},deferFreight:true,completed:[],relatedPending:[],
+    cloud:{base,groups:async()=>[{id:groupId}]}};
+  for(const closure of [false,true]){
+    const plan=await selectListingPlan(closure?{...input,closure:{libraryBase:base},targets:input.targets.map(t=>({...t,
+      products:[{productId:ids[0],productVersion:version}]}))}:input);
+    assert.deepEqual(plan.map(row=>row.shopBrand),[choice,undefined]);
+    assert.deepEqual(plan.map(row=>row.productIds),[[ids[0]],[ids[0]]]);
+  }
+});

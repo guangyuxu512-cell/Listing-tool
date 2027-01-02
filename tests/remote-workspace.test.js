@@ -144,6 +144,7 @@ test('AI 任务中断重开后只恢复未执行商品，待确认商品不重�
 function dataResponse(data){return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});}
 const success=data=>dataResponse({success:true,data});
 function fakePlatform(originalFetch,calls){
+  let brand;
   const snapshot={version:'a'.repeat(64),specGroups:[{name:'规格',values:[{id:'v',name:'一件'}]}],
     skus:[{specIds:['v'],price:'10.00',stock:4,merchantCode:'货号一',enabled:true}]};
   const skuPlan=mockSkuPlan(()=>snapshot);
@@ -151,7 +152,7 @@ function fakePlatform(originalFetch,calls){
     const url=new URL(typeof address==='string'?address:address.url);
     if(url.hostname==='127.0.0.1')return originalFetch(address,options);
     const body=options.body?JSON.parse(options.body):null;
-    calls.push({origin:url.origin,path:url.pathname,method:options.method||'GET'});
+    calls.push({origin:url.origin,path:url.pathname,method:options.method||'GET',brand:body?.brandName});
     if(url.origin==='https://example.test'){
       if(url.pathname.endsWith('/sku-rules/plan'))return dataResponse(await skuPlan(body));
       if(url.pathname.endsWith('/listing-readiness/reports'))return dataResponse({saved:body.reports.length,stale:[],unavailable:[]});
@@ -170,15 +171,21 @@ function fakePlatform(originalFetch,calls){
       case 'queryChannelPartnerSpuList':return success([{styleCode:'资料一',itemSpuId:'source-spu',itemCoId:'88',partnerCanSee:true}]);
       case 'queryGoodsDetail':return success({brandName:'无品牌',itemSkuList:[{itemCode:'货号一',supplyPrice:'3.12'}]});
       case 'queryBaseData':return success({id:'321',itemSpuId:'source-spu',itemCoId:'88',categoryData:['11'],brandName:'无品牌'});
-      case 'queryPlatformData':return success({id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11'],brandName:'无品牌'});
+      case 'queryPlatformData':return success({id:'321',itemSpuId:body.itemSpuId,itemCoId:body.itemCoId,categoryData:['11'],brandName:brand||'无品牌'});
       case 'getCategory':return success([{id:'11',name:'类目',parent_id:'0',is_leaf:true,enable:true}]);
       case 'queryProductUpdateRule':return success(openSkuRule('规格'));
       case 'getCateProperty':return success([{property_id:'0',property_name:'品牌',required:true}]);
       case 'selectStoresInfo':return success([{shopId:'101',shopName:'测试店',enabled:true,supplierId:'88',sessionStatus:2}]);
       case 'queryBrandList':return success({brandList:[{brandId:'5',brandName:'无品牌'}]});
+      case 'queryBrandListV2':
+        assert.equal(body.shopId,'101');
+        assert.equal(body.leafCategoryId,'11');
+        assert.deepEqual(body.categoryData,['11']);
+        return success({authRequired:true,brandList:[{brandId:'5',brandName:'无品牌',haveAuthorized:false},
+          {brandId:'6',brandName:'模拟甲牌',haveAuthorized:true}]});
       case 'categoryForecastDyWithNameAndMainImageV2':return success([{categoryForecastList:[{forecastCategory:[{categoryId:'11',categoryName:'类目',isLeaf:true}]}]}]);
       case 'imageResize':return success(body.map(x=>({oldUrl:x.url,newUrl:x.url+'?style=ok'})));
-      case 'upsertPlatformData':return success({});
+      case 'upsertPlatformData':brand=body.brandName;return success({});
       case 'singleShelvesDouDian':return success({progressId:'progress-1'});
       case 'queryShelvesProgres':return success({progressInfo:[{isEnd:true,successInfo:{productId:'123456789'}}]});
       default:throw new Error('unexpected fixture path '+url.pathname);
@@ -186,11 +193,12 @@ function fakePlatform(originalFetch,calls){
   };
 }
 function buildPayload(input){
+  const {brand,store}=input;
   const images=kind=>input.detail.images.filter(item=>item.image_type===kind).map(item=>item.source_url).join('|');
-  return {coId:input.carrier.co,categoryData:['11'],saleType:input.saleType,product:{id:'321',pic:images('main'),description:images('detail')},
-  shopShelvesParams:[{shopId:input.store.shopId,costTemplateId:input.freight.id,itemParam:[{itemSpuId:input.carrier.spu}]}],
+  return {...brand,coId:input.carrier.co,categoryData:['11'],saleType:input.saleType,product:{id:'321',pic:images('main'),description:images('detail')},
+  shopShelvesParams:[{...brand,shopId:store.shopId,costTemplateId:input.freight.id,itemParam:[{...brand,itemSpuId:input.carrier.spu}]}],
   shopReleaseInfo:{shopId:input.store.shopId,itemSpuId:input.carrier.spu},
-  upsertDouYinData:{id:'321',saleType:input.saleType,itemMainImage:images('main'),newProductFormat:{},
+  upsertDouYinData:{brandList:[{shopId:store.shopId,data:brand}],id:'321',saleType:input.saleType,itemMainImage:images('main'),newProductFormat:{},
     shopShelvesFreights:[{shopId:input.store.shopId,data:{id:input.freight.id}}],
     skuInfo:{goodsSku:[{name:1001,label:'规格',value:[{value:1012,label:'一件',pic:null}]}],
       goodsSkuDetail:[{price:10,quantity:4,itemNo:'货号一',supplyPrice:3.12,douYinSkuDetailExtra:{skuStatus:true},
@@ -390,6 +398,19 @@ for(const mac of [false,true])test(mac?'Mac 商品库连接、独立配对、AI 
       await assert.rejects(pair(inputPair),/先连接商品库/);
       const connected=await workspace.handlers.get('cloud-connect')({base:binding.cloudBase,token:'synthetic'});
       assert.equal(connected.groups[0].id,group);
+      const options=workspace.handlers.get('brand-options'),shop={shopId:'101',windowBinding:binding};
+      const [leaf]=await options(shop);
+      assert.equal(leaf.isLeaf,true);
+      const list=await options({...shop,categoryData:[leaf.id],leaf:true});
+      assert.deepEqual(list,[{id:'6',name:'模拟甲牌'}]);
+      await assert.rejects(options({...shop,shopId:'999'}),/可用店铺/);
+      await assert.rejects(options({...shop,windowBinding:{...binding,accountVersion:'old'}}),/已变化/);
+      const settings=workspace.handlers.get('shop-settings');
+      await settings({...shop,shopBrand:list[0]});
+      await settings({...shop,shopBrand:null});
+      assert.equal((await store.read()).selected.shopSettings['101'].shopBrand,undefined);
+      await settings({...shop,shopBrand:list[0]});
+      await settings({...shop,groupId:group,freightId:'77'});
       await assert.rejects(pair({...inputPair,windowBinding:{...binding,profileId:'b'.repeat(32)}}),/窗口或账号已变化/);
       await assert.rejects(workspace.handlers.get('cloud-connect')({base:'https://other.test'}),/地址已变化/);
       assert.equal(store.data.remote,undefined);
@@ -430,6 +451,9 @@ for(const mac of [false,true])test(mac?'Mac 商品库连接、独立配对、AI 
     }
     assert.ok(events.some(event=>event.name==='publisher:remote-state'&&event.value.busy));
     assert.equal(calls.filter(call=>call.path.endsWith('/singleShelvesDouDian')).length,1);
+    for(const endpoint of ['/singleShelvesDouDian','/upsertPlatformData']){
+      assert.deepEqual(calls.filter(call=>call.path.endsWith(endpoint)).map(x=>x.brand),[mac?'模拟甲牌':'无品牌']);
+    }
     assert.equal(bitRequests,firstPairingRequests);
     assert.ok(calls.filter(call=>call.origin==='https://example.test'&&!/\/(?:listing-readiness\/(?:reports|query)|sku-rules\/plan)$/.test(call.path))
       .every(call=>call.method==='GET'));

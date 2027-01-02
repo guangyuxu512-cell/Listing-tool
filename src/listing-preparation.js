@@ -1,3 +1,4 @@
+import {listingBrandDetail,resolveShopBrand} from './shop-brand.js';
 import {applyQuote,verifyPreparedPrices} from './shop-pricing.js';
 import {categoryProperties,listFreight} from './shops.js';
 import {safeId} from './identifiers.js';
@@ -46,7 +47,6 @@ export async function prepareListing({log,cloud,api,auth,fetcher,engine,template
     throw Object.assign(new Error('聚水潭商品资料不可用'),{code:invalidSourceCode});
   // channel is a mutable publishing carrier, not evidence of original goods.
   if(requiresSupplier && originalSupplier)detail=mergePlatformAttributes(detail,platformAttributes(sourceBase));
-  detail=mergePlatformAttributes(detail,[{id:'0',name:'品牌',values:['无品牌']}]);
   carrier.id=channel?.id?safeId(channel.id,'商品资料 ID'):'';
   const category=report.category;
   if(!Array.isArray(category)||!category.length)throw new Error('商品类目未确认');
@@ -54,10 +54,12 @@ export async function prepareListing({log,cloud,api,auth,fetcher,engine,template
   if(typeof api.productRule!=='function')throw new Error('无法读取目标店铺商品发布规则');
   // Reused preflight results do not prove that another shop has the same SKU
   // rules. This cache is scoped to the current account and expires after 60s.
-  const [checked,properties]=await Promise.all([
+  const [checked,properties,selectedBrand]=await Promise.all([
     productSkuPlan({cloud,cache:metadataCache,auth,shopId:target.shop.id,shopName:target.shop.name,
       categoryId:leaf,productId:detail?.product?.product_id||report.id,snapshot,getRule:()=>api.productRule(target.shop.id,leaf)}),
-    metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher))]);
+    metadataCache.get(['properties',target.shop.id,leaf],()=>categoryProperties(auth,target.shop.id,leaf,fetcher)),
+    resolveShopBrand(api,metadataCache,target.shop.id,category,target.shopBrand)]);
+  detail=listingBrandDetail(detail,selectedBrand);
   const rule=checked.rule;
   const loadOriginal=()=>detail?.product?.source_platform==='jushuitan'&&detail.product.source_product_id?
     metadataCache.get(['original-source',detail.product.source_product_id],()=>sourcePlatformData(api,detail.product.source_product_id)):
@@ -94,7 +96,7 @@ export async function prepareListing({log,cloud,api,auth,fetcher,engine,template
   if(!firstImage)throw new Error('商品主图缺失');
   const name=brandName(detail);
   const [brand,forecast]=await Promise.all([
-    metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
+    selectedBrand||metadataCache.get(['brand',target.shop.id,leaf,name],()=>api.brand(target.shop.id,leaf,name)),
     api.forecast(target.shop.id,carrier,detail.product.title,firstImage,category)
   ]);
   const payload=clearWhiteGroundImage(await engine({template,detail,snapshot,category,properties,measurePlans:attrs.measurePlans,store,freight,brand,carrier,
@@ -117,7 +119,7 @@ export async function prepareListing({log,cloud,api,auth,fetcher,engine,template
       loadShopTemplates:()=>metadataCache.get(['size-templates',target.shop.id],()=>api.sizeTemplates(target.shop.id))});
   }
   applySizeTemplate(payload,sizeTemplate);
-  validatePayload(payload,{shopId:target.shop.id,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
+  validatePayload(payload,{shopId:target.shop.id,shopBrand:selectedBrand,freightId:target.freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,
     saleType,threeFourImages,afterSale:afterSale.value,sizeTemplate});
   verifyPreparedPrices(payload,shopPricing);
   return {sourceBase,payload,category,brand,receiptSku:captureSkuInputs(skuCodeSnapshot,snapshot,payload)};

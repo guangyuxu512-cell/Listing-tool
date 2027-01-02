@@ -109,7 +109,97 @@ window.bindPublishing=({$,C,state,macPublish,applyTask,revision,checkCurrent,cal
     }$('batch-fill-popover').classList.add('hidden');renderAll();}catch(error){handleError(error);}
   };
 
+  let brandRequest=0;
+  function openBrand(shop){
+    const expected=revision(),categories=$('brand-categories'),select=$('brand-select'),note=$('brand-note');
+    const save=$('brand-save'),original=shop.settings.shopBrand;
+    const perCategory=$('brand-per-category');
+    let saving=false;
+    function choices(items,leaf){
+      const allowed=items.some(item=>item.id===original?.id);
+      const remember=!!original&&!allowed&&items.length>1;
+      $('brand-scope').hidden=!remember;
+      perCategory.checked=remember;
+      function render(){
+        const local=perCategory.checked,current=local?original.byCategory?.[leaf]:original;
+        $('brand-label').textContent=local?'本类目品牌（店铺默认 · '+original.name+'）':'店铺默认品牌';
+        const empty=local?(current?'清除此类目选择':'请选择授权品牌'):'跟随商品，空时用无品牌';
+        select.innerHTML=C.option('',empty,current?.id)+items.map(item=>C.option(item.id,item.name+' · '+item.id,current?.id)).join('');
+        if(current&&!items.some(item=>item.id===current.id))
+          select.add(new Option(current.name+(leaf?'（本类目不可用）':'（当前）'),current.id,true,true));
+        select.value=current?.id||'';
+        select.onchange=()=>{
+          save.disabled=select.value===(current?.id||'');
+          save.textContent=save.disabled?'保存':local?(select.value?'记住此类目':'清除此类目'):(select.value?'设为店铺默认':'恢复跟随商品');
+          if(!leaf)return;
+          if(!items.length)note.textContent='该店在此类目没有已授权品牌';
+          else if(original&&!allowed&&items.length===1)note.textContent='此类目将自动用 '+items[0].name+'，无需另存。';
+          else if(remember&&local)note.textContent=items.some(item=>item.id===select.value)?
+            '仅用于当前店铺的这个类目。':'默认品牌不可用，请为此类目选择品牌。';
+          else note.textContent='已从聚水潭读取 '+items.length+' 个已授权品牌';
+        };
+        select.onchange();
+      }
+      perCategory.onchange=render;
+      render();
+      save.onclick=async()=>{
+        if(saving)return;
+        const picked=items.find(row=>row.id===select.value);
+        let choice=picked?{...original,...picked}:null;
+        if(perCategory.checked){
+          const byCategory={...original.byCategory};
+          if(picked)byCategory[leaf]=picked;
+          else delete byCategory[leaf];
+          choice={...original,byCategory};
+        }
+        try{
+          checkCurrent(expected);
+          const current=state.shops.get(shop.id);
+          if(current?.settings!==shop.settings||!current.enabled)throw new Error('店铺已更新，请重新选择');
+          saving=true;save.disabled=true;
+          await persist(publisher.shopSettings,{shopId:shop.id,...shop.settings,shopBrand:choice});
+          checkCurrent(expected);
+          shop.settings.shopBrand=choice;
+          modal('brand-modal',false);brandRequest++;renderAll();
+        }catch(error){handleError(error);select.onchange();}
+        finally{saving=false;}
+      };
+    }
+    function close(){if(!saving){brandRequest++;modal('brand-modal',false);}}
+    async function load(categoryData,leaf=false){
+      const request=++brandRequest;
+      choices([]);note.textContent=leaf?'正在读取品牌…':'正在读取类目…';
+      try{
+        const rows=await call(publisher.brandOptions,{shopId:shop.id,categoryData,leaf,windowBinding:binding()});
+        if(request!==brandRequest)return;
+        checkCurrent(expected);
+        if(leaf){
+          choices(rows,categoryData.at(-1));
+          return;
+        }
+        note.textContent=rows.length?'选到末级类目后显示可用品牌':'聚水潭未返回可选类目';
+        if(!rows.length)return;
+        const node=document.createElement('select');
+        node.className=select.className;node.setAttribute('aria-label','店铺类目第 '+(categories.children.length+1)+' 级');
+        node.innerHTML=C.option('','请选择类目','')+rows.map(row=>C.option(row.id,row.name,'')).join('');
+        categories.append(node);
+        node.onchange=()=>{
+          while(node.nextElementSibling)node.nextElementSibling.remove();
+          const row=rows.find(item=>item.id===node.value);
+          if(row)void load([...categoryData,row.id],row.isLeaf);
+          else{brandRequest++;choices([]);note.textContent='请先选择店铺类目';}
+        };
+      }catch(error){if(request===brandRequest)note.textContent=error.message;}
+    }
+    $('brand-title').textContent=shop.name+' · 选择品牌';
+    $('brand-close').onclick=$('brand-cancel').onclick=close;
+    $('brand-modal').onkeydown=event=>{if(event.key==='Escape')close();};
+    categories.replaceChildren();modal('brand-modal',true);$('brand-close').focus();
+    void load([]);
+  }
+
   async function act(shop,action){
+    if(action==='brand')return openBrand(shop);
     if(action==='refresh-freight')return loadFreight(shop,{refresh:true});
     if(action==='start')return startStores([shop]);
     if(action==='stop'&&shop.task)return call(publisher.storeStop,{taskId:shop.task.id,windowBinding:binding()});

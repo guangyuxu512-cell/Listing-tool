@@ -81,7 +81,7 @@ export class PublisherRunner {
     if(!stillWaiting&&waiting.length)this.pendingLocks.keys=this.pendingLocks.keys.filter(value=>value!==key);
   }
   async inspectChangedProduct(args){
-    if(!this.sharedChecks||args.listingPackage)return this.inspect(args);
+    if(!this.sharedChecks||args.listingPackage||args.shopBrand)return this.inspect(args);
     const key=JSON.stringify(['version',String(args.groupId),String(args.productId),String(args.expectedVersion||'')]);
     return this.sharedChecks.run(key,args.shopId,()=>this.inspect(args));
   }
@@ -182,7 +182,7 @@ export class PublisherRunner {
     this.save();for(const target of plan)this.update(target);
     const inspector=prepared.streamChecks?new ListingInspector({cloud:this.cloud,auth:this.auth,vendor:this.api,
       fetcher:this.fetcher,cancelled:()=>this.stopRequested,inspect:this.inspect,onCheck:this.onCheck,
-      productSnapshot:id=>batch.get(id),signal:this.stopSignal.signal,
+      productSnapshot:id=>batch.get(id),signal:this.stopSignal.signal,brandCache:this.metadataCache,
       ...(this.sharedChecks?{sharedChecks:this.sharedChecks}:{})}):null;
     const max=Math.max(...plan.map(x=>x.productIds.length)),entries=[];
     for(let index=0;index<max;index++)for(const target of plan){

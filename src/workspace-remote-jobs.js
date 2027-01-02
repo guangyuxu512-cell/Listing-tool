@@ -64,7 +64,8 @@ export function createWorkspaceRemoteJobs({getContext,getRunner,getStarting,getP
       const availableShops=await listAvailableShops(auth,transport.fetcher,targets.map(target=>target.shopId));
       const remoteHistory=await sharedListingHistory(auth,vendor.profileId,cloud.base);
       const sameLibraryPending=allPending.filter(task=>!task.receipt?.scope||task.receipt.scope.libraryBase===cloud.base);
-      const plan=await selectListingPlan({targets,candidates:input.candidates||{},closure,shops:availableShops,cloud:context.selectionCloud||cloud,completed,
+      const plan=await selectListingPlan({targets,shopSettings:task.local===true?null:latest.selected?.shopSettings||{},
+        candidates:input.candidates||{},closure,shops:availableShops,cloud:context.selectionCloud||cloud,completed,
         relatedPending:sameLibraryPending,allowRepeat:input.allowRepeat===true,deferFreight:true,remoteHistory});
       if(!plan)throw Object.assign(new Error('上次提交结果待确认'),{requiresReview:true});
       if(plan.reduce((sum,target)=>sum+target.productIds.length,0)>10000)throw new Error('单次远程任务最多处理 10000 条商品');

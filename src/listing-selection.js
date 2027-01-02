@@ -1,3 +1,4 @@
+import {brandFields} from './shop-brand.js';
 import {makePlans,availableSelection} from './sampling.js';
 import {excludedProducts} from './pending.js';
 import {readListingPackage} from './listing-package.js';
@@ -46,7 +47,7 @@ export async function refreshListingHistory(prepared,remoteHistory){
 }
 
 // Owns selection and duplicate exclusion. It does not inspect or publish.
-export async function selectListingPlan({targets,candidates={},closure,shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,remoteHistory,ensureRunning=()=>{}}){
+export async function selectListingPlan({targets,shopSettings,candidates={},closure,shops,cloud,readFreight,completed,relatedPending,allowRepeat,deferFreight=false,remoteHistory,ensureRunning=()=>{}}){
   assertClosureSource(closure,cloud);
   const groups=await cloud.groups(),pools=new Map();ensureRunning();
   async function groupPool(groupId){
@@ -76,6 +77,8 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
     ensureRunning();const shop=shops.find(item=>item.enabled&&item.id===String(target.shopId));
     if(!shop)throw new Error('所选店铺不在当前聚水潭账号中');
     const groupId=String(target.groupId);
+    // Desktop queue entries already hold a snapshot. AI orders only inherit the current shop setting.
+    const brand=brandFields((shopSettings?shopSettings[shop.id]:target)?.shopBrand);
     if(!groups.some(item=>item.id===groupId))throw new Error(shop.name+'的商品库分组不可用');
     if(!deferFreight){
       const freight=await readFreight(shop.id);ensureRunning();
@@ -97,14 +100,14 @@ export async function selectListingPlan({targets,candidates={},closure,shops,clo
     }
     if(closure){
       const packets=selected.map(item=>readListingPackage(item,target,closure)).filter(Boolean);
-      rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),productIds:groupProducts,
+      rows.push({shop,shopId:shop.id,groupId,...brand,freightId:String(target.freightId),productIds:groupProducts,
         expectedVersions:Object.fromEntries(selected.map(item=>[item.productId,item.productVersion])),
         blockedProductIds:groupProducts.filter(id=>excluded.has(id)),
         ...(packets.length?{listingPackages:Object.fromEntries(packets.map(packet=>[packet.productId,packet]))}:{})});
       continue;
     }
     const {pool,count}=availableSelection(groupProducts,excluded,target.count,shop.name);
-    if(pool.length&&count!==0)rows.push({shop,shopId:shop.id,groupId,freightId:String(target.freightId),pool,count});
+    if(pool.length&&count!==0)rows.push({shop,shopId:shop.id,groupId,...brand,freightId:String(target.freightId),pool,count});
   }
   if(!rows.length){
     if(relatedPending.length||sharedUncertain)return null;

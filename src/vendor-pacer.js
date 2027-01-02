@@ -1,3 +1,4 @@
+import {queryPaths} from './vendor-queries.js';
 import {isVendorRateLimited,vendorRateLimitError} from './vendor-fatal.js';
 import PQueue from 'p-queue';
 
@@ -23,6 +24,7 @@ const RETRY_READ_GET=new Set([
   '/api/goods/shelves/itemSpuShelves/queryShelvesProgres'
 ]);
 const RETRY_READ_POST=new Set([
+  queryPaths.brands,
   '/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList',
   '/api/goods/goods/queryGoodsDetail',
   '/api/goods/goChannelGoodsDouyin/queryPlatformData',

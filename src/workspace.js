@@ -10,7 +10,8 @@ import {createLoginWriteGate} from './login-write-gate.js';
 import {createVendorAuth} from './vendor-auth.js';
 import {createVendorFetcher} from './vendor-transport.js';
 import {CloudClient} from './cloud.js';
-import {listShops,listFreight} from './shops.js';
+import {listShops,listFreight,categoryTree} from './shops.js';
+import {brandFields} from './shop-brand.js';
 import {inspectListingSet} from './listing-checks.js';
 import {ListingInspector} from './listing-inspector.js';
 import {assertClosureSource,assertExpectedLibrary,streamListingResults,validateListingTargets,selectListingPlan,refreshListingHistory} from './listing-selection.js';
@@ -507,7 +508,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     send:(sender,channel,value)=>{if(sender&&!sender.isDestroyed())sender.send(channel,value);},
     bootstrap:async(task,sender,signal,onLaunching)=>{
       try{
-        const checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true});
+        const checked=await handlers.get('preflight')({...task.payload,stream:true},{sender,remoteTask:true,localTask:true});
         if(signal.aborted)throw Object.assign(new Error('已停止'),{code:'STOPPED'});
         if(checked.blocked)throw Object.assign(new Error('上次提交结果待确认'),{requiresReview:true});
         if(!prepared||prepared.id!==checked.planId)throw new Error('任务准备已变化，请重试');
@@ -820,14 +821,22 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       });
     } finally { release(); }
   });
-  register('freight', async input => {
+  async function shopMetadata(input,read){
+    if(input.windowBinding)assertWindow(await store.read(),input.windowBinding);
     const auth=await vendorAuth({requireUsable:true});
     return withVendorFetcher(auth,async fetcher=>{
       const shops=await shopDirectory.get(auth,fetcher,{required:[input.shopId]});
       if (!shops.some(shop => shop.enabled && shop.id === String(input.shopId || ''))) throw new Error('请选择当前账号下的可用店铺');
-      return listFreight(auth,input.shopId,fetcher);
+      return read(auth,String(input.shopId),fetcher);
     });
-  });
+  }
+  register('freight',input=>shopMetadata(input,listFreight));
+  register('brand-options',input=>shopMetadata(input,async(auth,shopId,fetcher)=>{
+    const path=input.categoryData||[];
+    if(!input.leaf)return (await categoryTree(auth,shopId,path.at(-1)??'0',fetcher)).items.filter(item=>item.enabled);
+    const brands=await new VendorApi(auth,fetcher,undefined,{readOnly:true}).authorizedBrands(shopId,path);
+    return brands.map(row=>({id:row.brandId,name:row.brandName}));
+  }));
   register('cloud-connect', async input => {
     requireConnectionIdle();
     // A remote claim may already be awaiting a heartbeat or network response.
@@ -880,7 +889,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     await store.update(state => {
       assertWindow(state,input.windowBinding);
       state.selected.shopSettings ||= {};
-      state.selected.shopSettings[shopId]={groupId,freightId,count,saleType};
+      const choice=Object.hasOwn(input,'shopBrand')?input.shopBrand:state.selected.shopSettings[shopId]?.shopBrand;
+      state.selected.shopSettings[shopId]={groupId,freightId,count,saleType,...brandFields(choice)};
     });
     if(!preflightRunning&&!starting)prepared=null;
     return true;
@@ -896,7 +906,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
     try {
       await carrierPreparation.stop();
       cloud=await cloudClient();auth=await vendorAuth({requireUsable:true,signal:preflightController.signal});
-      const {vendor}=await store.read();
+      const {vendor,selected}=await store.read();
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,
         shopIds:targets.map(t=>String(t.shopId))});
       transport=await vendorFetcher(auth,{verification,isCancelled:()=>preflightCancelled,
@@ -927,7 +937,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         }
         const history=await inspector.loadHistory(pool);
         const result={shopId:shop.id,shopName:shop.name,groupId,reports:[]};results.push(result);
-        await inspectListingSet({inspector,target:{shop,groupId,productIds:pool},productIds:pool,history,cancelled:()=>preflightCancelled,
+        await inspectListingSet({inspector,target:{shop,groupId,productIds:pool,...brandFields(selected?.shopSettings?.[shop.id]?.shopBrand)},productIds:pool,history,cancelled:()=>preflightCancelled,
           onProgress:value=>{if(!event.sender.isDestroyed())event.sender.send('publisher:progress',value);},
           onResult:report=>{
           result.reports.push(report);unsent.push({shopId:shop.id,shopName:shop.name,groupId,reports:[report]});
@@ -962,7 +972,7 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
       cloud=await cloudClient();assertClosureSource(closure,cloud);
       if(event.remoteTask)assertExpectedLibrary(input.expectedLibraryBase,cloud);
       auth=await vendorAuth({requireUsable:true,signal:preflightController.signal});
-      const {vendor}=await store.read();
+      const {vendor,selected}=await store.read();
       const directory=directoryFor(auth.accountKey);
       release=publishCoordinator.acquireBatch({profileId:vendor.profileId,companyKey:auth.companyKey,accountKey:auth.accountKey,shopIds:targets.map(t=>String(t.shopId))});
       ensureRunning();
@@ -986,7 +996,8 @@ export function createWorkspace({store, notificationStore, directoryFor, boundPr
         if(locks.unknown)return {blocked:true,previous:previousForAccount};
       }
       const sameLibraryPending=relatedPending.filter(task=>!task.receipt?.scope||task.receipt.scope.libraryBase===cloud.base);
-      const plan=await selectListingPlan({targets,candidates,closure,shops,cloud,completed,relatedPending:sameLibraryPending,
+      const plan=await selectListingPlan({targets,shopSettings:event.localTask?null:selected?.shopSettings||{},
+        candidates,closure,shops,cloud,completed,relatedPending:sameLibraryPending,
         readFreight:shopId=>listFreight(auth,shopId,fetcher),allowRepeat:input.allowRepeat===true,
         deferFreight:input.stream===true,remoteHistory:await sharedListingHistory(auth,vendor.profileId,cloud.base),ensureRunning});
       if(!plan)return {blocked:true,previous:previousForAccount};

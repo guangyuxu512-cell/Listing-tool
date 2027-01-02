@@ -270,3 +270,15 @@ test('旧任务迁移必须核对原记录指纹并保留备份，不重发待�
   assert.equal(fs.readFileSync(path.join(root,'backups',result.backup),'utf8'),old);
   assert.throws(()=>resumeLegacyJob(args),/已变化/);
 });
+
+test('品牌随原店铺快照恢复，没设置品牌的旧任务保持原行为',()=>{
+  const p=makePlan(),choice={id:'77',name:'甲牌'};
+  p.plan[0].shopBrand=choice;
+  const job={autoResume:true,resumePlan:snapshotResumePlan(p),saleType:p.saleType,
+    tasks:p.plan.flatMap(t=>t.productIds.map(productId=>({shopId:t.shop.id,groupId:t.groupId,productId,status:'queued'})))};
+  choice.name='后来修改';
+  const restored=restoreResumePlan(job,p.profileId);
+  assert.deepEqual(restored.plan.map(t=>t.shopBrand),[{id:'77',name:'甲牌'},undefined]);
+  validateResumeRoute(job,restored);
+  assert.throws(()=>validateResumeRoute(job,p),/品牌/);
+});

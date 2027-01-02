@@ -367,6 +367,28 @@
     </div>
   </div>
 
+  <div id="brand-modal" role="dialog" aria-modal="true" aria-labelledby="brand-title" class="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+      <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+        <h3 id="brand-title" class="text-[15px] font-bold text-slate-900 truncate">店铺默认品牌</h3>
+        <button id="brand-close" type="button" aria-label="关闭" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"><i data-lucide="x" class="w-4 h-4"></i></button>
+      </div>
+      <div class="p-5 space-y-4 text-[13px]">
+        <div><div class="text-xs font-semibold text-slate-600 mb-1.5">按店铺类目查品牌</div><div id="brand-categories" class="grid grid-cols-2 gap-2"></div></div>
+        <div><label id="brand-label" for="brand-select" class="block text-xs font-semibold text-slate-600 mb-1.5">默认品牌</label>
+          <select id="brand-select" class="saas-select w-full h-9 px-3 rounded-lg border border-slate-200 focus:border-blue-500 outline-none"></select>
+          <div id="brand-scope" hidden class="mt-2 text-xs text-slate-600"><label><input type="checkbox" id="brand-per-category" class="align-middle accent-blue-600"> 只记住当前类目，保留店铺默认品牌</label></div>
+          <p id="brand-note" role="status" class="mt-2 text-xs text-slate-500"></p>
+        </div>
+        <p class="text-xs text-slate-500 leading-relaxed">手动上架和 AI 派单共用。优先用店铺默认品牌，其次用类目唯一的授权品牌。有多个时，用该类目记住的品牌。</p>
+      </div>
+      <div class="flex justify-end gap-2 px-5 py-3 border-t border-slate-100">
+        <button id="brand-cancel" type="button" class="h-9 px-4 text-[13px] border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer">取消</button>
+        <button id="brand-save" type="button" class="h-9 px-4 text-[13px] bg-brand text-white rounded-lg hover:bg-brand-hover disabled:opacity-50 cursor-pointer">保存</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 6. 新增账号 -->
   <div id="add-account-modal" class="fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-50 hidden items-center justify-center p-4">
     <div class="bg-white w-full max-w-sm rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">

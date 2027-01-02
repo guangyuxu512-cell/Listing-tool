@@ -1025,3 +1025,70 @@ test('提交前另一窗口已提交时只跳过该店，另一店可成功且�
   assert.equal(f.stats().writes,1);
   assert.equal(releases.filter(r=>r.succeeded===true&&r.confirmed).length,1);
 });
+
+function withBrands(t){
+  const f=fixture(),{runner}=f,submitted=[],converted=[];
+  t.after(()=>fs.rmSync(f.directory,{recursive:true,force:true}));
+  const {engine,api}=runner,{submit,platform,upsert}=api;
+  let saved;
+  runner.engine=async input=>{
+    const p=await engine(input),{brand,store}=input,param=p.shopShelvesParams[0];
+    converted.push(input.detail.targetAttributes.filter(attr=>attr.name==='品牌').map(attr=>attr.values[0]));
+    Object.assign(p,brand);Object.assign(param,brand);Object.assign(param.itemParam[0],brand);
+    p.upsertDouYinData.brandList=[{shopId:store.shopId,data:brand}];
+    return p;
+  };
+  api.upsert=async data=>{saved=data;return upsert(data);};
+  api.platform=async carrier=>({...await platform(carrier),brandName:saved?.brandName,brandId:saved?.brandId});
+  api.submit=async data=>{
+    assert.equal(saved.brandId,data.brandId);
+    if(data.brandId!=='5'){
+      assert.equal(data.upsertDouYinData.brandId,saved.brandId);
+      assert.equal(data.upsertDouYinData.brandName,saved.brandName);
+    }
+    submitted.push([data.shopShelvesParams[0].shopId,data.brandId,data.brandName]);
+    return submit(data);
+  };
+  return {...f,converted,submitted};
+}
+
+test('同一商品上两店，甲店用默认，乙店按类目选择，核对回读且每店只提交一次',async t=>{
+  const f=withBrands(t),{runner,prepared}=f;
+  const prior=await runner.cloud.detail();
+  prepared.plan[0].shopBrand={id:'1',name:'甲牌',byCategory:{11:{id:'2',name:'乙牌'}}};
+  prepared.plan[1].shopBrand={id:'3',name:'丙牌',byCategory:{11:{id:'2',name:'乙牌'}}};
+  runner.api.authorizedBrands=async(_,path)=>{
+    assert.deepEqual(path,['11']);
+    return [{brandId:'1',brandName:'甲牌'},{brandId:'2',brandName:'乙牌'}];
+  };
+  const job=await runner.run(prepared);
+  assert.deepEqual(job.tasks.map(t=>t.status),['success','success'],job.tasks.map(t=>t.message).join(' '));
+  assert.deepEqual(f.converted,[['甲牌'],['乙牌']]);
+  assert.deepEqual(f.submitted,[['1','1','甲牌'],['2','2','乙牌']]);
+  assert.deepEqual(f.stats(),{writes:2,submits:2,updated:true});
+  assert.deepEqual(await runner.cloud.detail(),prior);
+});
+
+test('默认失效且多个品牌待选，只影响该店，未设默认的另一店照常使用商品品牌',async t=>{
+  const f=withBrands(t);
+  f.prepared.plan[0].shopBrand={id:'3',name:'丙牌'};
+  f.runner.api.authorizedBrands=async()=>[{brandId:'1',brandName:'甲牌'},{brandId:'2',brandName:'乙牌'}];
+  const job=await f.runner.run(f.prepared);
+  assert.deepEqual(job.tasks.map(t=>t.status),['failed','success']);
+  assert.match(job.tasks[0].message,/多个授权品牌/);
+  assert.deepEqual(f.submitted,[['2','5','无品牌']]);
+  assert.equal(f.stats().writes,1);
+});
+
+test('自动采用唯一授权品牌后出现聚水潭回读不符，不再提交或重发',async t=>{
+  const f=withBrands(t);
+  f.prepared.plan.pop();f.prepared.results.pop();
+  f.prepared.plan[0].shopBrand={id:'3',name:'丙牌'};
+  const api=f.runner.api,read=api.platform;
+  api.authorizedBrands=async()=>[{brandId:'2',brandName:'乙牌'}];
+  api.platform=async carrier=>({...await read(carrier),brandId:'3'});
+  const job=await f.runner.run(f.prepared);
+  assert.equal(job.tasks[0].status,'uncertain',job.tasks[0].message);
+  assert.deepEqual(f.converted,[['乙牌']]);
+  assert.deepEqual(f.stats(),{writes:1,submits:0,updated:true});
+});

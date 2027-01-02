@@ -113,3 +113,28 @@ test('进度卡住时用同任务、同店铺且单商品的铺货日志确认�
   row={...row,shelvesGoodsQty:2};
   assert.deepEqual(await api.batchResult('task','123'),{state:'unresolved'});
 });
+
+test('按店铺和完整类目分页查聚水潭品牌，保留长编号，只返回已授权项',async()=>{
+  const list=Array.from({length:100},(_,i)=>({brandId:String(i+1),brandName:'同名',haveAuthorized:i===1}));
+  const last={brandId:'962005581234567890',brandName:'同名',haveAuthorized:true};
+  let page=0;
+  const api=new VendorApi({token:'test',gwfp:'test'},async (path,options)=>{
+    assert.equal(options.method,'POST');
+    assert.equal(new URL(path).pathname,'/api/goods/goods/goGoodsDouyin/queryBrandListV2');
+    assert.deepEqual(JSON.parse(options.body),{shopId:'11',categoryData:['1','22'],leafCategoryId:'22',
+      vagueSearch:'',pageNum:++page,pageSize:100,sort:'UPDATE_TIMESTAMP DESC'});
+    return Response.json({success:true,data:{authRequired:true,brandList:page===1?list:[last,list[1]]}});
+  },undefined,{readOnly:true});
+  const brands=await api.authorizedBrands('11',['1','22']);
+  assert.deepEqual(brands.map(b=>b.brandId),['2',last.brandId]);
+  assert.deepEqual(brands[1],{...last,label:last.brandName,value:last.brandId});
+  assert.equal(page,2);
+  await assert.rejects(api.authorizedBrands('11',[]),/选择店铺类目/);
+});
+test('品牌接口未返回列表或重复返回同一整页时，不能当成授权有效',async()=>{
+  let data={};
+  const api=new VendorApi({token:'test',gwfp:'test'},async()=>Response.json({success:true,data}),undefined,{readOnly:true});
+  await assert.rejects(api.authorizedBrands('11',['22']),/读取失败/);
+  data={brandList:Array(100).fill({brandId:'1',brandName:'同名',haveAuthorized:true})};
+  await assert.rejects(api.authorizedBrands('11',['22']),/分页重复/);
+});

@@ -1,3 +1,4 @@
+import {queryPaths} from './vendor-queries.js';
 import {identity,fetchInPage} from './vendor-read.js';
 export {identity};
 import {DETAIL_PATH, detailIds, checkStopped, verificationRequired, waitForVerifiedDetail} from './verification-wait.js';
@@ -18,6 +19,7 @@ const LIVE_GET_PATHS = new Set([
   "/api/goods/shelves/itemSpuShelves/queryShelvesProgres"
 ]);
 const LIVE_POST_PATHS = new Set([
+  queryPaths.brands,
   "/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList",
   DETAIL_PATH,
   "/api/goods/goChannelGoodsDouyin/queryPlatformData",

@@ -1,3 +1,4 @@
+import {listingBrandDetail} from './shop-brand.js';
 import {inspectProduct,resolveCategory} from './preflight.js';
 import {failedCheckReport} from './listing-feedback.js';
 import {readPlatformHistory,applyPlatformHistory} from './platform-history.js';
@@ -20,9 +21,10 @@ import {inspectCategoryAttributes} from './category-attributes.js';
 // durable task state remain with the runner; persistent results stay in PDC.
 export class ListingInspector {
   constructor({cloud,auth,vendor,fetcher,cancelled=()=>false,onCheck=()=>{},inspect=inspectProduct,history=readPlatformHistory,
-    formatError=safeMessage,sharedChecks=new SharedProductChecks(),productSnapshot=null,signal}){
+    formatError=safeMessage,sharedChecks=new SharedProductChecks(),productSnapshot=null,signal,ruleCache,brandCache}){
     Object.assign(this,{cloud,auth,vendor,fetcher,cancelled,onCheck,inspect,history,formatError,sharedChecks,productSnapshot,signal});
-    this.currentRuleCache=new BatchCache();
+    this.currentRuleCache=ruleCache||new BatchCache();
+    this.brandCache=brandCache||this.currentRuleCache;
     this.categoryCache=new Map();this.propertyCache=new Map();this.ruleCache=this.currentRuleCache;
     this.sizeTemplateCache=this.currentRuleCache;
     this.sourceCache={get:(parts,load)=>this.sharedChecks.originalSourceCache.get([String(this.auth.accountKey||''),...parts],load)};
@@ -49,8 +51,9 @@ export class ListingInspector {
   }
   async check(target,productId,{past,notify=true}={}){
     try{
-      if(target.listingPackages?.[productId])
-        return await this.checkFresh(target,productId,{past:past||await this.past(target,productId),notify:false});
+      const packet=target.listingPackages?.[productId];
+      if(packet||target.shopBrand)
+        return await this.checkFresh(target,productId,{past:past||await this.past(target,productId),notify:!packet&&notify});
       const report=await this.checkShared(target,productId,{past,notify});
       // A cached failure must not hide a product that was repaired while it
       // waited in the batch. Successful results are rechecked before use.
@@ -131,8 +134,7 @@ export class ListingInspector {
         }catch(error){if(isVendorFatal(error))throw error;issues.push({kind:'compatibility',code:'after_sale_config',
           message:String(error.message||'读取聚水潭售后配置失败')});}
         issues.unshift(...(skuPlan?skuRuleIssues(skuPlan):[{kind:'platform',code:'sku_rule_unknown',tab:'sku',message:'平台未返回销售规格规则'}]));
-        const data=mergePlatformAttributes(mergePlatformAttributes(detail,report.supplierAttributes||[]),
-          [{id:'0',name:'品牌',values:['无品牌']}]);
+        const data=listingBrandDetail(mergePlatformAttributes(detail,report.supplierAttributes||[]));
         const attrs=inspectCategoryAttributes(data,properties);
         issues.push(...attrs.issueDetails);
         report.warnings=[...new Set([...(report.warnings||[]),...attrs.warnings])];
@@ -179,7 +181,7 @@ export class ListingInspector {
       report=await this.inspect({cloud:this.cachedCloud,auth:this.auth,shopId:target.shop.id,shopName:target.shop.name,groupId:target.groupId,
         productId,categoryCache:this.categoryCache,propertyCache:this.propertyCache,ruleCache:this.ruleCache,
         sizeTemplateCache:this.sizeTemplateCache,vendor:this.vendor,sourceCache:this.sourceCache,fetcher:this.fetcher,
-        ...(listingPackage?{listingPackage}:{})});
+        shopBrand:target.shopBrand,brandCache:this.brandCache,...(listingPackage?{listingPackage}:{})});
       if(String(report?.id||'')!==String(productId))throw new Error('商品检查结果与任务商品不一致');
     }catch(error){
       if(isVendorFatal(error)||error?.code==='STOPPED')throw error;

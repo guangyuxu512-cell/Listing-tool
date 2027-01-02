@@ -576,3 +576,64 @@ test('Mac 验证期间空列表不误导重连，切换账号和旧请求返回�
   assert.equal(w.document.querySelectorAll('tr[data-shop]').length,1);
   assert.ok(w.document.querySelector('tr[data-shop="999"]'));
 });
+
+test('品牌选择按店和类目保存，重新打开能读回，取消和恢复跟随不影响其他店',async t=>{
+  const w=fixture(t,api=>{
+    api.mac=true;
+    api.brandOptions=async({shopId,categoryData,leaf})=>{
+      assert.equal(shopId,'1002');
+      return {ok:true,data:!leaf?[{id:'11',name:'箱包',isLeaf:true},{id:'22',name:'饰品',isLeaf:true}]:
+        categoryData[0]==='11'?[{id:'101',name:'甲牌'}]:[{id:'102',name:'乙牌'},{id:'103',name:'丙牌'}]};
+    };
+  });
+  const el=id=>w.document.getElementById(id),btn=id=>w.document.querySelector('[data-shop="'+id+'"] [data-action=brand]');
+  const change=(el,value)=>{el.value=value;el.dispatchEvent(new w.Event('change',{bubbles:true}));};
+  const saved=()=>w.mockUI.calls.filter(([key])=>key==='shopSettings').map(([,x])=>x);
+  async function open(leaf){
+    btn('1002').click();
+    await until(()=>el('brand-categories').firstChild);
+    change(el('brand-categories').firstChild,leaf);
+    await until(()=>el('brand-select').querySelector('option[value="'+(leaf==='11'?'101':'103')+'"]'));
+  }
+  await until(()=>btn('1002'));
+  await open('11');
+  assert.ok(el('brand-scope').hidden);
+  change(el('brand-select'),'101');el('brand-save').click();
+  await until(()=>btn('1002').textContent.includes('甲牌'));
+  assert.equal(saved().at(-1).freightId,'2002');
+  await open('22');
+  assert.ok(!el('brand-scope').hidden&&el('brand-per-category').checked);
+  change(el('brand-select'),'103');el('brand-save').click();
+  await until(()=>el('brand-modal').classList.contains('hidden'));
+  assert.deepEqual(JSON.parse(JSON.stringify(saved().at(-1).shopBrand)),
+    {id:'101',name:'甲牌',byCategory:{22:{id:'103',name:'丙牌'}}});
+  await open('22');assert.equal(el('brand-select').value,'103');
+  el('brand-per-category').click();assert.equal(el('brand-select').value,'101');
+  el('brand-cancel').click();assert.equal(saved().length,2);
+  btn('1002').click();await until(()=>el('brand-categories').firstChild);
+  change(el('brand-select'),'');el('brand-save').click();
+  await until(()=>btn('1002').textContent.includes('选择品牌'));
+  assert.equal(saved().at(-1).shopBrand,null);
+  assert.ok(saved().every(row=>row.shopId==='1002'));
+  assert.match(btn('1003').textContent,/选择品牌/);
+});
+
+test('快速切类目时丢弃旧响应，品牌读取失败不会覆盖原设置',async t=>{
+  let slow;
+  const w=fixture(t,api=>{
+    api.brandOptions=async({categoryData:[id]})=>!id?{ok:true,data:['11','22','33'].map(id=>({id,name:id,isLeaf:true}))}:
+      id==='11'?new Promise(resolve=>{slow=resolve;}):id==='22'?{ok:true,data:[{id:'2',name:'乙牌'}]}:{ok:false,error:'品牌读取失败'};
+  });
+  const find=selector=>w.document.querySelector(selector),open='[data-shop="1002"] [data-action=brand]';
+  await until(()=>find(open));find(open).click();
+  await until(()=>find('#brand-categories select'));
+  const category=find('#brand-categories select');
+  function change(id){category.value=id;category.dispatchEvent(new w.Event('change'));}
+  change('11');change('22');
+  await until(()=>find('#brand-select').textContent.includes('乙牌'));
+  slow({ok:true,data:[{id:'1',name:'甲牌'}]});await delay();
+  assert.doesNotMatch(find('#brand-select').textContent,/甲牌/);
+  change('33');await until(()=>find('#brand-note').textContent==='品牌读取失败');
+  assert.ok(find('#brand-save').disabled);
+  assert.ok(!w.mockUI.calls.some(([action])=>action==='shopSettings'));
+});
