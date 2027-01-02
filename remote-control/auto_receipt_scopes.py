@@ -4,7 +4,7 @@ from __future__ import annotations
 import hmac
 import json
 from cryptography.fernet import InvalidToken
-from relay_contract import digest
+from relay_contract import digest, worker_online
 from receipt_contract import SHOP_ID, matches
 
 
@@ -88,11 +88,14 @@ class AutoReceiptScopes:
 
     def scopes(self, worker_id, *, active=False):
         with self.store.connection() as db:
-            trusted = self._trusted(db, worker_id) if active else None
-            if active and not trusted:
-                return {}
-            rows = db.execute('''SELECT installation_id,anchor_worker_id,library_base,shop_id FROM listing_automatic_receipt_scopes
-                                 WHERE worker_id=? AND (?=0 OR active=1)''', (worker_id, int(active))).fetchall()
+            return self._scopes(db, worker_id, active)
+
+    def _scopes(self, db, worker_id, active):
+        trusted = self._trusted(db, worker_id) if active else None
+        if active and not trusted:
+            return {}
+        rows = db.execute('''SELECT installation_id,anchor_worker_id,library_base,shop_id FROM listing_automatic_receipt_scopes
+                             WHERE worker_id=? AND (?=0 OR active=1)''', (worker_id, int(active)))
         scopes = {}
         for row in rows:
             if row['anchor_worker_id'] not in self.policy.auto_anchors:
@@ -103,6 +106,17 @@ class AutoReceiptScopes:
                 continue
             scopes.setdefault(row['library_base'], set()).add(row['shop_id'])
         return scopes
+
+    def shop_catalog(self, db):
+        """Use trusted installations. Keep offline names for collision checks."""
+        now = int(self.store.now())
+        for row in db.execute("SELECT id,last_seen,catalog FROM workers WHERE enabled=1"):
+            catalog = json.loads(row['catalog'])
+            base = catalog.get('libraryBase')
+            allowed = self._scopes(db, row['id'], True).get(base, ())
+            for item in catalog.get('shops', []):
+                if item.get('enabled') and item['id'] in allowed:
+                    yield item['id'], item['name'], row['id'], base, worker_online(row['last_seen'], now)
 
     def children(self, authorized_anchors):
         permitted = set(authorized_anchors) & self.policy.auto_anchors

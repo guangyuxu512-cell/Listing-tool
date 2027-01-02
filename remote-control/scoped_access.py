@@ -6,7 +6,7 @@ import json
 import uuid
 
 from cryptography.fernet import InvalidToken
-from relay_contract import ApiError, HEX_ID, clean_string, digest, encoded, token
+from relay_contract import ApiError, HEX_ID, clean_string, digest, encoded, token, worker_online
 
 
 PERMISSIONS = {
@@ -293,7 +293,7 @@ class ScopedAccess:
         with self.store.connection() as db:
             rows = db.execute('SELECT id,name,last_seen,catalog FROM workers WHERE enabled=1 AND worker_hash IS NOT NULL ORDER BY created_at,id').fetchall()
         return [{'windowId': row['id'], 'name': row['name'],
-                 'online': bool(row['last_seen'] and now - row['last_seen'] < 90),
+                 'online': worker_online(row['last_seen'], now),
                  'receiptConfigured': self.receipt_ready(row)}
                 for row in rows if access['windowIds'] is None or row['id'] in access['windowIds']]
 

@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 from cryptography.fernet import Fernet
 from installation_access import InstallationAccess
@@ -10,6 +11,7 @@ from receipt_contract import ReceiptPolicy
 from receipt_store import ReceiptStore
 from relay_contract import ApiError, digest, token
 from relay_store import Store
+from shop_links import ShopLinkSync, reconcile
 from test_receipts import entry, LIBRARY, OTHER_LIBRARY, GROUP
 
 
@@ -41,6 +43,129 @@ class AutomaticReceiptScopesTests(unittest.TestCase):
     def sync(self, shops, base=LIBRARY):
         self.store.heartbeat(self.worker, {'profileId': 'c' * 32, 'catalog': {'libraryBase': base,
             'shops': [{'id': shop, 'name': '测试店', 'enabled': True} for shop in shops]}})
+
+    def test_reconcile_new_shop_before_receipt_and_after_restart(self):
+        self.sync(['12'])
+        readers = self.policy.authenticate('Bearer ' + self.reader, 'read')
+        params = {'libraryBase': [LIBRARY], 'jstShopId': ['12']}
+        self.assertEqual(reconcile(self.policy.auto, lambda: [])[0], {})
+        self.assertEqual(reconcile(self.policy.auto, lambda: [('9012', '测试店', True)]), ({'12': '9012'}, {}))
+        self.assertEqual(self.receipts.active_shop(readers, params)['platformShopId'], '9012')
+        restarted = ReceiptStore(Store(self.path, token_key=self.key), ReceiptPolicy(self.raw))
+        self.assertEqual(reconcile(restarted.policy.auto, lambda: self.fail('不重复查名单')), ({}, {}))
+        self.assertEqual(restarted.active_shop(readers, params)['platformShopId'], '9012')
+        narrow = self.policy.authenticate('Bearer ' + self.narrow, 'read')
+        with self.assertRaises(ApiError):
+            self.receipts.active_shop(narrow, params)
+        with self.store.connection() as db:
+            for table in ('tasks', 'listing_receipts', 'receipt_reporting_outbox', 'listing_closure_events'):
+                self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
+
+    def test_reconcile_ignores_stale_disabled_revoked_and_untrusted_shops(self):
+        self.sync(['12'])
+        clock = self.store.now
+        self.store.now = lambda: clock() + 600
+        self.assertEqual(reconcile(self.policy.auto, lambda: self.fail('离线窗口')), ({}, {}))
+        self.store.now = clock
+        def revoke():
+            self.sync([])
+            return [('9012', '测试店', True)]
+        self.assertFalse(reconcile(self.policy.auto, revoke)[0])
+        self.sync(['12'], OTHER_LIBRARY)
+        self.assertFalse(reconcile(self.policy.auto, lambda: self.fail('未授权商品库'))[0])
+        self.sync(['12'])
+        with self.store.connection() as db:
+            db.execute("UPDATE workers SET enabled=0 WHERE id=?", (self.anchor['workerId'],))
+        self.assertFalse(reconcile(self.policy.auto, lambda: self.fail('设备已停用'))[0])
+        with self.store.connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM listing_trace_shops').fetchone()[0], 0)
+
+    def test_reconcile_catalog_change_during_fetch_and_concurrent_observations(self):
+        self.sync(['12'])
+        def change():
+            self.sync(['13'])
+            return [('9012', '测试店', True)]
+        self.assertFalse(reconcile(self.policy.auto, change)[0])
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: reconcile(self.policy.auto, lambda: [('9013', '测试店', True)]), range(4)))
+        self.assertEqual([links for links, _ in results if links], [{'13': '9013'}])
+        with self.store.connection() as db:
+            links = db.execute('SELECT shop_id,platform_shop_id,evidence_ref FROM listing_trace_shops').fetchall()
+            self.assertEqual(len(links), 1)
+            self.assertEqual(links[0][:2], ('13', '9013'))
+            self.assertTrue(links[0][2].startswith('catalog-v1:'))
+
+    def test_reconcile_can_retry_after_inventory_error(self):
+        self.sync(['12'])
+        def offline():
+            raise TimeoutError()
+        with self.assertRaises(TimeoutError):
+            reconcile(self.policy.auto, offline)
+        self.assertEqual(reconcile(self.policy.auto, lambda: [('9012', '测试店', True)])[0], {'12': '9012'})
+
+    def test_background_link_recovers_without_blocking_heartbeat_or_resubmitting(self):
+        self.sync(['12'])
+        started, resume = Event(), Event()
+        def inventory():
+            if not started.is_set():
+                started.set()
+                resume.wait(3)
+                raise TimeoutError('private-response')
+            return [('9012', '测试店', True)]
+        worker = ShopLinkSync(self.policy.auto, inventory, interval=0.01)
+        with self.assertLogs('shop_links', level='INFO') as messages:
+            worker.thread.start()
+            try:
+                self.assertTrue(started.wait(3))
+                self.sync(['12'])
+                resume.set()
+                with self.store.connection() as db:
+                    for _ in range(150):
+                        found = db.execute("SELECT platform_shop_id FROM listing_trace_shops WHERE shop_id='12'").fetchone()
+                        if found:
+                            break
+                        worker.stop.wait(0.02)
+                    self.assertEqual(found[0], '9012')
+                    self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+            finally:
+                resume.set()
+                worker.stop.set()
+                worker.thread.join(4)
+        self.assertFalse(worker.thread.is_alive())
+        self.assertIn('TimeoutError', str(messages.output))
+        self.assertNotIn('private-response', str(messages.output))
+
+    def test_reconcile_keeps_existing_shop_proofs_and_receipts_across_new_store(self):
+        def heartbeat(count):
+            self.store.heartbeat(self.worker, {'profileId': 'c' * 32, 'catalog': {'libraryBase': LIBRARY,
+                'shops': [{'id': str(n), 'name': f'模拟店{n}'} for n in range(1, count + 1)]}})
+
+        heartbeat(14)
+        inventory = [(str(1000+n), f'模拟店{n}', True) for n in range(1, 16)]
+        with self.store.connection() as db:
+            db.executemany('INSERT INTO listing_trace_shops VALUES(?,?,?,?)',
+                           [(str(n), str(1000+n), 'original', '2026-05-15') for n in range(1, 12)])
+        observed = entry(shop='12')
+        ack = self.receipts.ingest(self.worker, {'profileId':'c' * 32, 'receipts':[observed]})
+        self.assertEqual(ack['items'][0]['status'], 'saved')
+
+        def existing():
+            with self.store.connection() as db:
+                return [list(map(tuple, db.execute(q))) for q in (
+                    "SELECT * FROM listing_trace_shops WHERE evidence_ref='original' ORDER BY shop_id",
+                    "SELECT * FROM listing_receipts", "SELECT * FROM receipt_reporting_outbox")]
+
+        original = existing()
+        self.assertEqual(len(original[0]), 11)
+        self.assertEqual(len(original[1]), 1)
+        self.assertEqual(len(original[2]), 1)
+        new, skipped = reconcile(self.policy.auto, lambda: inventory)
+        self.assertEqual(new, {'12':'1012', '13':'1013', '14':'1014'})
+        self.assertFalse(skipped)
+        heartbeat(15)
+        self.assertEqual(reconcile(self.policy.auto, lambda: inventory), ({'15':'1015'}, {}))
+        self.assertEqual(reconcile(self.policy.auto, lambda: inventory), ({}, {}))
+        self.assertEqual(existing(), original)
 
     def test_pricing_lookup_requires_actual_active_shop_and_reader(self):
         self.sync(['12','13'])

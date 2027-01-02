@@ -9,6 +9,7 @@ from receipt_contract import HASH, REFERENCE, SHOP_ID, clean_receipt, library_ba
 from receipt_reporting import create_outbox, enqueue_reporting, outcome
 from listing_closure import ListingClosure
 from progress_reporting import ProgressStore
+from shop_links import save_shop_binding
 from relay_contract import ApiError, HEX_ID, PRODUCT_ID, clean_string, digest, encoded
 
 MAX_RECEIPT_BODY = 2 * 1024 * 1024
@@ -218,10 +219,7 @@ class ReceiptStore:
                 if (saved["worker_id"] != worker or row["libraryBase"] != base or row["jstShopId"] != shop or
                     row["vendorProductId"] != product):
                     raise ApiError(409, "商品回执不能确认这个店铺")
-            old = db.execute("SELECT platform_shop_id FROM listing_trace_shops WHERE shop_id=?", (shop,)).fetchone()
-            if old is not None and old["platform_shop_id"] != platform:
-                raise ApiError(409, "聚水潭店铺已有不同的抖店绑定")
-            db.execute("INSERT OR IGNORE INTO listing_trace_shops VALUES(?,?,?,?)", (shop, platform, reference, when))
+            save_shop_binding(db, shop, platform, reference, when)
         return {"jstShopId": shop, "platformShopId": platform}
 
     def _scoped_row(self, db, workers, receipt_id):
