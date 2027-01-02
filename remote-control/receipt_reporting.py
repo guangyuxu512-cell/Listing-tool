@@ -117,14 +117,18 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def validate_service(base, token, *, allow_loopback=False):
+    parsed = urlsplit(base)
+    loopback = allow_loopback and parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+    if (not (parsed.scheme == "https" or loopback) or not parsed.hostname or parsed.username is not None or
+        parsed.password is not None or parsed.path not in ("", "/") or parsed.query or parsed.fragment or
+        not clean_string(token, 4096) or not token.isascii()):
+        raise ValueError("服务地址或凭据配置无效")
+
+
 class ReportingClient:
     def __init__(self, base, token, *, allow_loopback=False, timeout=8):
-        parsed = urlsplit(base)
-        loopback = allow_loopback and parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
-        if (not (parsed.scheme == "https" or loopback) or not parsed.hostname or parsed.username is not None or
-            parsed.password is not None or parsed.path not in ("", "/") or parsed.query or parsed.fragment or
-            not clean_string(token, 4096) or not token.isascii()):
-            raise ValueError("经营汇总地址或凭据配置无效")
+        validate_service(base, token, allow_loopback=allow_loopback)
         self.url = base.rstrip("/") + "/api/v1/reporting/events"
         self.token = token
         self.timeout = timeout

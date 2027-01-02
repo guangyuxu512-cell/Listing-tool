@@ -2,12 +2,43 @@
 from collections import defaultdict
 from datetime import datetime, timezone
 import logging
+import json
+from pathlib import Path
 from threading import Event, Thread
+from urllib.request import ProxyHandler, Request, build_opener
 
 from receipt_contract import SHOP_ID, matches
+from receipt_reporting import NoRedirect, validate_service
 from relay_contract import ApiError, digest, encoded
 
 log = logging.getLogger(__name__)
+
+
+class ShopDirectory:
+    """Use only the operations center's read-only workstation inventory."""
+
+    def __init__(self, base, token_file):
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+        validate_service(base, token, allow_loopback=True)
+        self.request = Request(base.rstrip("/") + "/api/v1/marketing/shops",
+                               headers={"Authorization": "Bearer " + token}, method="GET")
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    def __call__(self):
+        with self.opener.open(self.request, timeout=8) as response:
+            if response.status != 200:
+                raise ValueError("运营中心店铺名单不完整")
+            data = json.load(response)
+        if not isinstance(data, dict) or not isinstance(data.get("shops"), list):
+            raise ValueError("运营中心店铺名单格式错误")
+        inventory = []
+        for row in data["shops"]:
+            if (not isinstance(row, dict) or not matches(SHOP_ID, row.get("platformShopId"))
+                    or not isinstance(row.get("shopName"), str) or not row["shopName"].strip()
+                    or type(row.get("available")) is not bool):
+                raise ValueError("运营中心店铺信息不完整")
+            inventory.append((row["platformShopId"], row["shopName"], row["available"]))
+        return inventory
 
 
 def _index(rows):
@@ -95,6 +126,19 @@ class ShopLinkSync:
         self.stop = Event()
         self.thread = Thread(target=self.run, daemon=True, name="listing-shop-links")
 
+    @classmethod
+    def configured(cls, auto, env):
+        base = env.get("LISTING_SHOP_DIRECTORY_BASE")
+        credential = env.get("LISTING_SHOP_DIRECTORY_TOKEN_FILE")
+        if not base and not credential:
+            return None
+        if not (base and credential and auto):
+            raise ValueError("店铺核对缺少名单配置或受信任的上架设备")
+        interval = int(env.get("LISTING_SHOP_DIRECTORY_INTERVAL", "60"))
+        if interval <= 0:
+            raise ValueError("店铺核对周期须为正数")
+        return cls(auto, ShopDirectory(base, credential), interval)
+
     def run(self):
         previous = {}
         while not self.stop.is_set():
@@ -104,7 +148,7 @@ class ShopLinkSync:
                     log.info("已核对聚水潭店铺 %s 对应抖店 %s", shop, platform)
             except Exception as exc:
                 # Network errors may contain credentials. Only log the class.
-                pending = {"同步": type(exc).__name__}
+                pending = {"同步": type(exc).__name__, "状态": getattr(exc, "code", None)}
             if pending != previous:
                 if pending:
                     log.warning("店铺编号待核对 %s", pending)
