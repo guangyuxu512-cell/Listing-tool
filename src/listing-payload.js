@@ -2,9 +2,15 @@ import {validSaleType} from './sale-mode.js';
 
 const text=value=>String(value??'').trim();
 
-export function validatePayload(payload,{shopId,freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType,
+export function validatePayload(payload,{shopId,shopBrand,freightId,carrier,category,snapshot,supplierSkus,requiresSupplier,saleType,
   threeFourImages,afterSale,sizeTemplate}){
   const param=payload?.shopShelvesParams?.[0],item=param?.itemParam?.[0],u=payload?.upsertDouYinData;
+  if(shopBrand){
+    const row=u?.brandList?.[0];
+    if(String(row?.shopId)!==shopId||[payload,param,item,row?.data].some(part=>
+      text(part?.brandId)!==shopBrand.brandId||text(part?.brandName)!==shopBrand.brandName))
+      throw new Error('上架资料与所选店铺品牌不一致');
+  }
   if(!validSaleType(saleType)||payload?.saleType!==saleType||u?.saleType!==saleType)throw new Error('商品上架方式检查未通过');
   if(payload?.mainVideo || u?.mainVideo)throw new Error('商品包含未核实的视频素材');
   const sizeImage=text(sizeTemplate?.type==='ITEM'?sizeTemplate.image:'');

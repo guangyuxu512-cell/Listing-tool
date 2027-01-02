@@ -222,3 +222,19 @@ test('可能已发送请求的异常不自动重试，保留待确认',async()=>
   assert.equal(attempts,1);assert.equal((await h.store.read()).localStoreTasks[second.tasks[0].id].status,'attention');
   for(const id of [...h.pending.keys()])h.finish(id);
 });
+
+test('手动预检和发布在入队时保存本店品牌，修改设置不影响原任务',async()=>{
+  const profileId='a'.repeat(32),store=memoryStore(profileId);
+  store.data.selected={shopSettings:{1002:{shopBrand:{id:'88',name:'本店牌'}}}};
+  const tasks=new LocalStoreTasks({store,identity:async()=>({accountKey:'a',profileId}),checkOnly:()=>{}});
+  tasks.launch=()=>{};
+  for(const publish of [false,true]){
+    store.data.localStoreTasks={};
+    const {tasks:[{id}]}=await tasks.start({publish,saleType:2,targets:[{shopId:'1002',groupId:'g',freightId:'9'}]});
+    const item=store.data.localStoreTasks[id];
+    assert.equal(!!item.checkOnly,!publish);
+    store.data.selected.shopSettings['1002'].shopBrand.name='新名称';
+    assert.deepEqual(item.target.shopBrand,{id:'88',name:'本店牌'});
+    store.data.selected.shopSettings['1002'].shopBrand.name='本店牌';
+  }
+});

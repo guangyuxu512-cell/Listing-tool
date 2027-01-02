@@ -5,7 +5,7 @@ import {safeId} from './identifiers.js';
 import {requestTiming} from './network-timeout.js';
 export {safeId} from './identifiers.js';
 
-const READ_PATHS=new Set([queryPaths.sources,queryPaths.detail,
+const READ_PATHS=new Set([queryPaths.sources,queryPaths.detail,queryPaths.brands,
   '/api/goods/goChannelGoodsDouyin/queryPlatformData',queryPaths.supplier,
   '/api/goods/shelves/mxStoresInformation/selectStoresInfo','/api/goods/goods/goGoodsDouyin/queryBrandList',
   queryPaths.rule,'/api/goods/goods/goGoodsDouyin/queryComponentTemplateList',
@@ -126,6 +126,26 @@ export class VendorApi {
       throw new Error('店铺未授权、已停用或无上架权限');
     if(matches[0].riskVerifyUrl)throw new Error('店铺需要先完成平台验证');
     safeId(matches[0].supplierId,'账号 ID');return matches[0];
+  }
+  // The platform's brand picker queries the category path, not just a brand name.
+  async authorizedBrands(shopId,categoryData){
+    if(!Array.isArray(categoryData)||!categoryData.length||categoryData.some(id=>!/^\d+$/.test(id)))
+      throw new Error('请先选择店铺类目');
+    const brands=new Map(),pageSize=100;
+    for(let pageNum=1;;pageNum++){
+      const result=await this.request(queryPaths.brands,{method:'POST',body:{shopId,categoryData,
+        leafCategoryId:categoryData.at(-1),vagueSearch:'',pageNum,pageSize,sort:'UPDATE_TIMESTAMP DESC'}});
+      const rows=result?.brandList;
+      if(!Array.isArray(rows))throw new Error('聚水潭品牌列表读取失败');
+      const before=brands.size;
+      for(const row of rows){
+        const id=safeId(row?.brandId,'品牌 ID'),name=String(row.brandName||'').trim();
+        if(!name)throw new Error('聚水潭品牌名称为空');
+        brands.set(id,{...row,brandId:id,brandName:name,label:name,value:id});
+      }
+      if(rows.length<pageSize)return [...brands.values()].filter(row=>row.haveAuthorized===true);
+      if(brands.size===before)throw new Error('聚水潭品牌列表分页重复，请稍后重试');
+    }
   }
   async brand(shopId,leafId,brandName){
     const result=await this.request('/api/goods/goods/goGoodsDouyin/queryBrandList',{query:{shopId,leafCategoryId:leafId}});

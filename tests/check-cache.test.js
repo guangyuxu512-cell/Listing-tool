@@ -68,3 +68,8 @@ test('缓存不包含 Cookie、Token、链接或来源资料标识',()=>{
   assert.equal(Object.hasOwn(cache,'sourceEvidence'),false);
   assert.equal(cachedCheck([history({checkCache:{...cache,category:[{id:'11',name:'https://bad'}]}})],context),null);
 });
+
+test('含店铺品牌的检查结果不写入共享预检缓存',()=>{
+  assert.equal(makeCheckCache({...ready,shopBrand:true},account),null);
+  assert.ok(makeCheckCache(ready,account));
+});

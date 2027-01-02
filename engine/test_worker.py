@@ -42,6 +42,19 @@ class PayloadTest(unittest.TestCase):
                                 capture_output=True, text=True, encoding='utf-8', cwd=self.root)
         return result.returncode, json.loads(result.stdout)
 
+    def test_selected_brand_replaces_template_in_each_store_field(self):
+        self.data['brand'] = {'brandId':'7000123456789012345', 'brandName':'测试甲牌', 'haveAuthorized':True}
+        code, result = self.run_worker()
+        self.assertEqual(code, 0, result)
+        payload = result['payload']
+        shop = payload['shopShelvesParams'][0]
+        row = payload['upsertDouYinData']['brandList'][0]
+        self.assertEqual(row['shopId'], '99')
+        for entry in [payload, shop, shop['itemParam'][0], row['data']]:
+            self.assertEqual(entry['brandId'], '7000123456789012345')
+            self.assertEqual(entry['brandName'], '测试甲牌')
+        self.assertTrue(shop['itemParam'][0]['brandHaveAuthorized'])
+
     def test_each_store_freight_and_source_sku_are_bound(self):
         code, result = self.run_worker()
         self.assertEqual(code, 0, result)

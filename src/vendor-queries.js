@@ -1,6 +1,7 @@
 // Shared read contracts only. The transport and the right to write belong to each host.
 export const queryPaths=Object.freeze({
   shops:'/api/company/shop/queryUserAuthShops',
+  brands:'/api/goods/goods/goGoodsDouyin/queryBrandListV2',
   freight:'/api/goods/goods/goGoodsDouyin/queryFreightTemplateList',
   attributes:'/api/goods/shelves/douDianShelves/getCateProperty',
   sources:'/api/goods/buyer/partnerSpu/queryChannelPartnerSpuList',

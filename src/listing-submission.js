@@ -30,6 +30,13 @@ export async function submitListing({log,api,directory,target,record,carrier,lea
     JSON.stringify((refreshed.categoryData||[]).map(String))!==JSON.stringify(category.map(item=>String(item.id))))
     throw uncertainResult('商品资料已提交，但复核不一致，请检查聚水潭');
   if(isStopped())throw Object.assign(new Error('已停止，尚未提交上架'),{code:'STOPPED'});
+  if(target.shopBrand){
+    if((text(refreshed.brandId)&&text(refreshed.brandId)!==brand.brandId)||
+       (text(refreshed.brandName)&&text(refreshed.brandName)!==brand.brandName))
+      throw uncertainResult('商品资料已提交，但回读品牌不一致，未提交上架');
+    // The saved template has empty top-level brand fields alongside its per-shop brand list.
+    Object.assign(payload.upsertDouYinData,{brandId:update.brandId,brandName:update.brandName});
+  }
   payload.product.id=safeId(refreshed.id,'商品资料 ID');payload.upsertDouYinData.id=payload.product.id;
   record.receiptSku=receiptSku;
   record.receiptSubmittedAt=new Date(now()).toISOString();

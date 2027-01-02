@@ -1,3 +1,4 @@
+import {brandFields} from './shop-brand.js';
 import {carrierKey,pendingTasks,sameAccount} from './pending.js';
 import {streamListingResults} from './listing-selection.js';
 import {validListingPackage} from './listing-package.js';
@@ -6,6 +7,7 @@ import {retryAt} from './item-retry.js';
 const key=(shopId,productId)=>JSON.stringify([String(shopId),String(productId)]);
 const pendingState=new Set(['uncertain','watching','submitting','upserting']);
 const exactSelection=target=>({
+  ...brandFields(target.shopBrand),
   ...(target.expectedVersions?{expectedVersions:target.expectedVersions,blockedProductIds:target.blockedProductIds||[]}:{}),
   ...(Object.hasOwn(target,'listingPackages')?{listingPackages:structuredClone(target.listingPackages)}:{})
 });
@@ -123,6 +125,6 @@ export function validateResumeRoute(job,prepared){
   const route=plan=>plan.map(target=>({shopId:String(target.shop.id),groupId:String(target.groupId),
     freightId:String(target.freightId),productIds:target.productIds.map(String),...exactSelection(target)}));
   if(JSON.stringify(route(original.plan))!==JSON.stringify(route(prepared.plan)))
-    throw new Error('原任务的店铺、分组、运费模板、商品或资料包不一致');
+    throw new Error('原任务的店铺、分组、运费模板、商品或资料包不一致（含店铺品牌）');
   return original;
 }

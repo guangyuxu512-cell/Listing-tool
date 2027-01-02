@@ -152,6 +152,20 @@ test('品牌缺失只对本次上架补无品牌，不改商品库读取结果',
   const report=await inspectProduct({cloud:localCloud,vendor:{productRule:async()=>openSkuRule('颜色分类')},auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher});
   assert.deepEqual(report.issues,[]);assert.equal(JSON.stringify(detail),original);
   assert.ok(report.supplierAttributes.some(x=>x.name==='品牌'&&x.values[0]==='无品牌'));
+  const vendor={productRule:async()=>openSkuRule('颜色分类'),authorizedBrands:async(shop,path)=>{
+    assert.equal(shop,'123');assert.deepEqual(path,['1001','1002','1003']);
+    return [{brandId:'2',brandName:'乙牌'},{brandId:'3',brandName:'丙牌'}];
+  }};
+  const args={cloud:localCloud,vendor,auth:{accountKey:'a'.repeat(64),token:'x',gwfp:'y'},shopId:'123',groupId,productId:'manual:123456789',fetcher};
+  const choice={id:'1',name:'甲牌',byCategory:{1004:{id:'2',name:'乙牌'}}};
+  const blocked=await inspectProduct({...args,shopBrand:choice});
+  assert.equal(blocked.issueDetails[0].kind,'shop');
+  assert.match(blocked.issues.join(''),/功能包.*多个授权品牌/);
+  choice.byCategory['1003']={id:'3',name:'丙牌'};
+  const allowed=await inspectProduct({...args,shopBrand:choice});
+  assert.deepEqual(allowed.issues,[]);assert.equal(allowed.shopBrand,true);
+  assert.match(allowed.warnings.join(''),/丙牌/);assert.doesNotMatch(allowed.warnings.join(''),/无品牌/);
+  assert.equal(JSON.stringify(detail),original);
 });
 
 test('店铺缺少尺码模板时保留其他必填属性结果，不写回商品库',async()=>{

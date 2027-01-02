@@ -13,7 +13,7 @@ const stableIssue=issue=>issue?.kind==='product'&&
   ['product_data','images','category','sku'].includes(issue.code)&&safeText(issue.message,500);
 
 export function makeCheckCache(report,accountKey){
-  if(!accountPattern.test(String(accountKey||''))||!report||report.shopPriced||report.cacheUnavailable||!Array.isArray(report.issues))return null;
+  if(!accountPattern.test(String(accountKey||''))||!report||report.shopPriced||report.shopBrand||report.cacheUnavailable||!Array.isArray(report.issues))return null;
   const blocked=report.issues.length>0,details=Array.isArray(report.issueDetails)?report.issueDetails:[];
   if(blocked&&(!details.length||!details.every(stableIssue)))return null;
   const categories=Array.isArray(report.category)?report.category:[];

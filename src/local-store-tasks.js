@@ -1,3 +1,4 @@
+import {brandFields} from './shop-brand.js';
 import {randomUUID} from 'node:crypto';
 import {assertWindow} from './window-binding.js';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -46,7 +47,8 @@ export class LocalStoreTasks {
         }
         const id=taskKey(),item={id,shopId,shopName:String(target.shopName||''),accountKey,profileId,
           ...(this.checkOnly&&!publish&&{checkOnly:true}),
-          target:{shopId,groupId:String(target.groupId),freightId:String(target.freightId),count:target.count??''},
+          target:{shopId,groupId:String(target.groupId),freightId:String(target.freightId),count:target.count??'',
+            ...brandFields(state.selected?.shopSettings?.[shopId]?.shopBrand)},
           saleType:Number(target.saleType??saleType),allowRepeat:allowRepeat===true,status:'queued',
           createdAt:new Date().toISOString()};
         records[id]=item;accepted.push(item);

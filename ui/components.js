@@ -34,6 +34,8 @@
     return `<tr data-shop="${id}" class="group transition-colors ${store.checked?'bg-blue-50/25 hover:bg-blue-50/50':'hover:bg-slate-50/90'}">
       <td class="py-3.5 pl-5 pr-3"><div class="flex items-center gap-3"><input data-field="checked" type="checkbox" class="saas-checkbox" ${store.checked?'checked':''} ${disabled?'disabled':''}><div class="w-8 h-8 rounded-lg bg-gradient-to-br ${palettes[index%palettes.length]} text-white font-bold text-xs flex items-center justify-center shrink-0 shadow-2xs">${esc(store.name.charAt(0).toUpperCase())}</div><div class="min-w-0 flex-1 [contain:inline-size]">
         <div class="flex items-center gap-3 ${store.task?'mb-1':''}"><span class="flex-1 font-semibold text-slate-900 truncate" title="${esc(store.name)}">${esc(store.name)}${store.enabled?'':'（停用）'}</span>${badge(store.task?.status,store.task?.checkOnly)}</div>
+        <button type="button" data-action="brand" ${disabled?'disabled':''} title="${esc(store.settings?.shopBrand?.name||'跟随商品，品牌为空时使用无品牌')}"
+          class="block max-w-full truncate mt-1 text-xs text-blue-600 hover:text-blue-700 disabled:text-slate-400 cursor-pointer">${store.settings?.shopBrand?'品牌 · '+esc(store.settings.shopBrand.name):'选择品牌'} ▾</button>
         ${progress(store)}
       </div></div></td>
       ${publishCells(store,groups,selectClass,running,disabled,preview,loadingFreight)}</tr>`;

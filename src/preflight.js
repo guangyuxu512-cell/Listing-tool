@@ -1,3 +1,4 @@
+import {defaultBrand,listingBrandDetail,resolveShopBrand} from './shop-brand.js';
 import {applyQuote,readShopPricing} from './shop-pricing.js';
 import {categoryProperties,categoryTree} from './shops.js';
 import {mergePlatformAttributes,sourcePlatformData} from './source-data.js';
@@ -106,7 +107,7 @@ async function forecastSourceCategory(vendor,shopId,source,detail){
 
 export async function inspectProduct({cloud,auth,shopId,shopName,groupId,productId,categoryCache=new Map(),propertyCache=new Map(),
   ruleCache=new BatchCache(),sizeTemplateCache=new BatchCache(),
-  vendor=null,sourceCache=new Map(),fetcher=fetch,listingPackage}) {
+  vendor=null,sourceCache=new Map(),fetcher=fetch,listingPackage,shopBrand,brandCache=ruleCache}) {
   let [detail,snapshot]=await Promise.all([cloud.detail(productId),cloud.edit(productId)]);
   const quote=await readShopPricing({cloud,detail,snapshot,shopId});
   snapshot=applyQuote(snapshot,quote);
@@ -122,16 +123,15 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
   const brandFilled=attrs.filter(attr=>String(attr?.id??'')==='0'||String(attr?.name||'').trim()==='品牌')
     .some(attr=>(attr.values||[]).some(value=>String(value??'').trim()) ||
       (attr.valueItems||[]).some(value=>String(value?.name||'').trim()));
-  if(!brandFilled){
-    const fallback={id:'0',name:'品牌',values:['无品牌']};
-    additional.push(fallback);detail=mergePlatformAttributes(detail,[fallback]);
-  }
+  if(!brandFilled&&!shopBrand)additional.push(defaultBrand);
+  if(!shopBrand&&!brandFilled)detail=listingBrandDetail(detail);
   const report=checkProduct(detail,snapshot,groupId);
   if(quote)report.shopPriced=true;
   if(sourceIssue){report.issues.push(sourceIssue);report.issueDetails.push({kind:'platform',code:'supplier_forbidden',message:sourceIssue});}
   if(source?.sourceEvidence)report.sourceEvidence=source.sourceEvidence;
   if(additional.length)report.supplierAttributes=additional;
-  if(!brandFilled)report.warnings.push('品牌为空，本次上架使用无品牌');
+  if(shopBrand)report.shopBrand=true;
+  else if(!brandFilled)report.warnings.push('品牌为空，本次上架使用无品牌');
   if(detail.product?.source_platform!=='jushuitan')
     report.warnings.push('非聚水潭商品会更新聚水潭承载资料，请核对实际货源');
   try {
@@ -150,6 +150,11 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
     }else category=await resolveCategory(tree,detail,categoryCache,shopId);
     report.category=category;
     const leaf=category.at(-1).id,key=shopId+'|'+leaf;
+    if(shopBrand){
+      const selected=await resolveShopBrand(vendor,brandCache,shopId,category,shopBrand);
+      detail=listingBrandDetail(detail,selected);
+      report.warnings.push('店铺品牌 · '+selected.brandName);
+    }
     if(typeof vendor?.productRule==='function'){
       const checked=await productSkuPlan({cloud,cache:ruleCache,auth,shopId,shopName,categoryId:leaf,productId,snapshot,
         getRule:()=>vendor.productRule(shopId,leaf)});
@@ -198,6 +203,7 @@ export async function inspectProduct({cloud,auth,shopId,shopName,groupId,product
     const checked=inspectCategoryAttributes(detail,props);
     report.issues.push(...checked.issues);report.issueDetails.push(...checked.issueDetails);report.warnings.push(...checked.warnings);
   } catch(error) {if(isVendorFatal(error))throw error;const message=String(error.message||'类目检查失败');report.issues.push(message);
+    if(error.issueDetails?.length){report.issueDetails.push(...error.issueDetails);return report;}
     const category=/缺少完整的抖音类目|缺少抖音叶子类目|类目名称或层级无法确认|类目 ID 与名称不一致/.test(message);
     report.issueDetails.push({kind:category?'product':'platform',code:category?'category':'check_unavailable',message,...(category?{tab:'base',fieldId:'category'}:{})});}
   return report;
